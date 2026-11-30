@@ -1961,14 +1961,14 @@ async function deleteKnowledgeFile(row) {
   flex-direction: column;
   gap: 7px;
   padding: 12px 14px;
-  background: var(--bg-sunken);
-  border: 1px solid var(--line-soft);
+  background: var(--bg-card);
+  border: 1px solid var(--line-card-soft);
   border-radius: 10px;
   text-align: left;
   cursor: pointer;
   transition: background .14s ease, border-color .14s ease;
 }
-.tool-entry:hover { background: var(--bg-hover); border-color: var(--line-ctl); }
+.tool-entry:hover { background: var(--bg-sunken); border-color: var(--line-card-soft-hover); }
 .tool-entry:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .tool-entry-head { display: flex; align-items: center; gap: 10px; }
 .tool-entry-icon {
@@ -2008,7 +2008,7 @@ async function deleteKnowledgeFile(row) {
 .upload-card,
 .knowledge-card {
   border-radius: var(--radius-card);
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line-card-soft);
   box-shadow: var(--shadow-card);
   background: var(--bg-card);
 }
