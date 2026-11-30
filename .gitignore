@@ -120,3 +120,9 @@ storage/healer_sandbox/
 .tmp-promptlab/
 opencode.promptlab-*.json
 .opencode/prompts/promptlab-*.md
+
+# ---- 视觉验证工作区 ----
+# .tmp 放每轮改样式的 2x 截图、字体副本、独立原型页和一次性探针脚本，
+# 一轮几十 MB 且随会话变；它只是用来看效果的，不是交付物。
+# 原型需要留档时另存到 docs/（截图仍走上面的 docs/*.png 规则），不要从这里提交。
+.tmp/

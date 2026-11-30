@@ -80,6 +80,14 @@
                     <span v-if="m.source === 'global'" class="mchip-tag">全局</span>
                   </button>
                   <span
+                    :class="['mchip-test', { 'is-busy': testingModel === `${p.id}/${m.id}` }]"
+                    :title="`测一次 ${m.id}：发一句招呼，测量首字与总耗时`"
+                    @click.stop="testModelConn(p, m)"
+                  >
+                    <el-icon v-if="testingModel === `${p.id}/${m.id}`" :size="11" class="is-spin"><Loading /></el-icon>
+                    <template v-else>测</template>
+                  </span>
+                  <span
                     :class="['mchip-mm', { 'is-on': m.vision }]"
                     :title="m.vision
                       ? '已开启多模态：可用于原型图分析和按截图生成用例。点一下关闭'
@@ -383,7 +391,9 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Loading } from '@element-plus/icons-vue'
 import api from '../api'
+import { showModelTest } from '../utils/modelTest'
 
 const activeTab = ref('ai')
 
@@ -401,6 +411,9 @@ const editingProvider = ref(null)
 const providerForm = ref(emptyProviderForm())
 const testing = ref(false)
 const testResult = ref(null)
+// 模型胶囊上正在测的那一个，空串表示空闲。同一时刻只测一个：连点几个会
+// 并发打好几次真实请求，提示也会互相盖掉。
+const testingModel = ref('')
 
 const showModelDialog = ref(false)
 const modelProvider = ref(null)
@@ -501,13 +514,32 @@ async function testProvider() {
       base_url: form.base_url.trim()
     })
     testResult.value = !!data.success
-    if (data.success) ElMessage.success('连接成功：' + (data.model || ''))
-    else ElMessage.error('连接失败：' + (data.error || '未知原因'))
+    showModelTest(ElMessage, data)
   } catch (error) {
     testResult.value = false
-    ElMessage.error('连接失败：' + failText(error, '未知错误'))
+    ElMessage.error('测试请求未完成：' + failText(error, '未知错误'))
   } finally {
     testing.value = false
+  }
+}
+
+/**
+ * 测一个具体模型。
+ *
+ * 编辑服务弹窗里那次只能测到列表第一个模型：一个服务下挂了四五个模型时，
+ * 想验的那个根本轮不上。这里点哪个测哪个。
+ */
+async function testModelConn(provider, model) {
+  const key = `${provider.id}/${model.id}`
+  if (testingModel.value) return
+  testingModel.value = key
+  try {
+    const { data } = await api.testModel({ provider: provider.id, model: model.id })
+    showModelTest(ElMessage, data)
+  } catch (error) {
+    ElMessage.error('测试请求未完成：' + failText(error, '未知错误'))
+  } finally {
+    testingModel.value = ''
   }
 }
 
@@ -888,7 +920,7 @@ async function confirmDeleteSprint(sprint) {
 /* ---------- 表格 ---------- */
 .set-table {
   background: var(--bg-card);
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line-card);
   border-radius: var(--radius-card);
   overflow: hidden;
 }
@@ -1224,7 +1256,7 @@ async function confirmDeleteSprint(sprint) {
 }
 
 .prov-card {
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line-card);
   border-radius: 11px;
   background: var(--bg-card);
   box-shadow: var(--shadow-card);
@@ -1233,7 +1265,7 @@ async function confirmDeleteSprint(sprint) {
 }
 
 .prov-card:hover {
-  border-color: var(--line-ctl);
+  border-color: var(--line-card-hover);
 }
 
 .prov-card.is-hidden {
@@ -1382,6 +1414,38 @@ async function confirmDeleteSprint(sprint) {
 
 .mchip.is-default .mchip-tag {
   background: var(--bg-card);
+}
+
+/* 连通测试：一个「测」字，不用图标——胶囊里图标只能做到 11px，浅灰底下
+   几乎看不见，也不会有人去猜它是什么。它是一次性动作，不描边，悬停才浮起来。 */
+.mchip-test {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 4px;
+  margin-left: 1px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .14s ease, background .14s ease;
+}
+
+.mchip-test:hover,
+.mchip-test.is-busy {
+  color: var(--accent);
+  background: var(--bg-card);
+}
+
+.mchip-test .is-spin {
+  animation: mchip-spin .9s linear infinite;
+}
+
+@keyframes mchip-spin {
+  to { transform: rotate(360deg); }
 }
 
 /* 多模态开关：写清「开 / 关」两个字，不只靠颜色区分——色弱用户和截图里

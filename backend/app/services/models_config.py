@@ -33,6 +33,7 @@ import copy
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
 import requests
@@ -646,8 +647,238 @@ def _raw_provider(pid):
 
 # ---------------------------------------------------------------- 测试连通
 
+# 探针固定一句招呼：模型必然有话可回，输入又能压到个位数 token。实测一次
+# 20 token 上下（输入 7、输出 13），按最贵的价位算也只要几厘钱。
+_PROBE_TEXT = 'hi'
+_PROBE_MAX_TOKENS = 16
+# (连接, 读) 两段超时。读超时按两帧间隔算；给到 30s 是因为部分模型冷启动
+# 就要十几秒，但再长用户会以为页面卡死——他等的是一条提示，不是一次生成。
+_CONNECT_TIMEOUT = (10, 30)
+
+
+def _connect_hint(status, code):
+    """把状态码翻成一句排查方向。
+
+    界面只丢一个 400 或 401，用户没有下手的地方。这里补的是「往哪查」，
+    不替服务端复述错误——服务端自己的 code / message 会原样带出去。
+    """
+    if not status:
+        return '请求未到达服务端：检查主机名是否可达、代理与 TLS 设置。'
+    if status in (401, 403):
+        return '密钥未通过鉴权：可能已失效、被撤销，或与服务所在区域不匹配。'
+    if status == 404:
+        return '接口路径不存在：Base URL 应指向 OpenAI 兼容接口的根路径，通常以 /v1 结尾。'
+    if status == 429:
+        return '请求被限流：稍后重试；持续出现时检查账号配额。'
+    if status == 400:
+        if str(code or '') == 'InvalidSubscription':
+            return '账号订阅无效或已过期，需在服务商控制台续订后再试。'
+        return '请求未被接受：常见原因为模型名不受该端点支持，或账号订阅状态异常。'
+    if status and status >= 500:
+        return '服务端内部错误：与本地配置无关，可稍后重试。'
+    return ''
+
+
+def _tokens_of(usage):
+    """把服务商的 usage 归一成三档；缺失的档位留 None，不要拿 0 冒充。"""
+    if not isinstance(usage, dict):
+        return None
+    prompt = usage.get('prompt_tokens')
+    completion = usage.get('completion_tokens')
+    total = usage.get('total_tokens')
+    if total is None and (prompt is not None or completion is not None):
+        total = (prompt or 0) + (completion or 0)
+    if prompt is None and completion is None and total is None:
+        return None
+    return {'prompt': prompt, 'completion': completion, 'total': total}
+
+
+def _split_error(resp):
+    """取服务端自己给的 code / message，拿不到再退回截断的原文。
+
+    网关报错常常是一整段 JSON，原文直接丢给用户等于什么都没说。
+    """
+    try:
+        body = (resp.text or '').strip()
+    except Exception:  # noqa: BLE001 - 响应体读不出来时不应再抛
+        body = ''
+    code = ''
+    message = ''
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        err = data.get('error')
+        if isinstance(err, dict):
+            code = str(err.get('code') or '')
+            message = str(err.get('message') or '')
+        elif isinstance(err, str):
+            message = err
+        if not message:
+            message = str(data.get('message') or data.get('msg') or '')
+        if not code:
+            code = str(data.get('code') or '')
+    return {
+        'status': resp.status_code,
+        'code': code[:80],
+        'error': (message or body or '服务端未返回可读信息')[:500],
+        'detail': body[:500],
+    }
+
+
+def _stream_once(url, key, model, with_usage):
+    """发一次流式请求，量首字与总耗时。
+
+    返回键固定：ok / ttft_ms / total_ms / usage / reply / streamed /
+    status / code / error / detail。
+    """
+    payload = {
+        'model': model,
+        'messages': [{'role': 'user', 'content': _PROBE_TEXT}],
+        'max_tokens': _PROBE_MAX_TOKENS,
+        'stream': True,
+    }
+    if with_usage:
+        payload['stream_options'] = {'include_usage': True}
+    started = time.perf_counter()
+    try:
+        resp = requests.post(
+            url,
+            headers={'Authorization': 'Bearer %s' % key,
+                     'Content-Type': 'application/json',
+                     'Accept': 'text/event-stream'},
+            json=payload, timeout=_CONNECT_TIMEOUT, stream=True,
+        )
+    except requests.RequestException as exc:
+        return {'ok': False, 'ttft_ms': None,
+                'total_ms': int((time.perf_counter() - started) * 1000),
+                'usage': None, 'reply': '', 'streamed': False,
+                'status': 0, 'code': '',
+                'error': '%s：%s' % (type(exc).__name__, str(exc)[:300]),
+                'detail': ''}
+
+    try:
+        if resp.status_code != 200:
+            out = _split_error(resp)
+            out.update({'ok': False, 'ttft_ms': None,
+                        'total_ms': int((time.perf_counter() - started) * 1000),
+                        'usage': None, 'reply': '', 'streamed': False})
+            return out
+
+        ttft = None
+        usage = None
+        parts = []
+        frames = 0
+        raw = []
+        try:
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line:
+                    continue
+                line = line.strip()
+                if not line.startswith('data:'):
+                    raw.append(line)
+                    continue
+                body = line[5:].strip()
+                if body == '[DONE]':
+                    break
+                try:
+                    chunk = json.loads(body)
+                except ValueError:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                frames += 1
+                err = chunk.get('error')
+                if err:
+                    code = err.get('code') if isinstance(err, dict) else ''
+                    message = err.get('message') if isinstance(err, dict) else str(err)
+                    return {'ok': False, 'ttft_ms': ttft,
+                            'total_ms': int((time.perf_counter() - started) * 1000),
+                            'usage': None, 'reply': ''.join(parts), 'streamed': True,
+                            'status': 200, 'code': str(code or ''),
+                            'error': str(message or '')[:500],
+                            'detail': json.dumps(chunk, ensure_ascii=False)[:500]}
+                for choice in (chunk.get('choices') or []):
+                    if not isinstance(choice, dict):
+                        continue
+                    delta = choice.get('delta') or {}
+                    # 推理模型首帧可能只有 reasoning_content，同样算「已开始输出」。
+                    piece = delta.get('content') or delta.get('reasoning_content')
+                    if not piece:
+                        continue
+                    if ttft is None:
+                        ttft = int((time.perf_counter() - started) * 1000)
+                    parts.append(str(piece))
+                if isinstance(chunk.get('usage'), dict):
+                    usage = chunk['usage']
+        finally:
+            resp.close()
+
+        total_ms = int((time.perf_counter() - started) * 1000)
+        # 少数网关无视 stream 参数、直接回一整个 JSON：按非流式处理，不算失败。
+        if frames == 0 and raw:
+            try:
+                whole = json.loads('\n'.join(raw))
+            except ValueError:
+                whole = None
+            if isinstance(whole, dict):
+                for choice in (whole.get('choices') or []):
+                    message = (choice or {}).get('message') or {}
+                    piece = message.get('content')
+                    if piece:
+                        parts.append(str(piece))
+                if isinstance(whole.get('usage'), dict):
+                    usage = whole['usage']
+                if parts and ttft is None:
+                    ttft = total_ms
+
+        reply = ''.join(parts).strip()
+        if not reply and frames == 0 and not raw:
+            return {'ok': False, 'ttft_ms': None, 'total_ms': total_ms,
+                    'usage': None, 'reply': '', 'streamed': False,
+                    'status': 200, 'code': '',
+                    'error': '服务端返回 200，但响应体为空。',
+                    'detail': ''}
+        return {'ok': True, 'ttft_ms': ttft, 'total_ms': total_ms,
+                'usage': usage, 'reply': reply[:120], 'streamed': frames > 0,
+                'status': 200, 'code': '', 'error': '', 'detail': ''}
+    finally:
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001 - 已关闭或底层连接已断
+            pass
+
+
+def _connect_result(ok, provider, model, url, out, note=''):
+    status = out.get('status') or 0
+    code = out.get('code') or ''
+    return {
+        'success': bool(ok),
+        'provider': provider,
+        'model': model,
+        'url': url,
+        'status': status,
+        'code': code,
+        'error': out.get('error') or '',
+        'detail': out.get('detail') or '',
+        'hint': _connect_hint(status, code) if not ok else '',
+        'ttft_ms': out.get('ttft_ms'),
+        'total_ms': out.get('total_ms') or 0,
+        'tokens': _tokens_of(out.get('usage')),
+        'reply': out.get('reply') or '',
+        'streamed': bool(out.get('streamed')),
+        'note': note,
+    }
+
+
 def test_connection(provider_id, model_id=None, api_key=None, base_url=None):
-    """发一次最小 chat 请求。合并后的 key/baseURL 为准，允许弹窗里临时覆盖。"""
+    """发一次最小流式请求，测连通并量首字 / 总耗时 / token 用量。
+
+    为什么走流式：真实生成时用户感知的是「多久出现第一个字」，长输出下这个值
+    与总耗时能差一个数量级。顺带还能让服务端在末帧回 usage。
+    key 与 baseURL 以合并配置为准，允许弹窗里临时覆盖（还没保存时也能测）。
+    """
     raw = _raw_provider(provider_id) if provider_id else {}
     options = raw.get('options') or {}
     key = api_key or options.get('apiKey')
@@ -656,29 +887,36 @@ def test_connection(provider_id, model_id=None, api_key=None, base_url=None):
     if not model:
         models = list((raw.get('models') or {}).keys())
         model = models[0] if models else ''
+
+    def bail(message):
+        return {'success': False, 'provider': provider_id or '', 'model': model or '',
+                'url': '', 'status': 0, 'code': '', 'error': message, 'detail': '',
+                'hint': '', 'ttft_ms': None, 'total_ms': 0, 'tokens': None,
+                'reply': '', 'streamed': False, 'note': ''}
+
+    # opencode 自带的免费模型（如 opencode/beam-free）不出现在任何一份配置里，
+    # 它们由 opencode 自己的网关托管。这里必须单独说清：否则会报「尚未填写
+    # API Key」，让人去翻一个根本没有 Key 字段的服务。
+    if not raw:
+        return bail('该服务不在本地或全局配置中，可能由 opencode 内置托管，无法直接测试。')
     if not key:
-        return {'success': False, 'error': '还没有填 API Key'}
+        return bail('尚未填写 API Key。')
     if not base:
-        return {'success': False, 'error': '还没有填 Base URL'}
+        return bail('尚未填写 Base URL。')
     if not model:
-        return {'success': False, 'error': '还没有模型'}
+        return bail('该服务下没有可测试的模型。')
 
     url = base if base.endswith('/chat/completions') else base + '/chat/completions'
-    try:
-        resp = requests.post(
-            url,
-            headers={'Authorization': 'Bearer %s' % key,
-                     'Content-Type': 'application/json'},
-            json={'model': model, 'messages': [{'role': 'user', 'content': 'hi'}],
-                  'max_tokens': 8},
-            timeout=20,
-        )
-    except requests.RequestException as exc:
-        return {'success': False, 'error': '请求失败：%s' % str(exc)[:200], 'url': url}
-    if resp.status_code == 200:
-        return {'success': True, 'url': url, 'model': model}
-    return {'success': False, 'url': url, 'model': model,
-            'error': 'HTTP %s：%s' % (resp.status_code, (resp.text or '')[:200])}
+    out = _stream_once(url, key, model, with_usage=True)
+    note = ''
+    if (not out.get('ok') and out.get('status') == 400
+            and 'stream_options' in (out.get('detail') or '').lower()):
+        # 只在这一个参数被点名时重试：它只影响能否取回 usage，不该让一次
+        # 本来连通的测试判成失败。
+        out = _stream_once(url, key, model, with_usage=False)
+        if out.get('ok'):
+            note = '服务端未接受 stream_options，已省略该参数重试；本次无 token 用量。'
+    return _connect_result(out.get('ok'), provider_id or '', model, url, out, note)
 
 
 # ---------------------------------------------------------------- 运行时配置

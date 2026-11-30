@@ -162,6 +162,24 @@ def get_artifact(run_id):
     return send_file(str(path), as_attachment=False, download_name=name)
 
 
+@testrun_bp.route('/automation/testrun/source', methods=['GET'])
+def get_source():
+    """读一个用例脚本的源码，给执行页右侧的代码视图。
+
+    和执行无关的纯读取：不落库、不改文件。失败用 RunnerError.status 区分
+    404（文件没了）和 400（路径非法），前端据此换文案。
+    """
+    try:
+        workspace = _workspace(request.args.get('workspace'))
+        data = runner.source_of(workspace, request.args.get('path'))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('读取源码失败')
+        return jsonify({'error': '读取源码失败：%s' % exc}), 500
+    return jsonify(data)
+
+
 @testrun_bp.route('/automation/testrun/runs/<run_id>/export', methods=['GET'])
 def export_run(run_id):
     """导出自包含 HTML：截图内联，双击即可看，不依赖项目自身报告。"""

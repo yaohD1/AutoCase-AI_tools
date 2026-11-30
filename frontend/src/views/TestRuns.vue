@@ -135,7 +135,17 @@
                 <span :class="['tree-caret', { 'is-open': isFileOpen(file.path) }]">›</span>
                 <span class="file-name">{{ file.name }}</span>
               </button>
-              <span class="file-count">{{ file.cases.length }}</span>
+              <!-- 用例数和 </> 叠在同一格：左栏只有 256px，再加一个固定宽度的图标
+                   会把本来就要截断的文件名再挤掉 26px。hover 时才让位数让出来。 -->
+              <span :class="['file-tail', { 'is-on': codeFile && codeFile.path === file.path }]">
+                <span class="file-count">{{ file.cases.length }}</span>
+                <button
+                  type="button"
+                  :class="['file-code', { 'is-on': codeFile && codeFile.path === file.path }]"
+                  :title="`查看 ${file.name} 的代码`"
+                  @click.stop="openCode(file)"
+                >&lt;/&gt;</button>
+              </span>
             </div>
 
             <div v-if="isFileOpen(file.path)" class="case-list">
@@ -211,28 +221,41 @@
       </div>
 
       <section class="run-report">
-        <div v-if="!run" class="run-empty">
-          <div class="run-empty-title">还没有选中的运行</div>
-          <p>在左下「运行记录」里点一次历史运行，或者勾选用例后点「执行所选用例」。</p>
-        </div>
-
-        <template v-else>
-          <div class="run-bar">
+        <!-- 页签常驻：没有运行记录时也能从左侧文件行点 </> 看代码，
+             所以它不能挂在 v-if="run" 里面。 -->
+        <div class="run-bar">
+          <div class="run-tabs">
+            <button
+              v-for="tab in REPORT_TABS"
+              :key="tab.value"
+              type="button"
+              :class="['run-tab', { 'is-on': reportTab === tab.value }]"
+              @click="reportTab = tab.value"
+            >{{ tab.label }}</button>
+          </div>
+          <template v-if="run">
             <span class="run-stamp">{{ formatTime(run.started_at) }}</span>
             <span :class="['chip', statusTone(run.status)]">{{ statusLabel(run.status) }}</span>
             <span v-if="run.duration_ms" class="run-cost">{{ seconds(run.duration_ms) }}</span>
             <span v-if="diagSummary" class="run-diag-chip">{{ diagSummary }}</span>
-            <span class="run-bar-spacer"></span>
-            <el-button v-if="run.status === 'running'" size="small" @click="stopRun">停止</el-button>
-            <el-button
-              v-else
-              size="small"
-              :icon="Download"
-              :disabled="!run.results?.length"
-              @click="exportReport"
-            >导出报告</el-button>
-          </div>
+          </template>
+          <span class="run-bar-spacer"></span>
+          <el-button v-if="run && run.status === 'running'" size="small" @click="stopRun">停止</el-button>
+          <el-button
+            v-else-if="run"
+            size="small"
+            :icon="Download"
+            :disabled="!run.results?.length"
+            @click="exportReport"
+          >导出报告</el-button>
+        </div>
 
+        <div v-if="!run && reportTab === 'report'" class="run-empty">
+          <div class="run-empty-title">还没有选中的运行</div>
+          <p>在左下「运行记录」里点一次历史运行，或者勾选用例后点「执行所选用例」。</p>
+        </div>
+
+        <template v-else-if="run && reportTab === 'report'">
           <!-- 这份报告是什么版本、什么运行时跑出来的。换台机器复现问题时第一个要看它 -->
           <div v-if="envLine" class="run-env">{{ envLine }}</div>
           <div v-if="run.env?.steps_trimmed" class="run-env-note">
@@ -568,6 +591,9 @@
             </template>
           </div>
         </template>
+
+        <!-- 代码页：和工作区里那个脚本一一对应，切回报告不影响这里已选的文件 -->
+        <CodeView v-else :workspace="workspace" :file="codeFile" />
       </section>
     </div>
 
@@ -589,14 +615,19 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Download, Refresh, Search } from '@element-plus/icons-vue'
 import api from '../api'
+import CodeView from '../components/CodeView.vue'
 
 const STORAGE_KEY = 'autocase.recording.config'
 const POLL_MS = 1500
+const REPORT_TABS = [
+  { value: 'report', label: '报告' },
+  { value: 'code', label: '代码' }
+]
 
 const route = useRoute()
 const workspace = ref('')
@@ -645,6 +676,17 @@ const statusFilter = ref('all')
 const groupByFile = ref(true)
 const collapsedGroups = reactive(new Set())
 const tagFilter = reactive(new Set())
+
+// 右侧是「报告」还是「代码」。codeFile 独立于运行记录存在：
+// 看代码不要求先跑一次，也不因为切了运行记录就丢。
+const reportTab = ref('report')
+const codeFile = ref(null)
+
+// 换工作区后旧的相对路径不再有意义，直接清掉，免得留一个固定在 404 的代码页
+watch(workspace, () => {
+  codeFile.value = null
+  if (reportTab.value === 'code') reportTab.value = 'report'
+})
 
 const FAILED_STATES = ['failed', 'timedOut', 'interrupted', 'error']
 
@@ -1086,6 +1128,12 @@ function isFileOpen(path) {
 function toggleFile(path) {
   if (expandedFiles.has(path)) expandedFiles.delete(path)
   else expandedFiles.add(path)
+}
+
+/** 看这个文件写的什么。勾选状态无关——没选它也能看。 */
+function openCode(file) {
+  codeFile.value = { path: file.path, name: file.name }
+  reportTab.value = 'code'
 }
 
 // Robot 的 suite 就是目录路径，跟左边分组重复；Playwright 的 suite 是 describe 链，得留着。
@@ -1793,6 +1841,48 @@ function errorText(error) {
   color: var(--faint);
   font-variant-numeric: tabular-nums;
 }
+/* 用例数和 </> 叠在同一个 26px 格子里：hover（或正在看这个文件）时让位给图标。
+   这样左栏宽度不变，文件名不会被再挤掉一截。 */
+.file-tail {
+  position: relative;
+  flex: none;
+  width: 26px;
+  height: 18px;
+}
+.file-tail .file-count {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  transition: opacity .12s;
+}
+.file-code {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  font: 600 9px/1 var(--mono);
+  letter-spacing: -.02em;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity .12s;
+}
+.file-row:hover .file-code { opacity: 1; }
+.file-row:hover .file-count { opacity: 0; }
+.file-tail.is-on .file-code {
+  opacity: 1;
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.file-tail.is-on .file-count { opacity: 0; }
+.file-code:hover { border-color: var(--line-field-hover); background: var(--bg-raised); color: var(--ink); }
 .tree-caret {
   flex: none;
   width: 9px;
@@ -1972,6 +2062,33 @@ function errorText(error) {
 .run-empty-title { font-size: 14px; color: var(--ink-2); margin-bottom: 6px; }
 
 .run-bar { display: flex; align-items: center; gap: 8px; flex: none; }
+/* 报告 / 代码 两个页签。做成紧凑 segmented，而不是 Element 的 radio-group：
+   这里只要「当前在哪个视图」这一个信息，radio 的圆点在这种密度下太吵。 */
+.run-tabs {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-sunken);
+}
+.run-tab {
+  padding: 2px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.run-tab:hover { color: var(--ink-2); }
+.run-tab.is-on {
+  background: var(--bg-raised);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .16);
+}
 .run-stamp { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .run-cost { font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
 .run-bar-spacer { flex: 1; }

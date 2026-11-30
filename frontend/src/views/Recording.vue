@@ -437,6 +437,21 @@
               <div class="cfg-label">模型</div>
               <div v-if="cfgEditing !== 'model'" class="cfg-view" @click="beginEdit('model')">
                 <span :class="['cfg-text', 'cfg-mono', { 'is-empty': !config.model }]">{{ config.model || '还没选择模型' }}</span>
+                <!-- 选完就地验一次：模型不通的话，要等到点「生成」才失败，那时
+                     已经读完项目、写了大半；这一下只要两三秒。 -->
+                <button
+                  type="button"
+                  class="cfg-test"
+                  :disabled="!config.model || modelTesting"
+                  :title="config.model
+                    ? '向该模型发一次最小请求，测量首字与总耗时'
+                    : '请先选择模型'"
+                  @click.stop="testModelConn"
+                >
+                  <el-icon v-if="modelTesting" class="is-spin" :size="11"><Loading /></el-icon>
+                  <el-icon v-else :size="11"><Connection /></el-icon>
+                  {{ modelTesting ? '测试中' : '测试' }}
+                </button>
                 <span class="cfg-hint">{{ config.model ? '更换' : '选择' }}</span>
               </div>
               <el-select
@@ -453,13 +468,30 @@
               </el-select>
             </div>
 
+            <!-- 目标文件是「产物落点」，不是普通设置项：它决定这次生成写到哪个文件、
+                 会不会盖掉已有的。所以这一行比其余字段多一层信息（文件名 / 目录），
+                 标签右侧还挂一个状态标——留空是「自动」，填了是「新建」或「已存在」。 -->
             <div :class="['cfg-field', { 'is-editing': cfgEditing === 'targetPath' }]">
-              <div class="cfg-label" title="留空则由任务书按项目约定决定位置">目标文件</div>
-              <div v-if="cfgEditing !== 'targetPath'" class="cfg-view" @click="beginEdit('targetPath')">
-                <span :class="['cfg-text', 'cfg-mono', { 'is-empty': !config.targetPath }]">{{ config.targetPath || '留空，由任务书决定' }}</span>
-                <span class="cfg-acts">
-                  <button type="button" class="cfg-act" :disabled="!config.workspace.trim()" @click.stop="openTargetPicker">浏览</button>
+              <div class="cfg-label cfg-label--split" title="留空则由任务书按项目约定决定位置">
+                目标文件
+                <span :class="['tgt-chip', targetState.tone]">{{ targetState.text }}</span>
+              </div>
+              <div v-if="cfgEditing !== 'targetPath'" class="tgt-row" @click="beginEdit('targetPath')">
+                <el-icon class="tgt-ic" :size="15"><Document /></el-icon>
+                <span class="tgt-main">
+                  <span :class="['tgt-name', { 'is-auto': !targetPathNormalized }]">{{ targetName }}</span>
+                  <span class="tgt-sub">{{ targetSub }}</span>
                 </span>
+                <button
+                  type="button"
+                  class="tgt-btn"
+                  :disabled="!config.workspace.trim()"
+                  :title="config.workspace.trim() ? '在工作区里选一个已有文件' : '先选择工作区'"
+                  @click.stop="openTargetPicker"
+                >
+                  <el-icon :size="12"><FolderOpened /></el-icon>
+                  选择
+                </button>
               </div>
               <el-input
                 v-else
@@ -472,6 +504,7 @@
                 @keyup.enter="endEdit"
                 @keyup.esc="endEdit"
               />
+              <!-- 留空时「不填会发生什么」由副标题承担，这里不再叠第三行说明。 -->
             </div>
 
             <div :class="['cfg-field', { 'is-editing': cfgEditing === 'title' }]">
@@ -881,34 +914,6 @@
                   size="small"
                   controls-position="right"
                 />
-                <!-- 断言 / 等待就地改节奏：不勾「允许等待」就是立即断言 -->
-                <div v-else-if="step.type === 'assert' || step.type === 'wait'" class="step-editor-poll">
-                  <el-checkbox v-model="editing.allowWait" size="small">允许等待</el-checkbox>
-                  <template v-if="editing.allowWait">
-                    <span class="poll-label">最多</span>
-                    <el-input-number
-                      v-model="editing.timeout"
-                      :min="1"
-                      :max="MAX_WAIT_SECONDS"
-                      :step="5"
-                      size="small"
-                      controls-position="right"
-                    />
-                    <span class="poll-label">秒</span>
-                    <el-checkbox v-model="editing.reload" size="small">期间刷新</el-checkbox>
-                    <template v-if="editing.reload">
-                      <span class="poll-label">每</span>
-                      <el-input-number
-                        v-model="editing.interval"
-                        :min="1"
-                        :max="MAX_POLL_INTERVAL"
-                        size="small"
-                        controls-position="right"
-                      />
-                      <span class="poll-label">秒</span>
-                    </template>
-                  </template>
-                </div>
                 <div class="step-editor-actions">
                   <el-button size="small" type="primary" :loading="editing.saving" @click="saveEdit">保存</el-button>
                   <el-button size="small" @click="cancelEdit">取消</el-button>
@@ -1177,7 +1182,9 @@
                 text
                 :icon="EditPen"
                 :disabled="!canEdit"
-                title="编辑这一步的值"
+                :title="FORM_EDIT_TYPES.has(step.type)
+                  ? '编辑这一步的配置（参数 / 元素 / 文件）'
+                  : '编辑这一步的值'"
                 @click="startEdit(step)"
               />
               <el-button
@@ -1253,11 +1260,11 @@
         </div>
 
         <!-- 断言 / 等待 / 固定等待 模板 -->
-        <div v-if="draft" class="draft-card">
+        <div v-if="draft" :class="['draft-card', { 'is-edit': !!draft.editNo }]">
           <div class="draft-head">
             <span class="draft-title">{{ draftTitle }}</span>
             <span v-if="draft.afterNo" class="draft-anchor">插在第 {{ draft.afterNo }} 步之后</span>
-            <el-button text :icon="Close" @click="closeDraft" />
+            <el-button text :icon="Close" @click="requestCloseDraft" />
           </div>
 
           <!-- 固定等待没有「内容」可解析：不摆文本框和「解析」按钮，
@@ -1304,7 +1311,9 @@
             <div class="ready-note">{{ readyNote }}</div>
           </div>
 
-          <div v-if="draft.kind === 'assert'" class="draft-nl">
+          <!-- 编辑态不提供「自然语言解析」：它是用来从零生成一条断言的，
+               而手里这条已经有确定的类型和值，解析反而会把用户改了一半的表单再覆盖掉。 -->
+          <div v-if="draft.kind === 'assert' && !draft.editNo" class="draft-nl">
             <el-input
               v-model="draft.text"
               type="textarea"
@@ -1316,7 +1325,7 @@
               解析
             </el-button>
           </div>
-          <div v-if="draft.kind === 'assert'" class="field-hint">
+          <div v-if="draft.kind === 'assert' && !draft.editNo" class="field-hint">
             {{ config.model ? '解析结果填入表单；插入以表单为准' : '未选模型：直接填写表单' }}
           </div>
 
@@ -1458,6 +1467,17 @@
                 style="width: 92px"
               />
               <span class="poll-unit">次</span>
+              <span class="poll-label" style="margin-left: 14px">单次超时</span>
+              <el-input-number
+                v-model="draft.captchaTimeout"
+                :min="5"
+                :max="90"
+                :step="5"
+                controls-position="right"
+                size="small"
+                style="width: 92px"
+              />
+              <span class="poll-unit">秒</span>
             </div>
             <div class="field-hint">
               位数 0 为不校验；不符则刷新重试 · 单次 6–10 秒 · <b>仅填码，不提交</b>
@@ -1488,7 +1508,7 @@
 
             <div class="slider-field">
               <span class="poll-label">导入的文件</span>
-              <el-input v-model="draft.uploadName" placeholder="点右侧选择本机文件" readonly />
+              <el-input v-model="draft.uploadName" placeholder="点右侧选择本机文件" :title="draft.uploadName" readonly />
               <el-button size="small" :loading="draft.uploading" @click="pickUploadFile()">
                 {{ draft.uploading ? '上传中…' : '选择文件' }}
               </el-button>
@@ -1532,9 +1552,11 @@
                 v-model="draft.downloadMinKb"
                 :min="0"
                 :max="102400"
+                :step="1"
+                :precision="2"
                 controls-position="right"
                 size="small"
-                style="width: 110px"
+                style="width: 120px"
               />
               <span class="poll-unit">KB</span>
             </div>
@@ -1557,6 +1579,20 @@
                 />
                 <span class="poll-unit">行</span>
               </template>
+            </div>
+            <div class="poll-row">
+              <span class="poll-label">超时</span>
+              <el-input-number
+                v-model="draft.downloadTimeout"
+                :min="5"
+                :max="180"
+                :step="5"
+                controls-position="right"
+                size="small"
+                style="width: 100px"
+              />
+              <span class="poll-unit">秒</span>
+              <span class="field-hint" style="margin:0">下载慢的大文件往大调</span>
             </div>
             <div class="field-hint">
               行数含表头。加这一条是为了抓住「导出成功、但表是空的」——
@@ -1636,7 +1672,7 @@
             <div v-else-if="draft.tableError" class="row-assert-error">{{ draft.tableError }}</div>
             <template v-else-if="draft.table">
               <div class="field-hint">
-                {{ draft.table.row_count }} 行 · 表头：{{ tableHeaderNames }}
+                <template v-if="draft.table.row_count != null">{{ draft.table.row_count }} 行 · </template>表头：{{ tableHeaderNames }}
                 <template v-if="!draft.table.has_header">（这张表没有表头，条件按列序号匹配）</template>
               </div>
               <div class="poll-row">
@@ -1787,6 +1823,11 @@
           </div>
 
           <div class="draft-actions">
+            <!-- 编辑已有步骤时最容易误解的一点：改的是录制数据，已经生成出去的脚本不会自己变。
+                 放在按钮同一行，不额外占一行，也不和标题抢位置。 -->
+            <span v-if="draft.editNo" class="draft-actions-hint">
+              改的是录制配置，需重新生成脚本才会写进产物
+            </span>
             <el-button
               v-if="draft.kind === 'assert'"
               :loading="draft.verifying"
@@ -1796,6 +1837,7 @@
             >
               验证当前页面
             </el-button>
+            <el-button v-if="draft.editNo" @click="requestCloseDraft">取消</el-button>
             <el-button type="primary" :loading="draft.inserting" @click="insertFromForm">{{ insertLabel }}</el-button>
           </div>
         </div>
@@ -2732,10 +2774,11 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Aim, ArrowDown, ArrowUp, Box, CircleCheck, Clock, Close, Delete, Document, Download, EditPen, Files, FolderOpened, Loading, MoreFilled, Plus, Pointer, Postcard, Refresh, Search, Setting, Tickets, Timer, Unlock, Upload, VideoCamera, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { Aim, ArrowDown, ArrowUp, Box, CircleCheck, Clock, Close, Connection, Delete, Document, Download, EditPen, Files, FolderOpened, Loading, MoreFilled, Plus, Pointer, Postcard, Refresh, Search, Setting, Tickets, Timer, Unlock, Upload, VideoCamera, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import Sortable from 'sortablejs'
 import api from '../api'
 import PathPickerDialog from '../components/PathPickerDialog.vue'
+import { showModelTest } from '../utils/modelTest'
 import { useTheme } from '../composables/useTheme'
 
 // 面板 / 嵌入外壳是独立的浏览器窗口，拿不到主窗口的 localStorage —— 开始录制时
@@ -2884,6 +2927,9 @@ const panelTitle = computed(() => {
   return targetUrl.value ? `${base} · ${shortHost(targetUrl.value)}` : base
 })
 const modelOptions = ref([])
+// 正在测的模型引用；空串表示空闲。同一时刻只允许测一个——
+// 连点几个会并发打好几次外部请求，提示也会互相盖掉。
+const modelTesting = ref(false)
 const detect = ref(null)
 const detecting = ref(false)
 // 高级设置（Python 解释器）默认收起：绝大多数工作区能自动找到 .venv。
@@ -3212,6 +3258,74 @@ function dirnameOf(path) {
   parts.pop()
   return parts.join('/')
 }
+
+// ---- 目标文件：文件条 + 状态标 ----
+// 这一行和其他「标签 + 值」不一样：它是产物落点，要同时回答三件事——
+// 写到哪个文件、放在哪个目录、会不会盖掉已有的。所以拆成主副两行，
+// 再把「存在性」做成一个状态标，而不是让用户在生成之后才发现覆盖。
+const targetPathNormalized = computed(() =>
+  String(config.targetPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, ''))
+
+const targetName = computed(() => {
+  const rel = targetPathNormalized.value
+  if (!rel) return '由任务书决定'
+  return rel.split('/').pop() || rel
+})
+
+const targetSub = computed(() => {
+  const rel = targetPathNormalized.value
+  if (!rel) {
+    // 后缀跟着框架走，这里显式写出来：框架选错（Robot + .spec.ts）时能当场看见。
+    return `按项目约定选目录与文件名 · ${EXT_BY_FRAMEWORK[config.framework] || ''}`
+  }
+  const dir = dirnameOf(rel)
+  return dir ? dir + '/' : '工作区根目录'
+})
+
+// 文件是否存在：留空不查；查不到（目录还没建、接口报错）一律当「未知」。
+// 不要在查不到时报警——新路径本来就还不存在，网络抖一下也不该变成一条错误。
+const targetExists = ref(null)   // true / false / null（未知）
+const targetState = computed(() => {
+  if (!targetPathNormalized.value) return { tone: 'is-auto', text: '自动' }
+  if (targetExists.value === true) return { tone: 'is-warn', text: '已存在 · 写入会覆盖' }
+  if (targetExists.value === false) return { tone: 'is-new', text: '新建' }
+  return { tone: 'is-plain', text: '已指定' }
+})
+
+let targetProbeTimer = 0
+let targetProbeSeq = 0
+function probeTarget() {
+  const workspace = config.workspace.trim()
+  const rel = targetPathNormalized.value
+  if (!workspace || !rel) {
+    targetExists.value = null
+    return
+  }
+  const seq = ++targetProbeSeq
+  // 只列目标文件所在的那一层，不递归——够判断同名文件在不在，也不会为了一个状态标扫全仓库。
+  // silent：路径所指的目录可能还不存在（用户正准备新建），404 是正常结果，不该刷控制台。
+  api.browseAutomationFiles(workspace, dirnameOf(rel), config.framework, { silent: true })
+    .then(({ data }) => {
+      if (seq !== targetProbeSeq) return          // 路径又改过了，这次结果作废
+      const name = rel.split('/').pop()
+      targetExists.value = (data.files || []).some(item => item.name === name)
+    })
+    .catch(() => {
+      if (seq === targetProbeSeq) targetExists.value = null
+    })
+}
+
+// 边打字边查会打出十几次请求：停手 350ms 再查一次。
+watch(() => [config.workspace, config.framework, targetPathNormalized.value], () => {
+  clearTimeout(targetProbeTimer)
+  if (!targetPathNormalized.value) {
+    targetExists.value = null
+    return
+  }
+  targetProbeTimer = setTimeout(probeTarget, 350)
+}, { immediate: true })
+
+onUnmounted(() => clearTimeout(targetProbeTimer))
 
 function openWorkspacePicker() {
   // 从当前工作区的上级开始浏览，方便对比同级目录。
@@ -3833,6 +3947,12 @@ function applySession(data) {
   // 新步骤落地的那一轮就检查定位：录得快时，等回到列表再点准星，页面早不是当时的样子了。
   const fresh = freshSteps(data.steps)
   session.value = data
+  // 删除 / 拖拽 / 中间插入都会重编号，编辑中的那一步可能已经不是原来的那一步了。
+  // 继续往旧编号上写会改错一步，比直接收掉表单糟得多。
+  if (draft.value && draft.value.editNo && !editedStepAlive()) {
+    closeDraft()
+    ElMessage.info('步骤顺序变了，已退出编辑')
+  }
   // 收起 / 展开是后端摆窗口的结果，别的窗口（页内浮层、另一个标签页）点了也要跟着变。
   panelHidden.value = !!data.panel_hidden
   // 任务书存在服务端（随 /current 一起回来）：刷新页面、换到另一个窗口都能接着执行，
@@ -5757,26 +5877,23 @@ async function setStepSettle(step, timeout) {
 const editing = ref(null)
 const EDITABLE = {
   fill: ['value'], select: ['value', 'label'], goto: ['url'], sleep: ['seconds'],
-  press: ['value'], dialog: ['value'],
-  // 断言和等待只差一个「最长等待」，所以两者都能就地调，不用删了重插。
-  assert: ['timeout', 'interval', 'reload'], wait: ['timeout', 'interval', 'reload']
+  press: ['value'], dialog: ['value']
 }
+// 复杂配置走「步骤表单」：字段多、要拾取、要选文件或读表，行内一行放不下。
+// 简单值（输入内容 / 秒数 / 地址）仍然就地改，不逼用户开表单。
+// 断言也算复杂：它要改的是「期望什么」，不是一行值能表达的。
+const FORM_EDIT_TYPES = new Set(['assert', 'wait', 'slider', 'captcha', 'upload', 'download'])
 
 function editableFields(step) {
   if (!canEdit.value) return []
+  if (FORM_EDIT_TYPES.has(step.type)) return ['config']
   return EDITABLE[step.type] || []
 }
 
 function startEdit(step) {
   if (actionEditBlocked()) return
-  // 滑块的三个参数（选择器 / 重试 / 超时）不在就地编辑的支持范围内：
-  // 点进去只会得到一个空表单和一次必然失败的保存。要改就删掉重插。
-  if (step.type === 'slider') {
-    ElMessage.info('滑块参数在插入时设定，需要修改请删除这一步后重新插入')
-    return
-  }
-  if (step.type === 'captcha') {
-    ElMessage.info('验证码参数在插入时设定，需要修改请删除这一步后重新插入')
+  if (FORM_EDIT_TYPES.has(step.type)) {
+    openDraftForStep(step)
     return
   }
   const intent = step.intent || {}
@@ -5787,12 +5904,7 @@ function startEdit(step) {
     value: step.value ?? '',
     label: step.label ?? '',
     url: step.url ?? '',
-    seconds: intent.seconds != null ? Number(intent.seconds) : 1,
-    // 断言 / 等待的等待参数：不勾「允许等待」就是立即断言。
-    allowWait: !!intent.timeout,
-    timeout: intent.timeout ? Number(intent.timeout) : 30,
-    interval: intent.interval ? Number(intent.interval) : 5,
-    reload: !!intent.reload
+    seconds: intent.seconds != null ? Number(intent.seconds) : 1
   }
 }
 
@@ -5810,16 +5922,7 @@ async function saveEdit() {
     payload.label = current.label
   } else if (current.type === 'goto') payload.url = (current.url || '').trim()
   else if (current.type === 'sleep') payload.seconds = current.seconds
-  else if (current.type === 'assert' || current.type === 'wait') {
-    // timeout 传 null 表示改回「立即断言」，后端会把 step type 从 wait 换回 assert。
-    payload.timeout = current.allowWait ? Number(current.timeout) : null
-    payload.reload = current.allowWait ? !!current.reload : false
-    payload.interval = current.allowWait && current.reload ? Number(current.interval) : null
-    if (current.allowWait && current.reload && payload.interval > payload.timeout) {
-      ElMessage.warning('刷新间隔不能大于最长等待')
-      return
-    }
-  } else if (current.type === 'press' || current.type === 'dialog') payload.value = current.value
+  else if (current.type === 'press' || current.type === 'dialog') payload.value = current.value
   else {
     editing.value = null
     return
@@ -5998,12 +6101,24 @@ const rowColumnsFull = computed(() => {
   const used = new Set((current.columns || []).map((col) => col.header))
   return headers.every((name) => used.has(name))
 })
-const draftTitle = computed(() => ({ assert: '添加断言', sleep: '固定等待', ready: '等待加载',
+const DRAFT_TITLES = { assert: '添加断言', sleep: '固定等待', ready: '添加等待加载',
   slider: '添加滑块验证', captcha: '添加验证码识别',
-  upload: '添加导入文件', download: '添加下载校验' })[draft.value?.kind] || '添加断言')
-const insertLabel = computed(() => ({ sleep: '插入固定等待', ready: '插入等待',
-  slider: '插入滑块步骤', captcha: '插入验证码步骤',
-  upload: '插入导入步骤', download: '插入下载校验' })[draft.value?.kind] || '插入断言')
+  upload: '添加导入文件', download: '添加下载校验' }
+const DRAFT_KIND_NAMES = { assert: '断言 / 等待', sleep: '固定等待', ready: '等待加载',
+  slider: '滑块验证', captcha: '验证码识别', upload: '导入文件', download: '下载校验' }
+const draftTitle = computed(() => {
+  const current = draft.value
+  if (!current) return '添加断言'
+  // 编辑态标题必须带步骤号：浮层盖住半个列表，不写清楚在改哪一步等于没交代。
+  if (current.editNo) return `编辑第 ${current.editNo} 步 · ${DRAFT_KIND_NAMES[current.kind] || ''}`
+  return DRAFT_TITLES[current.kind] || '添加断言'
+})
+const insertLabel = computed(() => {
+  if (draft.value?.editNo) return '保存修改'
+  return ({ sleep: '插入固定等待', ready: '插入等待',
+    slider: '插入滑块步骤', captcha: '插入验证码步骤',
+    upload: '插入导入步骤', download: '插入下载校验' })[draft.value?.kind] || '插入断言'
+})
 
 // 三档的差别只在一句话里，选哪档要能立刻看懂在等什么。
 const readyNote = computed(() => {
@@ -6053,13 +6168,34 @@ watch(formSig, () => {
   if (draft.value && draft.value.verify) draft.value.verify = null
 })
 
-function openDraft(kind, afterNo = null) {
+// 编辑态有没有改过：只算「会影响保存结果」的字段。
+// 不用深度 watch 判脏——拾取中、保存中这些瞬时状态也会触发它，
+// 结果就是刚打开表单就被当成有未保存改动。
+function draftSignature(d) {
+  if (!d) return ''
+  return JSON.stringify([
+    d.kind, d.editNo, d.intentType, d.target, d.value, d.seconds, d.state, d.readyTimeout,
+    d.sliderSelector, d.sliderAttempts, d.sliderTimeout,
+    d.captchaSelector, d.captchaInputSelector, d.captchaCharset, d.captchaLength,
+    d.captchaAttempts, d.captchaTimeout,
+    d.uploadAsset && d.uploadAsset.path,
+    d.downloadName, d.downloadMinKb, d.downloadParse, d.downloadRows, d.downloadTimeout,
+    d.allowWait, d.timeout, d.interval, d.reload,
+    d.tableTarget, d.table, d.columns, d.rowScope, d.rowScopeRows, d.text
+  ])
+}
+
+function openDraft(kind, afterNo = null, editNo = null) {
   if (actionEditBlocked()) return
   const first = draftKindTypes(kind)[0]
   draft.value = {
     kind,
     // 从某一步的「+」进来时记住锚点；工具栏那三个按钮不传，就是追加到末尾。
     afterNo: afterNo || null,
+    // 非空 = 编辑已有步骤：提交走 PATCH，表单浮在右下角，标题和按钮文案都跟着变。
+    editNo: editNo || null,
+    // 打开那一刻的表单快照，关之前拿来比「有没有改过」。
+    baseline: '',
     text: '',
     intentType: first,
     target: null,
@@ -6091,6 +6227,7 @@ function openDraft(kind, afterNo = null) {
     captchaCharset: 'digits',
     captchaLength: 0,
     captchaAttempts: 2,
+    captchaTimeout: 20,
     captchaPicked: '',
     // 导入文件：uploadAsset 是后端存好之后返回的资产描述（相对路径 + 体积 + 哈希）。
     // 没选文件就插入会被拒绝，所以前端也先拦一道。
@@ -6102,6 +6239,7 @@ function openDraft(kind, afterNo = null) {
     downloadMinKb: 1,
     downloadParse: 'none',
     downloadRows: 2,
+    downloadTimeout: 30,
     // 两个拾取按钮共用一个 picking 状态，用它区分这次点的是哪个。
     pickField: '',
     // 高级默认收起，不勾就是立即断言。默认 30 秒比框架默认的 5 秒实用；
@@ -6120,16 +6258,197 @@ function openDraft(kind, afterNo = null) {
     picking: false,
     pickBaseline: 0
   }
-  // 面板窄栏里草稿在列表下方，打开后滚到底，避免点了「添加断言」却看不到表单。
-  nextTick(() => {
+  // 草稿卡就在步骤列表末尾（插入和编辑是同一张卡、同一个位置）。
+  // 面板窄栏里列表本身会滚动，不滚一下就会出现「点了编辑但表单在视口下面」。
+  const settleScroll = () => {
     const body = document.querySelector('.steps-card .el-card__body')
-    if (body && body.scrollHeight > body.clientHeight) {
-      body.scrollTop = body.scrollHeight
+    const card = document.querySelector('.draft-card')
+    if (!card || !card.isConnected) return
+    if (body && body.scrollHeight > body.clientHeight) body.scrollTop = body.scrollHeight
+  }
+  nextTick(() => {
+    settleScroll()
+    // 表单里的控件是渲染后才把高度撑开的，第一滚往往被 clamp 在旧的最大滚动量上，
+    // 卡片底边仍会露在视口外。两帧和一次短延时各补一滚，覆盖 Element Plus 的渲染节奏。
+    requestAnimationFrame(() => requestAnimationFrame(settleScroll))
+    setTimeout(settleScroll, 120)
+  })
+}
+
+// 编辑已有步骤：用同一张表单预填，字段和插入时一模一样——用户不用学第二套界面。
+// 参数搬回表单后，保存只是把表单值写回那一步（见 buildDraftEditPayload）。
+function openDraftForStep(step) {
+  if (!canEdit.value) return
+  // 再点一次同一行 = 收起（和动作卡展开箭头一致）
+  if (draft.value && draft.value.editNo === step.no) {
+    requestCloseDraft()
+    return
+  }
+  const intent = step.intent || {}
+  let kind = step.type === 'wait' ? 'assert' : step.type
+  if (intent.type === 'page_ready') kind = 'ready'
+  openDraft(kind, null, step.no)
+  const d = draft.value
+  // openDraft 可能因为「动作编辑开着」直接返回，这时手里的草稿还是旧的/null，不能往上写。
+  if (!d || d.editNo !== step.no) return
+  if (kind === 'slider') {
+    const cfg = step.slider || {}
+    d.sliderSelector = cfg.selector || ''
+    d.sliderAttempts = cfg.attempts == null ? 2 : Number(cfg.attempts)
+    d.sliderTimeout = cfg.timeout == null ? 20 : Number(cfg.timeout)
+  } else if (kind === 'captcha') {
+    const cfg = step.captcha || {}
+    d.captchaSelector = cfg.selector || ''
+    d.captchaInputSelector = cfg.input_selector || ''
+    d.captchaCharset = cfg.charset || 'digits'
+    d.captchaLength = cfg.length == null ? 0 : Number(cfg.length)
+    d.captchaAttempts = cfg.attempts == null ? 2 : Number(cfg.attempts)
+    d.captchaTimeout = cfg.timeout == null ? 20 : Number(cfg.timeout)
+  } else if (kind === 'upload') {
+    const file = step.file || {}
+    d.target = (step.target && step.target.alias) || ''
+    if (file.path) {
+      d.uploadAsset = { path: file.path, name: file.name || '', size: file.size || 0,
+        sha256: file.sha256 || '' }
+      d.uploadName = `${file.name || '文件'}${file.size ? ' · ' + formatBytes(file.size) : ''}`
+    }
+  } else if (kind === 'download') {
+    const expect = step.expect || {}
+    d.target = (step.target && step.target.alias) || ''
+    d.downloadName = expect.name || ''
+    d.downloadMinKb = (Number(expect.min_bytes) || 0) / 1024
+    d.downloadParse = expect.parse || 'none'
+    d.downloadRows = expect.min_rows == null ? 2 : Number(expect.min_rows)
+    d.downloadTimeout = expect.timeout == null ? 30 : Number(expect.timeout)
+  } else if (kind === 'ready') {
+    d.state = intent.state || 'load'
+    d.readyTimeout = intent.timeout == null ? READY_TIMEOUT_DEFAULT : Number(intent.timeout)
+  } else {
+    // 断言 / 等待：老数据里的 wait_visible 拆成 visible + 「允许等待」，
+    // 和解析结果落到表单时同一套映射（LEGACY_WAIT）。
+    const legacy = LEGACY_WAIT[intent.type]
+    d.intentType = legacy || intent.type || 'visible'
+    d.target = intent.target || ''
+    d.value = intent.value || ''
+    d.allowWait = !!legacy || intent.timeout != null
+    d.pollOpen = !!d.allowWait
+    if (intent.timeout != null) d.timeout = Number(intent.timeout)
+    if (intent.interval != null) d.interval = Number(intent.interval)
+    d.reload = !!intent.reload
+    if (intent.type === 'row_match') {
+      const table = intent.table || {}
+      const headers = table.headers || []
+      d.tableTarget = table.alias || (step.target && step.target.alias) || ''
+      d.table = {
+        rows_selector: table.rows_selector || '',
+        header_selector: table.header_selector || '',
+        // 表单里表头是 {name, index}；步骤里存的是名字数组，按顺序补回位置。
+        headers: headers.map((name, i) => ({ name, index: i })),
+        route: table.route || '',
+        page_index: table.page_index || 0,
+        row_count: null,
+        has_header: headers.length > 0
+      }
+      d.columns = (intent.columns || []).map((col, i) => ({
+        key: 'c' + i, header: col.header || '', index: Number(col.index) || 0,
+        value: col.value || ''
+      }))
+      d.rowScope = intent.scope || 'any'
+      d.rowScopeRows = intent.scope_rows || ''
+    }
+  }
+  // 预填完再记快照：这条之后的所有改动才算「用户改过」。
+  d.baseline = draftSignature(d)
+  // 认人用：删一步、拖一下都会重编号，同编号上可能已经是另一步了。
+  d.editType = step.type
+  d.editAlias = (step.target && step.target.alias) || ''
+}
+
+// 编辑中的那一步还在不在原位。
+function editedStepAlive() {
+  const d = draft.value
+  if (!d || !d.editNo) return false
+  const step = steps.value.find((item) => item.no === d.editNo)
+  return !!step && step.type === d.editType &&
+    ((step.target && step.target.alias) || '') === d.editAlias
+}
+
+// 编辑态的提交：字段映射和插入一一对应，只是换成 PATCH 那一步。
+function buildDraftEditPayload(current) {
+  if (current.kind === 'slider') {
+    return { selector: (current.sliderSelector || '').trim(),
+      attempts: current.sliderAttempts, timeout: current.sliderTimeout }
+  }
+  if (current.kind === 'captcha') {
+    const selector = (current.captchaSelector || '').trim()
+    if (!selector) throw new Error('验证码位置不能为空：点「拾取」重新选一次')
+    return { selector,
+      input_selector: (current.captchaInputSelector || '').trim(),
+      charset: current.captchaCharset, length: current.captchaLength,
+      attempts: current.captchaAttempts, timeout: current.captchaTimeout }
+  }
+  if (current.kind === 'upload') {
+    if (!current.target) throw new Error('请先拾取「选择文件」按钮所在的区域')
+    if (!current.uploadAsset) throw new Error('请先选择要导入的文件')
+    return { target_alias: current.target,
+      file: { path: current.uploadAsset.path, name: current.uploadAsset.name,
+        size: current.uploadAsset.size, sha256: current.uploadAsset.sha256 } }
+  }
+  if (current.kind === 'download') {
+    if (!current.target) throw new Error('请先拾取触发下载的按钮')
+    const parse = current.downloadParse || 'none'
+    return { target_alias: current.target,
+      expect: {
+        name: (current.downloadName || '').trim(),
+        min_bytes: minBytesFromKb(current.downloadMinKb),
+        parse,
+        min_rows: parse === 'none' ? 0 : Number(current.downloadRows) || 0,
+        timeout: current.downloadTimeout
+      } }
+  }
+  // 断言 / 等待：整条意图替换。换类型、改期望值、行断言改列都在里面。
+  return { intent: buildFormIntent(current) }
+}
+
+async function saveDraftEdit() {
+  const current = draft.value
+  if (!current || !current.editNo || current.inserting) return
+  let payload
+  try {
+    payload = buildDraftEditPayload(current)
+  } catch (error) {
+    ElMessage.warning(error.message)
+    return
+  }
+  const no = current.editNo
+  current.inserting = true
+  try {
+    const { data } = await api.updateRecordingStep(no, payload)
+    // 先收表单再套快照：保存可能改变类型（断言↔等待），
+    // 让 applySession 里的「这一步还在不在」判断看到的是旧状态，只会白弹一句提示。
+    closeDraft()
+    applySession(data)
+    revealStep(no)
+    ElMessage.success(`已保存第 ${no} 步的修改`)
+  } catch (error) {
+    ElMessage.warning(errorText(error))
+  } finally {
+    current.inserting = false
+  }
+}
+
+// 关表单前问一句：编辑态丢了要重新点一遍拾取、重新选文件，比插入草稿贵得多。
+async function requestCloseDraft() {
+  const current = draft.value
+  if (current && current.editNo && draftSignature(current) !== current.baseline) {
+    try {
+      await ElMessageBox.confirm('这一步的改动还没保存，关掉就丢了。继续？', '放弃修改',
+        { type: 'warning', confirmButtonText: '放弃修改', cancelButtonText: '继续编辑' })
+    } catch {
       return
     }
-    const card = document.querySelector('.draft-card')
-    if (card && card.scrollIntoView) card.scrollIntoView({ block: 'nearest' })
-  })
+  }
+  closeDraft()
 }
 
 function closeDraft() {
@@ -6517,6 +6836,11 @@ function buildFormIntent(current) {
 }
 
 function insertFromForm() {
+  // 编辑态：同一张表单，只是提交改成写回那一步，不新增。
+  if (draft.value?.editNo) {
+    saveDraftEdit()
+    return
+  }
   // 滑块 / 验证码不是 intent：它们没有目标元素，也不是断言，走自己的接口。
   if (draft.value?.kind === 'slider') {
     insertSliderStep()
@@ -6581,6 +6905,7 @@ async function insertCaptchaStep() {
       charset: current.captchaCharset,
       length: current.captchaLength,
       attempts: current.captchaAttempts,
+      timeout: current.captchaTimeout,
     })
     applySession(data)
     closeDraft()
@@ -6597,6 +6922,15 @@ function formatBytes(size) {
   if (value < 1024) return `${value} B`
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
   return `${(value / (1024 * 1024)).toFixed(1)} MB`
+}
+
+// 体积在界面上按 KB 填，落库是字节。小文件（十几字节）四舍五入会变成 0，
+// 而 0 的语义是「不限体积」——「打开表单什么都没改就保存」会把已有约束悄悄抹掉。
+// 所以只要填了非 0，就至少留 1 字节。
+function minBytesFromKb(kb) {
+  const value = Math.max(0, Number(kb) || 0)
+  if (!value) return 0
+  return Math.max(1, Math.round(value * 1024))
 }
 
 // 回放报告里那一行文件摘要。三个字段拼一句，缺哪个就少哪个。
@@ -6678,11 +7012,11 @@ async function insertDownloadStep() {
       target: current.target,
       expect: {
         name: (current.downloadName || '').trim(),
-        min_bytes: Math.round(Math.max(0, Number(current.downloadMinKb) || 0) * 1024),
+        min_bytes: minBytesFromKb(current.downloadMinKb),
         parse,
         // 不校验内容时行数要归零，否则后端会按「0 行也算要求」记一条没意义的约束。
         min_rows: parse === 'none' ? 0 : Number(current.downloadRows) || 0,
-        timeout: 30,
+        timeout: current.downloadTimeout,
       },
     })
     applySession(data)
@@ -7742,6 +8076,32 @@ onMounted(async () => {
   loadMemory(true)
 })
 
+/**
+ * 就地测一次当前模型能不能用。
+ *
+ * 录制面板里选完模型就测，比在设置页翻半天快得多：模型不通时要等到点「生成」
+ * 才失败，那时项目已经读完、脚本写了大半，白等一轮。这里只发一句招呼，
+ * 实测两三秒返回、二十来个 token。
+ */
+async function testModelConn() {
+  const ref = config.model
+  if (!ref || modelTesting.value) return
+  const cut = ref.indexOf('/')
+  if (cut <= 0) return ElMessage.warning('模型引用应形如「服务/模型」，请重新选择')
+  modelTesting.value = true
+  try {
+    const { data } = await api.testModel({
+      provider: ref.slice(0, cut),
+      model: ref.slice(cut + 1)
+    })
+    showModelTest(ElMessage, data)
+  } catch (error) {
+    ElMessage.error('测试请求未完成：' + (error.response?.data?.error || error.message || '未知错误'))
+  } finally {
+    modelTesting.value = false
+  }
+}
+
 // 页面被 keep-alive 缓存：回到页面时刷新会话状态，离开时停止轮询。
 onActivated(() => {
   pollEnabled = true
@@ -8015,6 +8375,41 @@ h1 { margin:0; color:var(--ink); font-size:22px; font-weight:600; letter-spacing
 .cfg-field:last-of-type { border-bottom:0; }
 .cfg-field--sub { border-bottom:0; padding-top:10px; }
 .cfg-label { font-size:11.5px; color:var(--cfg-muted); letter-spacing:.01em; }
+
+/* ===== 目标文件：文件条 =====
+   其余字段是「标签 + 一行值」，这一行多一层：文件名（亮）+ 目录（灰、等宽）。
+   多出来的高度是刻意的——它是产物落点，视觉上不该和「换个模型」同权重。 */
+.cfg-label--split { display:flex; align-items:center; gap:8px; }
+.tgt-chip {
+  margin-left:auto; flex:none; white-space:nowrap;
+  font-size:10.5px; line-height:1; padding:3px 6px; border-radius:5px;
+  letter-spacing:.02em; color:var(--cfg-muted);
+  background:var(--bg-sunken); border:1px solid var(--cfg-line-soft);
+}
+.tgt-chip.is-new { color:var(--ok); background:var(--ok-soft); border-color:var(--ok-line); }
+.tgt-chip.is-warn { color:var(--warn); background:var(--warn-soft); border-color:var(--warn-line); }
+.tgt-row { display:flex; align-items:center; gap:9px; padding:7px 0 9px; cursor:text; }
+.tgt-ic { flex:none; color:var(--faint); }
+.tgt-main { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
+.tgt-name {
+  font-size:13px; line-height:1.3; color:var(--cfg-ink);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+/* 留空时的「由任务书决定」是正常状态，不是缺失——所以用 muted 而不是 faint，
+   和真正的空值（比如还没选工作区）区分开。 */
+.tgt-name.is-auto { color:var(--cfg-muted); }
+.tgt-sub {
+  font-family:var(--cfg-mono); font-size:11px; line-height:1.3; color:var(--faint);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.tgt-btn {
+  flex:none; display:inline-flex; align-items:center; gap:5px;
+  height:26px; padding:0 9px; font-size:11.5px; color:var(--cfg-muted);
+  background:transparent; border:1px solid var(--cfg-line); border-radius:6px;
+  cursor:pointer; transition:color .14s ease, border-color .14s ease;
+}
+.tgt-btn:not(:disabled):hover { color:var(--cfg-ink); border-color:var(--faint); }
+.tgt-btn:disabled { color:var(--faint); cursor:default; }
 .cfg-view { display:flex; align-items:center; gap:10px; height:32px; cursor:text; }
 .cfg-text { flex:1; min-width:0; font-size:13px; color:var(--cfg-ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; transition:color .14s ease; }
 .cfg-view:hover .cfg-text { color:var(--ink); }
@@ -8027,6 +8422,18 @@ h1 { margin:0; color:var(--ink); font-size:22px; font-weight:600; letter-spacing
 /* 「编辑」只在悬停时出现：默认状态是一张摘要，不该有七个提示在喊 */
 .cfg-hint { flex:none; font-size:11.5px; color:var(--faint); opacity:0; transition:opacity .14s ease, color .14s ease; }
 .cfg-view:hover .cfg-hint { opacity:1; color:var(--cfg-accent); }
+/* 模型行右侧的连通测试：比「更换」实一层（它有边框、常驻可见），
+   因为它是一次会真花钱的动作，藏进 hover 里没人会发现。 */
+.cfg-test {
+  flex:none; display:inline-flex; align-items:center; gap:4px;
+  height:24px; padding:0 8px; font-size:11.5px; color:var(--cfg-muted);
+  background:transparent; border:1px solid var(--cfg-line); border-radius:6px;
+  cursor:pointer; transition:color .14s ease, border-color .14s ease, background .14s ease;
+}
+.cfg-test:not(:disabled):hover { color:var(--cfg-ink); border-color:var(--faint); background:var(--bg-sunken); }
+.cfg-test:disabled { color:var(--faint); cursor:default; }
+.cfg-test .is-spin { animation:cfg-spin .9s linear infinite; }
+@keyframes cfg-spin { to { transform:rotate(360deg); } }
 .cfg-acts { display:flex; gap:12px; flex:none; }
 .cfg-act { border:0; background:none; padding:0; font-size:11.5px; color:var(--muted); cursor:pointer; transition:color .14s ease; }
 .cfg-act:not(:disabled):hover { color:var(--cfg-accent); }
@@ -8737,9 +9144,6 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 /* 就地编辑 */
 .step-editor { display:flex; flex-direction:column; gap:8px; }
 .step-editor-actions { display:flex; justify-content:flex-end; gap:8px; }
-.step-editor-poll { display:flex; align-items:center; flex-wrap:wrap; gap:8px; column-gap:10px; }
-.step-editor-poll :deep(.el-checkbox) { margin-right:0; }
-.step-editor-poll :deep(.el-input-number) { width:92px; }
 .kind-tag { flex-shrink:0; display:inline-flex; align-items:center; gap:3px; height:22px; padding:0 9px; border-radius:6px; font-size:12px; font-weight:700; }
 .kind-icon { font-size:12px; }
 .kind-primary { background:var(--accent-soft); color:var(--accent); }
@@ -8748,7 +9152,8 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .kind-danger { background:var(--danger-soft); color:var(--danger); }
 .kind-info { background:var(--bg-sunken); color:var(--muted); }
 
-/* 断言 / 等待 模板 */
+/* 断言 / 等待 / 编辑 共用同一张表单卡：同一个位置（步骤列表末尾）、同样的宽度和虚线，
+   插入和编辑之间只差标题文案与底部那颗按钮——两张卡看起来必须是同一件东西。 */
 .draft-card { margin-top:16px; border:1.5px dashed var(--accent-line); border-radius:14px; padding:16px; background:var(--bg-card); }
 .draft-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }
 /* 从行内「+」进来时标明锚点，和工具栏那三个按钮打开时的区别一眼可见 */
@@ -8760,11 +9165,15 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .sleep-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 /* 滑块验证：一行选择器 + 一行参数，和固定等待的排版保持一致 */
 .slider-body { display:flex; flex-direction:column; gap:8px; }
-.slider-field { display:flex; align-items:center; gap:8px; }
-.slider-field .poll-label { flex:none; }
-.slider-field .el-input { flex:1; min-width:0; }
-/* 按钮和下拉不能被 flex 压缩：不加这句，窄栏下「拾取」会被挤掉一半。 */
-.slider-field .el-button, .slider-field .el-select { flex:none; }
+/* 目标控件 / 导入的文件 这类「标签 + 输入框 + 按钮」的行。
+   标签用固定列而不是自然宽度：「目标控件」4 字、「导入的文件」5 字，
+   自然宽度会让两行输入框左缘差 12px，整张表看着歪。
+   第三列 auto 让按钮贴着右边，输入框吃掉中间剩余宽度，几行的按钮右缘也就齐了。 */
+.slider-field { display:grid; grid-template-columns:68px minmax(0,1fr) auto; align-items:center; column-gap:8px; }
+.slider-field .poll-label { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+/* grid 列已经限宽，但 el-input 内部默认 min-width:auto，长 placeholder 会顶破所在列 */
+.slider-field .el-input { min-width:0; }
+/* grid 的第三列是 auto，按钮按内容宽占位，不会被中间列挤掉 */
 .slider-body .poll-row { margin-top:2px; }
 /* 隐藏的原生文件选择器：只用来触发浏览器的选文件，界面上由「选择文件」按钮代劳 */
 .file-hidden { display:none; }
@@ -8795,7 +9204,14 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .alias-option { display:flex; align-items:baseline; justify-content:space-between; gap:12px; }
 .alias-option-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .alias-option-hint { flex:none; color:var(--faint); font-size:11.5px; }
-.draft-actions { margin-top:12px; display:flex; justify-content:flex-end; }
+.draft-actions { margin-top:12px; display:flex; align-items:center; justify-content:flex-end; gap:8px; }
+/* 编辑态的免责说明：和按钮同一行、靠左，不单独占一行把表单撑长 */
+.draft-actions-hint { margin-right:auto; font-size:11.5px; line-height:1.5; color:var(--muted); }
+/* 340 窄栏里这行字会被两颗按钮挤成四五列竖排，让它独占一行、按钮另起一行 */
+@media (max-width: 400px) {
+  .draft-actions { flex-wrap:wrap; }
+  .draft-actions-hint { flex:1 0 100%; margin-right:0; }
+}
 
 /* 插入前验证：结论用「当前页面状态」这个词，避免和回放校验混为一谈 */
 .verify-box { margin-top:12px; padding:10px 12px; border-radius:10px; background:var(--bg-card); border:1px solid var(--accent-line); }

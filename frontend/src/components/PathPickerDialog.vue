@@ -3,10 +3,11 @@
     :model-value="modelValue"
     :title="dialogTitle"
     width="min(720px, 92vw)"
-    top="8vh"
+    top="0"
     append-to-body
     destroy-on-close
     class="path-picker-dialog"
+    modal-class="path-picker-modal"
     :close-on-press-escape="!creating"
     @update:model-value="close"
     @open="onOpen"
@@ -320,8 +321,8 @@ function confirm() {
 </script>
 
 <style scoped>
-.picker { display:flex; flex-direction:column; gap:12px; }
-.picker-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 10px; border:1px solid var(--line-soft); border-radius:10px; background:var(--bg-sunken); }
+.picker { display:flex; flex-direction:column; gap:12px; flex:1; min-height:0; }
+.picker-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 10px; border:1px solid var(--line-soft); border-radius:10px; background:var(--bg-sunken); flex:none; }
 .bar-actions { display:flex; align-items:center; gap:2px; flex-shrink:0; }
 .crumbs { display:flex; align-items:center; flex-wrap:wrap; gap:2px; min-width:0; }
 .crumb { padding:2px 6px; border:none; border-radius:6px; background:transparent; color:var(--accent); font-size:12.5px; font-weight:600; cursor:pointer; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -330,7 +331,8 @@ function confirm() {
 .crumb.current:hover { background:transparent; }
 .crumb-sep { color:var(--faint); font-size:12px; }
 
-.picker-list { height:320px; overflow-y:auto; border:1px solid var(--line-soft); border-radius:10px; padding:6px; }
+/* 列表区高度不再是固定 320：基准 320，窗口矮时由 flex 压缩，最低 140 再往下就滚动。 */
+.picker-list { flex:1 1 320px; min-height:140px; overflow-y:auto; border:1px solid var(--line-soft); border-radius:10px; padding:6px; }
 .picker-list::-webkit-scrollbar { width:8px; }
 .picker-list::-webkit-scrollbar-thumb { background:var(--scroll-thumb); border-radius:4px; }
 .list-label { padding:8px 10px 4px; color:var(--faint); font-size:11.5px; font-weight:700; letter-spacing:.3px; }
@@ -364,4 +366,37 @@ function confirm() {
 .picker-footer { display:flex; align-items:center; justify-content:space-between; gap:16px; }
 .picker-target { min-width:0; color:var(--ink-2); font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .picker-actions { display:flex; gap:8px; flex-shrink:0; }
+</style>
+
+<!-- el-dialog 被 append-to-body 挪到了 body 下，scoped 选择器够不着它，只能写全局。
+     全部挂在 .path-picker-modal 前缀下（由 modal-class 提供），不影响其他弹窗。 -->
+<style>
+/* 原来靠 top="8vh" 定位：弹窗高度一旦接近窗口高，底边就贴住屏幕（1080×700 时只剩 22px）。
+   改成在遮罩层里 flex 居中 —— 上下留白永远对称；窗口矮时弹窗自己收缩，列表内部滚动。 */
+.path-picker-modal .el-overlay-dialog {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 24px;
+  box-sizing: border-box;
+  overflow: auto;
+}
+.path-picker-modal .el-dialog {
+  margin: 0 !important;      /* Element 用 margin-top 表达 top，这里交给上面的 flex */
+  max-width: 100%;
+  max-height: 100%;          /* 不越过遮罩层的 padding box */
+  display: flex;
+  flex-direction: column;
+}
+.path-picker-modal .el-dialog__header,
+.path-picker-modal .el-dialog__footer { flex: none; }
+/* min-height:0 是必需的：flex 子项默认 min-height:auto 不会收缩，
+   列表就会把弹窗顶出 max-height，等于没限高。 */
+.path-picker-modal .el-dialog__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 </style>

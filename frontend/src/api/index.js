@@ -11,7 +11,9 @@ const api = axios.create({
 api.interceptors.response.use(
   response => response,
   error => {
-    console.error('API Error:', error)
+    // 带 silent 的请求允许失败：例如「目标文件是否已存在」的探测，
+    // 目录还没建时后端就返回 404，这不是异常，不该在控制台留红字。
+    if (!error.config?.silent) console.error('API Error:', error)
     return Promise.reject(error)
   }
 )
@@ -178,8 +180,10 @@ batchDeleteTestcases(ids) {
   setSliderModel(model) {
     return api.put('/models/slider', { model })
   },
-  testModel(data) {
-    return api.post('/models/test', data)
+  // 测试连通会主动打一次外部请求，「连不上」是它要报告的结果而不是异常，
+  // 默认 silent：真正的失败会由调用方整理成提示弹出来，不必再在控制台留一行红字。
+  testModel(data, config = {}) {
+    return api.post('/models/test', data, { silent: true, ...config })
   },
   applyModels() {
     return api.post('/models/apply')
@@ -239,6 +243,10 @@ batchDeleteTestcases(ids) {
   // 产物（失败截图）直接走 URL：<img src> 用不了 axios 的 baseURL，这里补上 /api 前缀
   testRunArtifactUrl(id, path) {
     return `/api/automation/testrun/runs/${id}/artifact?path=${encodeURIComponent(path)}`
+  },
+  // 只读一个用例脚本的源码，给执行页右侧的代码视图。path 是相对工作区的路径。
+  getTestSource(workspace, path) {
+    return api.get('/automation/testrun/source', { params: { workspace, path } })
   },
   // 自包含 HTML（截图内联）：直接当下载链接用，不走 axios
   testRunExportUrl(id) {
@@ -525,8 +533,8 @@ batchDeleteTestcases(ids) {
   browseAutomationDirs(path = '') {
     return api.get('/automation/browse', { params: { path } })
   },
-  browseAutomationFiles(workspace, path = '', framework = '') {
-    return api.get('/automation/browse/files', { params: { workspace, path, framework } })
+  browseAutomationFiles(workspace, path = '', framework = '', options = {}) {
+    return api.get('/automation/browse/files', { params: { workspace, path, framework }, ...options })
   },
   // 在选择器里新建文件夹：给了 workspace 就以工作区为基准，否则以根目录为基准。
   createAutomationFolder(payload) {

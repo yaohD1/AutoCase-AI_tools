@@ -11,7 +11,7 @@
 - Robot 用 `TestSuiteBuilder` 枚举（RF 3.1 的 Test 没有行号，只能按「文件 + 用例名」），
   用 `--test` 执行；`--test` 是模式匹配，所以拿到结果后要回验名字。
 
-对外只有四个入口：`discover()` / `start()` / `stop()` / `artifact_path()`。
+对外只有五个入口：`discover()` / `start()` / `stop()` / `artifact_path()` / `source_of()`。
 """
 import json
 import logging
@@ -36,6 +36,21 @@ logger = logging.getLogger(__name__)
 CACHE_TTL = 120
 _CACHE = {}
 _CACHE_LOCK = threading.Lock()
+
+# 执行页右侧的代码视图：只认这几种后缀，避免这个接口变成「任意文件读取」。
+# 少一个 .env / .pem 就少一个把密钥读出去的口子，白名单比黑名单稳。
+SOURCE_SUFFIXES = (
+    '.robot', '.resource', '.py', '.ts', '.js',
+    '.json', '.yaml', '.yml', '.md', '.txt',
+)
+SOURCE_LANGUAGES = {
+    '.robot': 'robotframework', '.resource': 'robotframework',
+    '.py': 'python', '.ts': 'typescript', '.js': 'javascript',
+    '.json': 'json', '.yaml': 'yaml', '.yml': 'yaml',
+    '.md': 'markdown', '.txt': 'plaintext',
+}
+SOURCE_LIMIT = 1024 * 1024      # 超过 1MB 只读前 1MB
+SOURCE_MAX_LINES = 5000         # 一次最多渲染 5000 行
 
 # 同一时间只跑一次：两批用例同时开浏览器会互相抢窗口焦点，报告也分不清谁是谁。
 _ACTIVE = {}
@@ -74,7 +89,13 @@ ENV_ERROR_MARKS = (
 
 
 class RunnerError(Exception):
-    pass
+    """执行相关的可预期失败。status 给路由用，免得每种错都在路由里判一次。"""
+    status = 400
+
+
+class RunnerNotFound(RunnerError):
+    """文件/记录还在，但这次要的东西不在磁盘上——语义是 404，不是参数错。"""
+    status = 404
 
 
 # ---------------------------------------------------------------- 公共小工具
@@ -1081,6 +1102,93 @@ def _artifacts_root():
     root = Path(configured) if configured else (Path(__file__).resolve().parents[4] / 'storage' / 'test-runs')
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def source_of(workspace, rel):
+    """读工作区里一个脚本的源码，给执行页右侧的代码视图用。
+
+    只读，不落库、不缓存（文件随时可能被重新生成，缓存交给前端按 mtime 判断）。
+    路径来自前端，所以校验顺序是：先挡绝对路径和 `..`，再 resolve 后确认仍在
+    工作区内（软链接指到外面也算越界），最后才看后缀。
+    """
+    root = Path(workspace).resolve()
+    text = _posix(rel).strip()
+    if not text:
+        raise RunnerError('没有指定文件')
+    if len(text) > 400:
+        raise RunnerError('文件路径太长')
+    relative = Path(text)
+    if relative.is_absolute() or '..' in relative.parts or relative.drive:
+        raise RunnerError('非法的文件路径')
+    try:
+        target = (root / relative).resolve()
+    except OSError:
+        raise RunnerNotFound('文件不存在或已经被移动：%s' % text)
+    if target == root or root not in target.parents:
+        raise RunnerError('文件不在工作区内')
+    suffix = target.suffix.lower()
+    if suffix not in SOURCE_SUFFIXES:
+        raise RunnerError('这类文件不能在这里查看')
+    if not target.is_file():
+        raise RunnerNotFound('文件不存在或已经被移动：%s' % text)
+    try:
+        stat = target.stat()
+    except OSError:
+        raise RunnerNotFound('文件读不到：%s' % text)
+
+    # 超过上限只读前 1MB：这里的目的是「看代码」，不是下载文件。
+    # 截断时按字节切，可能切断一个多字节字符，下面的 errors='replace' 兜住。
+    truncated = stat.st_size > SOURCE_LIMIT
+    try:
+        with target.open('rb') as handle:
+            raw = handle.read(SOURCE_LIMIT if truncated else -1)
+    except OSError:
+        raise RunnerNotFound('文件读不到：%s' % text)
+
+    content = ''
+    encoding = 'utf-8'
+    # 项目里的 .robot 不全是 AutoCase 生成的：老脚本还有 GBK 的。
+    # 直接用 utf-8 + replace 会得到一屏问号，所以按 BOM → utf-8 → gbk 依次试。
+    for candidate in ('utf-8-sig', 'utf-8', 'gbk'):
+        try:
+            content = raw.decode(candidate)
+            encoding = candidate
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        content = raw.decode('utf-8', errors='replace')
+        encoding = 'utf-8(replace)'
+
+    # 目标项目里的脚本是 CRLF 写的。不统一换行，行号列会多出一个 '\r'，
+    # 前端按 '\n' 切行时每行末尾带不可见字符，复制出去也会带上。
+    content = content.replace('\r\n', '\n').replace('\r', '\n')
+
+    lines = content.split('\n') if content else []
+    if content.endswith('\n'):
+        # 末尾换行不是一「行」，不然行号会比代码多一个。
+        # content 也要一起改：只 pop 行号列表的话，前端渲染会多出一个空行，
+        # 行号列和代码就错开了。
+        lines.pop()
+        content = '\n'.join(lines)
+    if len(lines) > SOURCE_MAX_LINES:
+        lines = lines[:SOURCE_MAX_LINES]
+        content = '\n'.join(lines)
+        truncated = True
+
+    parent = _posix(relative.parent)
+    return {
+        'path': text,
+        'name': target.name,
+        'dir': '' if parent == '.' else parent,
+        'language': SOURCE_LANGUAGES.get(suffix, 'plaintext'),
+        'content': content,
+        'lines': len(lines),
+        'size': stat.st_size,
+        'mtime': stat.st_mtime,
+        'truncated': truncated,
+        'encoding': encoding,
+    }
 
 
 def artifact_path(run, rel):

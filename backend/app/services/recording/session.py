@@ -405,7 +405,8 @@ STEP_TITLES = {'goto': '打开', 'reload': '刷新', 'click': '点击', 'fill': 
                'slider': '滑块验证', 'captcha': '验证码识别', 'close': '关闭浏览器'}
 STATUS_LABELS = {'unique': '唯一定位', 'fragile': '结构定位', 'ambiguous': '定位不唯一', 'stale': '定位已变化'}
 STATUS_TONES = {'unique': 'ok', 'fragile': 'warn', 'ambiguous': 'bad'}
-# 就地编辑允许改的字段：只改「值」，不动定位（换元素走拾取）。
+# 就地编辑允许改的字段。参数类字段只改值；target_alias 是「换元素」的入口——
+# 传的是拾取到的别名，后端解析成完整 target 再替换（见 _replace_step_target）。
 EDITABLE_FIELDS = {
     'fill': ('value',),
     'select': ('value', 'label'),
@@ -416,11 +417,20 @@ EDITABLE_FIELDS = {
     'dialog': ('value',),
     # 断言和等待只差「最长等待」这一个参数，所以两者都能就地改等待与刷新节奏。
     # 改成 0 秒会从等待退回立即断言，step type 跟着变。
-    'assert': ('timeout', 'interval', 'reload'),
-    'wait': ('timeout', 'interval', 'reload'),
+    # intent 是整条替换：改期望值、换类型、行断言改列，都走这一条（validate 统一校验）。
+    'assert': ('timeout', 'interval', 'reload', 'intent'),
+    'wait': ('timeout', 'interval', 'reload', 'intent'),
     # 点击的「执行前等待」：先等这一步的元素出现，再点它。空值表示关掉。
     'click': ('settle',),
+    # 滑块 / 验证码的参数都在 step 上（不是 target）：改它不碰页面，纯数据。
+    'slider': ('selector', 'attempts', 'timeout'),
+    'captcha': ('selector', 'input_selector', 'charset', 'length', 'attempts', 'timeout'),
+    # 导入：换文件（path 由前端传资产相对路径），换控件（target_alias）。
+    # 下载：换校验条件，换触发按钮。
+    'upload': ('file', 'target_alias'),
+    'download': ('expect', 'target_alias'),
 }
+CAPTCHA_CHARSETS = ('digits', 'alnum', 'any')
 MAX_VALUE_LENGTH = 500
 # 新录入的点击默认带「执行前等待」（面板上那个闹钟）：先等元素可见再点。
 # 不补历史草稿——同一个录制重新生成时，不该凭空多出一堆等待。
@@ -480,6 +490,25 @@ def _clamp(value, low, high, default):
     except (TypeError, ValueError):
         return default
     return max(low, min(number, high))
+
+
+def _clean_expect(expect):
+    """下载校验条件归一。插入和改参数共用一份规则，避免两个入口对同一组数字给出不同结论。
+
+    min_rows 写成一千万、timeout 写成半小时，都会让一次回放卡到没法用；
+    parse 认不出来就退回 none（只看存在和体积），不要因为一个可选字段就整步失败。
+    """
+    expect = expect if isinstance(expect, dict) else {}
+    parse = str(expect.get('parse') or 'none').strip().lower()
+    if parse not in ir.DOWNLOAD_PARSERS:
+        parse = 'none'
+    return {
+        'name': str(expect.get('name') or '').strip()[:80],
+        'min_bytes': _clamp(expect.get('min_bytes'), 0, 1024 * 1024 * 1024, 0),
+        'parse': parse,
+        'min_rows': _clamp(expect.get('min_rows'), 0, 1000000, 0),
+        'timeout': _clamp(expect.get('timeout'), 5, 180, 30),
+    }
 
 
 class RecordingError(Exception):
@@ -1527,7 +1556,13 @@ class RecordingSession(object):
         return self.snapshot()
 
     def update_step(self, no, changes):
-        """就地修改一步的可编辑字段，不动定位（换元素请用拾取）。"""
+        """就地修改一步。
+
+        两类改动走同一个入口，都只碰内存里的步骤对象、不看页面：
+        - 参数：值 / 秒数 / 滑块重试 / 下载校验条件 / 整条断言内容（含行断言的列与行范围）；
+        - 换元素：`target_alias` 传拾取到的别名，解析成完整 target 后替换。
+          只改「用哪个元素」，不改这一步做什么；换不出新语义，所以不需要重录。
+        """
         if not isinstance(changes, dict):
             raise RecordingError('请求体必须是对象')
         with self._lock:
@@ -1540,6 +1575,9 @@ class RecordingSession(object):
             unexpected = sorted(set(changes) - set(allowed))
             if unexpected:
                 raise RecordingError('这一步不支持修改：%s' % '、'.join(unexpected))
+            # 先换元素：后面处理 file 时要按新控件决定旧的 input 路径还留不留。
+            if 'target_alias' in changes:
+                self._replace_step_target(step, changes.get('target_alias'))
             if kind == 'goto':
                 url = (changes.get('url') or '').strip()
                 parsed = urlparse(url)
@@ -1569,14 +1607,22 @@ class RecordingSession(object):
                 step['value'] = action
                 step['dialog'] = dict(step.get('dialog') or {}, action=action)
             elif kind in ('assert', 'wait'):
-                try:
-                    merged = intent_mod.apply_poll(step.get('intent') or {}, changes)
-                except intent_mod.IntentError as exc:
-                    raise RecordingError(str(exc))
-                step['intent'] = merged
-                # 等待时长决定它到底是「立即断言」还是「等到成立」，类型跟着变，
-                # 生成端才能挑对模板（expect 一次 vs Wait Until / expect.poll）。
-                step['type'] = ir.step_type_for_intent(merged['type'], merged)
+                if 'intent' in changes:
+                    # 整条替换和「只调等待」不能混着来：两套字段一起传，最后写进去的
+                    # 是哪个值取决于执行顺序，用户看到的和落库的可能不是一回事。
+                    mixed = sorted(set(changes) - {'intent'})
+                    if mixed:
+                        raise RecordingError('整条替换断言内容时不能再单独传：%s' % '、'.join(mixed))
+                    self._replace_step_intent(step, changes['intent'])
+                else:
+                    try:
+                        merged = intent_mod.apply_poll(step.get('intent') or {}, changes)
+                    except intent_mod.IntentError as exc:
+                        raise RecordingError(str(exc))
+                    step['intent'] = merged
+                    # 等待时长决定它到底是「立即断言」还是「等到成立」，类型跟着变，
+                    # 生成端才能挑对模板（expect 一次 vs Wait Until / expect.poll）。
+                    step['type'] = ir.step_type_for_intent(merged['type'], merged)
             elif kind == 'click':
                 settle = changes.get('settle')
                 if settle in (None, False):
@@ -1590,6 +1636,55 @@ class RecordingSession(object):
                     if not 0.5 <= seconds <= 360:
                         raise RecordingError('等待时间需在 0.5 ~ 360 秒之间')
                     step['settle'] = {'timeout': seconds}
+            elif kind == 'slider':
+                cfg = dict(step.get('slider') or {})
+                if 'selector' in changes:
+                    cfg['selector'] = str(changes.get('selector') or '').strip()[:500]
+                if 'attempts' in changes:
+                    cfg['attempts'] = _clamp(changes.get('attempts'), 0, 5, 2)
+                if 'timeout' in changes:
+                    cfg['timeout'] = _clamp(changes.get('timeout'), 5, 90, 20)
+                step['slider'] = cfg
+            elif kind == 'captcha':
+                cfg = dict(step.get('captcha') or {})
+                if 'selector' in changes:
+                    cfg['selector'] = str(changes.get('selector') or '').strip()[:500]
+                if 'input_selector' in changes:
+                    cfg['input_selector'] = str(changes.get('input_selector') or '').strip()[:500]
+                if 'charset' in changes:
+                    charset = str(changes.get('charset') or '').strip()
+                    if charset not in CAPTCHA_CHARSETS:
+                        raise RecordingError('字符集只能是 %s' % ' / '.join(CAPTCHA_CHARSETS))
+                    cfg['charset'] = charset
+                if 'length' in changes:
+                    cfg['length'] = _clamp(changes.get('length'), 0, 12, 0)
+                if 'attempts' in changes:
+                    cfg['attempts'] = _clamp(changes.get('attempts'), 0, 5, 2)
+                if 'timeout' in changes:
+                    cfg['timeout'] = _clamp(changes.get('timeout'), 5, 90, 20)
+                step['captcha'] = cfg
+            elif kind == 'upload':
+                if 'file' in changes:
+                    info = changes.get('file')
+                    if not isinstance(info, dict):
+                        raise RecordingError('文件信息格式不对')
+                    rel = str(info.get('path') or '').strip()
+                    if not rel:
+                        raise RecordingError('请先选择要导入的文件')
+                    try:
+                        real = assets.abs_path(self.workspace, rel)
+                    except assets.AssetError as exc:
+                        raise RecordingError(str(exc)) from exc
+                    if not real.is_file():
+                        raise RecordingError('文件不存在：%s' % rel)
+                    step['file'] = dict(step.get('file') or {},
+                                        path=rel,
+                                        name=str(info.get('name') or real.name)[:120],
+                                        size=int(info.get('size') or real.stat().st_size),
+                                        sha256=str(info.get('sha256') or '')[:64])
+            elif kind == 'download':
+                if 'expect' in changes:
+                    step['expect'] = _clean_expect(changes.get('expect'))
             else:  # fill / select
                 value = changes.get('value')
                 if not isinstance(value, str):
@@ -1602,6 +1697,80 @@ class RecordingSession(object):
                     step['label'] = (label or '').strip() or None
         self._schedule_hud()
         return self.snapshot()
+
+    def _pick_of(self, alias):
+        """最近一次拾取里叫这个名字的元素。"""
+        return next((p for p in reversed(self._picks)
+                     if (p.get('target') or {}).get('alias') == alias), None)
+
+    def _target_for_reuse(self, alias):
+        """按别名取一份可以挂到步骤上的 target：(target, frame, page_index)。
+
+        拾取优先于已录步骤：同一个别名可能先在主标签页录过、后来又在新标签页重拾，
+        这时用户要的是**刚刚点的那个**。取反了会把步骤指回旧页面的旧元素，
+        而且要等到回放才暴露。
+        """
+        pick = self._pick_of(alias)
+        if pick is not None:
+            return pick.get('target'), pick.get('_frame'), pick.get('page_index')
+        target, frame = self._find_target_with_frame(alias)
+        return target, frame, None
+
+    def _replace_step_target(self, step, alias):
+        """换掉这一步的目标元素。alias 只能来自拾取或已录元素的别名。
+
+        不给「手写定位」的入口：手写的选择器绕开了录制时的唯一性校验，
+        真错了要到回放才暴露。拾取走的是同一套 make_target，候选也是齐的。
+        """
+        alias = str(alias or '').strip()
+        if not alias:
+            raise RecordingError('缺少要换成的元素')
+        target, frame, page_index = self._target_for_reuse(alias)
+        if target is None:
+            raise RecordingError('没有名为 %r 的元素，请先在浏览器里拾取' % alias)
+        old_alias = ((step.get('target') or {}).get('alias') or '').strip()
+        step['target'] = copy.deepcopy(target)
+        if frame is not None:
+            step['_frame'] = frame
+        # 元素可能在另一个标签页上：拾取时记下的页序号比「当前页」可靠。
+        # 生成端按 page_index 分页面，不跟着走会把步骤写到错的页上。
+        if page_index is not None:
+            step['page_index'] = page_index
+        # 导入的 input 路径是按旧控件算出来的；换了控件必须作废，
+        # 否则回放会往旧元素里塞文件。空串表示回放时按 target 现场再找一次。
+        if step.get('type') == 'upload' and old_alias != alias:
+            step['file'] = dict(step.get('file') or {}, selector='')
+
+    def _replace_step_intent(self, step, raw):
+        """整条替换断言 / 等待的意图：改期望值、换类型、行断言改列都走这里。
+
+        校验复用 intent.validate —— 和插入同一条规则，不另写一套。目标元素按别名重新
+        解析，所以断言换元素也是这一条路（intent.target 传新别名即可）。
+        """
+        try:
+            checked = intent_mod.validate(raw, self.aliases())
+        except intent_mod.IntentError as exc:
+            raise RecordingError(str(exc))
+        # 先解析目标、后落库：解析失败时不能留下「intent 已换、target 还是旧的」这种
+        # 半截状态，那种步骤生成出来的定位和断言对不上，比直接报错难查得多。
+        target = frame = page_index = None
+        if checked.get('target'):
+            target, frame, page_index = self._target_for_reuse(checked['target'])
+            if target is None:
+                raise RecordingError('没有名为 %r 的元素' % checked['target'])
+        step['intent'] = checked
+        step['value'] = checked.get('value')
+        if target is not None:
+            step['target'] = copy.deepcopy(target)
+            if frame is not None:
+                step['_frame'] = frame
+            if page_index is not None:
+                step['page_index'] = page_index
+        else:
+            # 换成不需要目标的断言（地址 / 整页文字）时把 target 清成 None，
+            # 不删键：步骤对象一直带着这个键，删掉会让下游的 step['target'] 直接 KeyError。
+            step['target'] = None
+        step['type'] = ir.step_type_for_intent(checked['type'], checked)
 
     def patch_target(self, no, patch):
         """把回放里验证过的定位写回这一步。只换定位，不碰业务字段。
@@ -1934,9 +2103,7 @@ class RecordingSession(object):
     def _add_download(self, config=None, after_no=None, **_):
         """插入一条「等文件下载完并校验」。
 
-        参数都给上下限：min_rows 写成一千万、timeout 写成半小时，都会让一次回放卡到没法用。
-        parse 只认 ir.DOWNLOAD_PARSERS，认不出来就退回 none（只看存在和体积），
-        不要因为前端传了个奇怪的字符串就整步失败。
+        参数归一交给 _clean_expect：改参数走的是同一个函数，两个入口不会给出不同结论。
         """
         config = config or {}
         raw = config.get('target')
@@ -1946,17 +2113,7 @@ class RecordingSession(object):
             alias = str(raw or '').strip()
         if not alias:
             raise RecordingError('请先拾取触发下载的按钮')
-        expect = config.get('expect') or {}
-        parse = str(expect.get('parse') or 'none').strip().lower()
-        if parse not in ir.DOWNLOAD_PARSERS:
-            parse = 'none'
-        clean = {
-            'name': str(expect.get('name') or '').strip()[:80],
-            'min_bytes': _clamp(expect.get('min_bytes'), 0, 1024 * 1024 * 1024, 0),
-            'parse': parse,
-            'min_rows': _clamp(expect.get('min_rows'), 0, 1000000, 0),
-            'timeout': _clamp(expect.get('timeout'), 5, 180, 30),
-        }
+        clean = _clean_expect(config.get('expect'))
         with self._lock:
             target = self._resolve_target(raw)
             if target is None:
@@ -4572,7 +4729,10 @@ class RecordingSession(object):
                                  'desc': primary['desc'] if primary else None})
 
             if kind == 'pick':
-                self._picks.append({'seq': seq, 'target': target, '_frame': frame, '_doc': doc})
+                # 记下页序号：停止后用户可能拿这次拾取去替换某一步的元素，
+                # 那一步的页面归属要跟着走，不能凭「当前页」猜。
+                self._picks.append({'seq': seq, 'target': target, '_frame': frame,
+                                    '_doc': doc, 'page_index': index})
                 self._schedule_badge(frame, status, 'pick', target.get('alias'))
                 self._schedule_hud()
                 return
