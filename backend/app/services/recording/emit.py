@@ -57,8 +57,9 @@ LOCATOR_RULES = (
     'step.file.name / size 只用于注释。target 指向的是「选择文件」按钮，不是 input 本身：'
     '不要为它编造 input 的选择器，工具函数会自己往下往上找。也不要写「先点按钮再选文件」两行。\n'
     '- step.type 为 download 表示「点 target 触发下载，再校验落盘的文件」，'
-    'step.expect 是校验口径（name / min_bytes / parse / min_rows / timeout）。'
-    '这一步除了那次点击不产生别的交互，不要把它改写成对页面元素的断言。\n'
+    'step.expect 是校验口径（name / min_bytes / parse / min_rows / min_rows_var / timeout）。'
+    '这一步除了那次点击不产生别的交互，不要把它改写成对页面元素的断言。'
+    'min_rows_var 非空时行数来自变量，不要用 min_rows 那个固定数字。\n'
     '- target.match_count > 1 表示这条定位在页面上匹配了多个元素，属于「不唯一但仍可用」：\n'
     '  · target.nth_applied 为 true：序号已经写进 target.locator 里了（形如 xpath=(...)[3]），\n'
     '    原样使用。不要再写 .nth()，也不要再包一层 (...)[n]——那会变成「第 3 个里的第 3 个」，\n'
@@ -102,6 +103,24 @@ FRAMEWORK_RULES = {
         'Reload And Check 里只放 Reload Page 和 row_assert.call（不要再写 timeout）。\n'
         '  · 不要自己写 FOR 循环读单元格，也不要换成 Element Text Should Be / Page Should Contain：'
         '它们断的是单格或整页，证明不了这些值在同一行。\n'
+        '- 提取变量（type 为 capture，步骤里带 capture）：把页面上的一处文字读进变量，后续断言引用它。\n'
+        '  · 读法：${raw}=    Get Text    ${定位变量}；输入框改用 Get Value。'
+        '不要用 Get Element Attribute 或 Execute Javascript，口径和回放不一致。\n'
+        '  · capture.mode 为 number：按出现顺序取第 capture.nth 个数字（从 1 数）。'
+        '用 Evaluate 配合正则 \\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)? 切分，'
+        '先匹配千分位，否则 1,234 会被拆成两个数。数量不够时直接 fail，'
+        '失败信息里带上原文，不要退回第一个数字。\n'
+        '  · capture.mode 为 text：${变量}=    Set Variable    ${raw}（保留 trim 后的原文）。\n'
+        '  · 变量名必须用 capture.var，不要改名：values_match 引用的就是它。\n'
+        '- 两值比较（intent.type 为 values_match）：左边 intent.left_var 是提取变量步骤存的变量，'
+        '右边是 intent.right_var（另一个变量）或这一步的目标元素。\n'
+        '  · 相等用 Should Be Equal As Strings，不相等用 Should Not Be Equal As Strings。\n'
+        '  · intent.compare 不是 text 时，两边都先去掉千分位再按数字比；转不成数字就按字符串比，'
+        '不要自己判断「哪一边应该是数字」。\n'
+        '  · 带最长等待时包一层 Wait Until Keyword Succeeds，两个值都要在重试体里现取：'
+        '在外面取一次再传进去，等待期间页面变了也不会重读。\n'
+        '  · 不要把期望值写死成录制那天的数字。这条断言的意义就是「回放时两处显示一致」，'
+        '写死之后数据一变就永久失败。\n'
         '- 新标签页用 Switch Window 配合 Wait Until Keyword Succeeds；frame 内操作前先 Select Frame。\n'
         '- 刷新页面（type 为 reload）用 Reload Page，不要写成 Go To 同一地址（重新请求的语义不同）。'
         '刷新后文档是新的，后续每条交互仍要先 Wait Until Element Is Visible。\n'
@@ -150,6 +169,8 @@ FRAMEWORK_RULES = {
         '    min_rows=<step.expect.min_rows>    timeout=<step.expect.timeout>\n'
         '  · expect 里为空或为 0 的参数直接省略，不要出现 expected= 这种空值。'
         'parse 为 none 时不要传 parse 和 min_rows。\n'
+        '  · expect.min_rows_var 非空时，min_rows 写那个变量转成的整数'
+        '（取不到值或不是数字就让它报错，不要当 0，也不要再写死 min_rows）。\n'
         '  · driver 的 options 必须已经配好下载目录：download.default_directory 指向 downloads 目录、'
         'download.prompt_for_download 为 False。项目里有现成的公共 resource 就只补这两个选项，'
         '不要重写整个 driver 初始化。\n'
@@ -171,6 +192,20 @@ FRAMEWORK_RULES = {
         '    await expect.poll(async () => { await page.reload(); return <row_assert.matches_call>; },'
         ' { timeout: <intent.timeout 毫秒>, intervals: [<intent.interval 毫秒，缺省 5000>] }).toBe(true);\n'
         '  · 不要用 locator.filter({ hasText }) 把多列条件拍成一串文字：列对不上也能通过。\n'
+        '- 提取变量（type 为 capture，步骤里带 capture）：把元素的值读进 const，后面断言引用它。\n'
+        '  · 读法：await locator.innerText()，输入框改用 inputValue()；都要 .trim()。\n'
+        '  · capture.mode 为 number：按出现顺序取第 capture.nth 个数字（从 1 数），'
+        '正则 /\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?/g，先匹配千分位，'
+        '否则 1,234 会被拆成两个数。数量不够时抛错并带上原文，不要退回第一个数字。\n'
+        '  · capture.mode 为 text：直接存 trim 后的字符串。\n'
+        '  · 变量名必须用 capture.var，不要改名。\n'
+        '- 两值比较（intent.type 为 values_match）：左边是 intent.left_var 变量，'
+        '右边是 intent.right_var 或这一步的目标元素。\n'
+        '  · 右边是元素时必须轮询：await expect.poll(async () => <读右边>, { timeout }).toBe(<左边>)。'
+        '不要先读一次再 expect(...)——统计数字通常是异步刷新的，读早了会被误判成不相等。\n'
+        '  · intent.compare 不是 text 时两边都归一成数字（去千分位）再比。\n'
+        '  · 失败信息里要带两个实际值，否则看不出是取错了数还是页面真的不一致。\n'
+        '  · 不要把期望值写死成录制那天的数字。\n'
         '- 新标签页用 context.waitForEvent("page")；frame 内用 page.frameLocator(目标 frame 的 url)。\n'
         '- 刷新页面（type 为 reload）用 page.reload()，不要写成 page.goto(page.url())：'
         '后者在 SPA 里可能根本不重载。\n'
@@ -226,6 +261,8 @@ FRAMEWORK_RULES = {
         '  · 也可以把 { expect: {...} } 直接传给 downloadFile 的第三个参数，省掉 verifyFile。\n'
         '  · expect 里为空或为 0 的键不要写。parse 为 none 时连 verifyFile 都省掉：'
         '文件存在、体积过线这两条已由 downloadFile 保证。\n'
+        '  · expect.min_rows_var 非空时，minRows 传那个变量转成的整数'
+        '（取不到值或不是数字就让它抛，不要当 0，也不要再写死 minRows）。\n'
         '  · 下载目录默认是项目根的 downloads/，不要改成绝对路径，也不要写死盘符。\n'
         '- 关闭浏览器（type 为 close）：写 await page.close()，位置就放在它那一步。'
         '不要写 browser.close()（关掉整个浏览器会让后续页面全部失效），也不要加 waitForTimeout。\n'
@@ -441,6 +478,11 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
             item['label'] = step['label']
         if step.get('url'):
             item['url'] = step['url']
+        # 取值只把「取什么、存成什么」交给写手，定位照旧走资源文件变量。
+        if step.get('type') == 'capture':
+            conf = step.get('capture') or {}
+            item['capture'] = {k: conf.get(k) for k in ('var', 'mode', 'nth')
+                               if conf.get(k) is not None}
         # 点击引起的跳转不单独记 goto，但要告诉写手「这一下真的跳走了」，
         # 否则写出来是「点完直接找下一个元素」，站点一慢就扑空。
         if step.get('nav_to'):
@@ -455,6 +497,13 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
                                   if intent.get(k) is not None}
                 item['row_assert'] = _row_assert_payload(
                     step, framework, vars_by_no.get(str(step.get('no'))))
+            elif intent.get('type') == 'values_match':
+                # 和 row_match 同理：只给「比哪两个值、什么关系」，不给定位。
+                # 右值是元素时定位照旧走 target 里的变量名。
+                item['intent'] = {k: intent.get(k) for k in
+                                  ('type', 'left_var', 'right_var', 'op', 'compare',
+                                   'timeout', 'interval', 'reload')
+                                  if intent.get(k) is not None}
             else:
                 item['intent'] = intent
             # 轮询刷新是写手最容易自作主张的一步：它会把「刷新后要重新登录」推断成
@@ -793,6 +842,10 @@ def _plan_step(step):
     for key in ('text', 'value', 'label', 'url', 'seconds'):
         if step.get(key) is not None:
             item[key] = step[key]
+    if step.get('type') == 'capture':
+        conf = step.get('capture') or {}
+        item['capture'] = {k: conf.get(k) for k in ('var', 'mode', 'nth')
+                           if conf.get(k) is not None}
     if step.get('intent'):
         intent = step['intent']
         if intent.get('type') == 'row_match':

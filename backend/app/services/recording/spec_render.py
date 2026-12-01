@@ -92,6 +92,9 @@ def _assert_line(step):
     timeout = _timeout_ms(step)
     opts = ' { timeout: %d }' % timeout if timeout else ''
 
+    if kind == 'values_match':
+        # 放在 target 解析之前：右值可能是另一个变量，那种情况下没有元素。
+        return _values_match_lines(step, intent, timeout)
     if kind == 'page_ready':
         state = intent.get('state') or 'load'
         return ["  await page.waitForLoadState('%s')" % state]
@@ -114,10 +117,73 @@ def _assert_line(step):
     return ['  await expect(%s).%s(%s)' % (expr, method, opts)]
 
 
+def _read_call(step, expr):
+    """读元素时用哪个方法：输入类控件读 value，其余读文本。和回放同一个口径。"""
+    tag = ((step.get('target') or {}).get('snap') or {}).get('tag') or ''
+    return 'inputValue()' if tag in ('input', 'textarea', 'select') else 'innerText()'
+
+
+def _capture_lines(step, unsupported):
+    """提取变量投影：读出来 → 按规则取 → 存成 const。
+
+    数字个数不够就抛错，和回放一样不凑数。投影要是静默取到第一个数，
+    自愈 agent 会拿着一个错的基准去比对，报出来的失败就指向别处了。
+    """
+    conf = step.get('capture') or {}
+    var = (conf.get('var') or '').strip()
+    expr = locator_expr(step.get('target'))
+    if not var or not expr:
+        unsupported.append('第 %s 步是提取变量，但缺少变量名或可用定位' % step.get('no'))
+        return ['  // 提取变量缺少变量名或定位：%s' % step.get('no')]
+    call = _read_call(step, expr)
+    mode = conf.get('mode') or 'number'
+    nth = int(conf.get('nth') or 1)
+    if mode == 'text':
+        return ['  const %s = (await %s.%s).trim()' % (var, expr, call)]
+    return [
+        '  const %s_raw = (await %s.%s).trim()' % (var, expr, call),
+        '  const %s_nums = __acNums(%s_raw)' % (var, var),
+        '  if (%s_nums.length < %d) throw new Error(`取值 %s：这段文字里只有 ${%s_nums.length} 个数字，取不到第 %d 个`)'
+        % (var, nth, var, var, nth),
+        '  const %s = %s_nums[%d]' % (var, var, nth - 1),
+    ]
+
+
+def _values_match_lines(step, intent, timeout):
+    """两值比较投影。右值是元素时用 expect.poll：统计数字是异步刷新的，
+    只读一次会把「还没刷完」误判成「不相等」。"""
+    left = (intent.get('left_var') or '').strip()
+    op = intent.get('op') or 'equal'
+    compare = intent.get('compare') or 'auto'
+    cmp = '===' if op == 'equal' else '!=='
+    op_text = '相等' if op == 'equal' else '不相等'
+    poll_opts = ', { timeout: %d }' % timeout if timeout else ''
+
+    def wrap(name):
+        return 'String(%s).trim()' % name if compare == 'text' else '__acNum(%s)' % name
+
+    right_var = (intent.get('right_var') or '').strip()
+    if right_var:
+        # 直接写「反向条件成立就抛」，比 if(!(a !== b)) 好读，也不容易看反。
+        bad = '===' if op == 'not_equal' else '!=='
+        return ['  if (%s %s %s) throw new Error(`要求两边%s，实际 %s = ${%s}，%s = ${%s}`)'
+                % (wrap(left), bad, wrap(right_var), op_text, left, left, right_var, right_var)]
+    expr = locator_expr(step.get('target'))
+    if not expr:
+        return ['  // 两值比较缺少右边元素：%s' % step.get('no')]
+    raw = '(await %s.%s).trim()' % (expr, _read_call(step, expr))
+    probe = raw if compare == 'text' else '__acNum(%s)' % raw
+    want = ('String(%s).trim()' % left) if compare == 'text' else '__acNum(%s)' % left
+    return ['  await expect.poll(async () => %s %s %s%s).toBe(true)'
+            % (probe, cmp, want, poll_opts)]
+
+
 def _step_lines(step, unsupported):
     kind = step.get('type')
     value = step.get('value')
 
+    if kind == 'capture':
+        return _capture_lines(step, unsupported)
     if kind == 'goto':
         return ['  await page.goto(%s, { waitUntil: \'domcontentloaded\' })' % js(step.get('url'))]
     if kind == 'reload':
@@ -179,6 +245,8 @@ def render(steps, title='AutoCase 录制回放', upto=None):
 
     body = []
     unsupported = []
+    uses_capture = any(s.get('type') == 'capture' for s in steps)
+    uses_match = any(((s.get('intent') or {}).get('type') == 'values_match') for s in steps)
     for step in steps:
         body.extend(_step_lines(step, unsupported))
 
@@ -192,8 +260,18 @@ def render(steps, title='AutoCase 录制回放', upto=None):
         '// 和回放共用同一份定位规格；改这里的定位等于改回放行为，请同步。',
         'import { test, expect } from \'@playwright/test\'',
         '',
-        'test(%s, async ({ page }) => {' % js(title),
     ]
+    # 数字切分和归一化必须和 values.extract_numbers / to_number 完全一致（回放与
+    # 「验证当前页面」都走那一份），否则投影会把「1,234 vs 1234」判成不等，
+    # 自愈 agent 就会去修一个其实没坏的地方。
+    if uses_capture or uses_match:
+        head.extend([
+            '// 与回放同一套数字规则：千分位先匹配，避免 1,234 被拆成两个数。',
+            'const __acNums = (s: string) => String(s).match(/\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?/g) || []',
+            "const __acNum = (s: string) => { const v = Number(String(s).replace(/,/g, '').trim()); return Number.isFinite(v) ? v : String(s).trim() }",
+            '',
+        ])
+    head.append('test(%s, async ({ page }) => {' % js(title))
     if dialog_accepts or dialog_dismiss:
         action = 'dismiss' if dialog_dismiss and not dialog_accepts else 'accept'
         head.append("  page.on('dialog', (dialog) => dialog.%s())" % action)

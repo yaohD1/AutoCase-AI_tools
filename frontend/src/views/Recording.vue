@@ -694,11 +694,14 @@
                 刷新页面
               </el-button>
               <el-button :icon="CircleCheck" :disabled="!canEdit" title="判断页面状态是否成立；可设「等到成立」" @click="openDraft('assert')">添加断言</el-button>
+              <el-button :icon="Tickets" :disabled="!canEdit" title="把页面上的一处文字读进变量，后面的断言可以引用它" @click="openDraft('capture')">提取变量</el-button>
               <el-button :icon="Clock" :disabled="!canEdit" title="无条件等待指定秒数" @click="openDraft('sleep')">固定等待</el-button>
               <el-button :icon="Pointer" :disabled="!canEdit" title="用视觉模型找缺口并拖动；限拼图缺口型" @click="openDraft('slider')">滑块验证</el-button>
               <el-button :icon="Postcard" :disabled="!canEdit" title="用视觉模型识别字符并填入；支持数字、字母、算术" @click="openDraft('captcha')">验证码</el-button>
-              <el-button :icon="Upload" :disabled="!canEdit" title="把工作区里的文件塞进上传控件；不会弹出系统文件对话框" @click="openDraft('upload')">导入文件</el-button>
-              <el-button :icon="Download" :disabled="!canEdit" title="等文件真正落地，再校验文件名、体积和行数" @click="openDraft('download')">校验下载</el-button>
+              <!-- 导入和下载合成一个「文件操作」：两者共用「拾取一个按钮 + 配一份文件相关的期望」，
+                   分成两个按钮只是把同一件事拆开摆，工具栏还多占一格（12 格正好四行三列）。
+                   方向在表单里切，默认落在导入。 -->
+              <el-button :icon="FolderOpened" :disabled="!canEdit" title="导入本地文件到上传控件，或校验点击后落下来的文件；方向在表单里切" @click="openFileDraft(null)">文件操作</el-button>
             </template>
             <template v-else>
             <el-dropdown trigger="click" placement="bottom-start" @command="onInsertTool">
@@ -719,17 +722,16 @@
               </template>
             </el-dropdown>
             <el-dropdown trigger="click" placement="bottom-start" @command="onMoreTool">
-              <el-button :icon="MoreFilled" :disabled="!canEdit" title="滑块验证 / 验证码 / 导入文件 / 校验下载">
+              <el-button :icon="MoreFilled" :disabled="!canEdit" title="滑块验证 / 验证码 / 文件操作">
                 更多<span class="toolbar-caret">▾</span>
               </el-button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <!-- 这四类都不自动识别：拖动在 DOM 里和滚滚动条一样，验证码图与普通缩略图没有可靠区别，
+                  <!-- 这三类都不自动识别：拖动在 DOM 里和滚滚动条一样，验证码图与普通缩略图没有可靠区别，
                        点「选择文件」弹的是系统对话框。让用户显式加一步最稳。 -->
                   <el-dropdown-item command="slider" title="用视觉模型找缺口并拖动；限拼图缺口型">滑块验证</el-dropdown-item>
                   <el-dropdown-item command="captcha" title="用视觉模型识别字符并填入">验证码</el-dropdown-item>
-                  <el-dropdown-item command="upload" divided title="把工作区里的文件塞进上传控件；不会弹出系统文件对话框">导入文件</el-dropdown-item>
-                  <el-dropdown-item command="download" title="等文件真正落地，再校验文件名、体积和行数">校验下载</el-dropdown-item>
+                  <el-dropdown-item command="file" divided title="导入本地文件到上传控件，或校验点击后落下来的文件">文件操作</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
@@ -1484,6 +1486,31 @@
             </div>
           </div>
 
+          <!-- 文件操作：一个入口、两个方向。导入和下载都从「拾取一个按钮」开始，
+               差别只在后面配什么期望，所以做成同一张卡里的开关，而不是两套表单。 -->
+          <div v-if="draft.kind === 'upload' || draft.kind === 'download'" class="file-seg-row">
+            <div class="file-seg" role="radiogroup" aria-label="文件操作方向">
+              <button
+                type="button"
+                role="radio"
+                :aria-checked="draft.kind === 'upload'"
+                :class="['file-seg-item', { 'is-on': draft.kind === 'upload' }]"
+                :disabled="!!draft.editNo"
+                :title="draft.editNo ? '已插入的步骤不能换方向；要换请删了重加' : '把工作区里的文件塞进上传控件'"
+                @click="switchFileDraft('upload')"
+              >导入</button>
+              <button
+                type="button"
+                role="radio"
+                :aria-checked="draft.kind === 'download'"
+                :class="['file-seg-item', { 'is-on': draft.kind === 'download' }]"
+                :disabled="!!draft.editNo"
+                :title="draft.editNo ? '已插入的步骤不能换方向；要换请删了重加' : '等点击后文件真正落地，再校验文件名、体积和行数'"
+                @click="switchFileDraft('download')"
+              >校验下载</button>
+            </div>
+          </div>
+
           <!-- 导入文件：拾取按钮 → 选本机文件（立刻传进工作区）→ 插入。
                文件不能记录本机绝对路径：换机器、进 CI 都会断，所以复制进 .assets/。 -->
           <div v-if="draft.kind === 'upload'" class="slider-body">
@@ -1544,7 +1571,15 @@
 
             <div class="poll-row">
               <span class="poll-label">文件名</span>
-              <el-input v-model="draft.downloadName" placeholder="留空 = 不限；可写 *.xlsx" style="width: 190px" />
+              <el-input
+                v-model="draft.downloadName"
+                placeholder="留空 = 不限；可写 *.xlsx"
+                style="width: 190px"
+                @change="syncDownloadParse"
+              />
+            </div>
+            <div class="field-hint">
+              填了后缀会顺手把下面的「内容校验」切成对应的解析器
             </div>
             <div class="poll-row">
               <span class="poll-label">最小体积</span>
@@ -1567,18 +1602,48 @@
                 <el-option label="Excel 行数" value="xlsx" />
                 <el-option label="CSV 行数" value="csv" />
               </el-select>
-              <template v-if="draft.downloadParse !== 'none'">
-                <span class="poll-label" style="margin-left: 12px">最少</span>
-                <el-input-number
-                  v-model="draft.downloadRows"
-                  :min="0"
-                  :max="100000"
-                  controls-position="right"
-                  size="small"
-                  style="width: 100px"
+            </div>
+            <!-- 行数可以填固定数字，也可以引用一个已提取的变量：导出条数本身是页面上的数时，
+                 写死只会在数据变多时误报。这里只做引用、不提供拾取——变量得先在工具栏
+                 「提取变量」里建好，两种入口各建一套会变成两个来源。 -->
+            <div v-if="draft.downloadParse !== 'none'" class="poll-row">
+              <span class="poll-label">最少</span>
+              <el-radio-group v-model="draft.downloadRowsUseVar" size="small">
+                <el-radio-button :label="false">数字</el-radio-button>
+                <el-radio-button :label="true">变量</el-radio-button>
+              </el-radio-group>
+              <el-input-number
+                v-if="!draft.downloadRowsUseVar"
+                v-model="draft.downloadRows"
+                :min="0"
+                :max="100000"
+                controls-position="right"
+                size="small"
+                style="width: 100px"
+              />
+              <el-select
+                v-else
+                v-model="draft.downloadRowsVar"
+                placeholder="选一个变量"
+                clearable
+                filterable
+                size="small"
+                style="width: 140px"
+              >
+                <el-option
+                  v-for="name in captureVars"
+                  :key="name"
+                  :label="`变量 ${name}`"
+                  :value="name"
                 />
-                <span class="poll-unit">行</span>
-              </template>
+              </el-select>
+              <span class="poll-unit">行</span>
+            </div>
+            <div
+              v-if="draft.downloadParse !== 'none' && draft.downloadRowsUseVar && !captureVars.length"
+              class="field-hint is-warn"
+            >
+              还没有可引用的变量：先去工具栏点「提取变量」，或把这里切回「数字」
             </div>
             <div class="poll-row">
               <span class="poll-label">超时</span>
@@ -1600,6 +1665,62 @@
             </div>
           </div>
 
+          <!-- 提取变量：把一处文字读进变量。纯读操作，停止录制后也能加。
+               存的是「取第几个数字」这条规则，不是录制那天的具体值。 -->
+          <div v-if="draft.kind === 'capture'" class="capture-body">
+            <div class="slider-field">
+              <span class="poll-label">目标</span>
+              <el-input v-model="draft.target" readonly placeholder="点右侧拾取，再点要提取的那段文字" />
+              <el-button
+                size="small"
+                :type="draft.picking ? 'warning' : 'default'"
+                :disabled="!canInspect"
+                :title="canInspect ? '在页面里点一下要提取的元素' : '浏览器已关闭，无法拾取'"
+                @click="pickForDraft('')"
+              >
+                {{ draft.picking ? '请点击…' : '拾取' }}
+              </el-button>
+            </div>
+
+            <template v-if="draft.captureMode === 'number'">
+              <div v-if="captureNumbers.length > 1" class="capture-picks">
+                <div class="capture-hint">这段文字里有 {{ captureNumbers.length }} 个数字，点一个存起来</div>
+                <div class="capture-chips">
+                  <button
+                    v-for="(num, i) in captureNumbers"
+                    :key="i"
+                    type="button"
+                    :class="['capture-chip', { 'is-on': draft.captureNth === i + 1 }]"
+                    @click="draft.captureNth = i + 1"
+                  >
+                    {{ num }}<i>第 {{ i + 1 }}</i>
+                  </button>
+                </div>
+              </div>
+              <div v-else-if="captureNumbers.length === 1" class="field-hint">
+                这段文字里只有 {{ captureNumbers[0] }} 一个数字，已自动选中
+              </div>
+              <div v-else-if="draft.target" class="field-hint is-warn">
+                这段文字里没有数字，切到「整段文字」才能提取
+              </div>
+            </template>
+
+            <div class="slider-field">
+              <span class="poll-label">提取方式</span>
+              <el-radio-group v-model="draft.captureMode" size="small">
+                <el-radio-button label="number">数字</el-radio-button>
+                <el-radio-button label="text">整段文字</el-radio-button>
+              </el-radio-group>
+            </div>
+            <div class="slider-field">
+              <span class="poll-label">变量名</span>
+              <el-input v-model="draft.captureVar" placeholder="如 total" maxlength="24" />
+            </div>
+            <div class="field-hint">
+              回放时现取，不写死当天的值；后面的断言用这个名字引用它
+            </div>
+          </div>
+
           <el-divider v-if="draft.kind === 'assert'" content-position="left">断言内容（可修改）</el-divider>
           <div v-if="draft.kind === 'assert'" class="form-grid">
             <el-select v-model="draft.intentType" placeholder="意图类型">
@@ -1611,40 +1732,176 @@
               />
             </el-select>
 
-            <!-- 不需要目标元素的断言（地址 / 整页文字）：与其摆一个灰掉的下拉，不如直接不显示 -->
-            <el-select
-              v-if="needsTarget(draft.intentType)"
-              v-model="draft.target"
-              clearable
-              placeholder="目标元素"
-            >
-              <el-option
-                v-for="item in aliasItems"
-                :key="item.alias"
-                :label="item.alias"
-                :value="item.alias"
-              >
-                <span class="alias-option">
-                  <span class="alias-option-name">{{ item.alias }}</span>
-                  <span class="alias-option-hint" :title="item.desc || ''">{{ item.hint }}</span>
-                </span>
-              </el-option>
-            </el-select>
-            <el-button
-              v-if="needsTarget(draft.intentType)"
-              :type="draft.picking ? 'warning' : 'default'"
-              :disabled="!canInspect"
-              :title="canInspect ? '' : '浏览器已关闭，无法再拾取元素'"
-              @click="pickForDraft"
-            >
-              {{ draft.picking ? '请在浏览器中点击元素…' : '拾取元素' }}
-            </el-button>
-            <el-input
-              v-if="needsValue(draft.intentType)"
-              v-model="draft.value"
-              placeholder="文字或值"
-              maxlength="500"
-            />
+            <!-- 目标元素只能现场拾取。以前这里还有个「已录元素」下拉，看着方便，
+                 但断言要成立，那个元素此刻就必须在页面上——选一条旧别名并不会让它重新出现。
+                 拾取时还会当场数一遍候选和唯一性，比复用旧定位更可信，所以列表整个去掉了。
+                 两值比较的右值另有位置（在下面那张卡里选变量或拾取元素）。 -->
+            <div v-if="showTargetPicker" class="slider-field">
+              <span class="poll-label">目标</span>
+              <el-input :model-value="draft.target || ''" readonly placeholder="点右侧拾取，再点页面上的元素" />
+              <el-button
+                size="small"
+                :type="draft.picking ? 'warning' : 'default'"
+                :plain="draft.picking"
+                :disabled="!canInspect"
+                :title="canInspect ? '在浏览器里点一下要断言的元素' : '浏览器已关闭，无法再拾取'"
+                @click="pickForDraft()"
+              >{{ draft.picking ? '请点击…' : '拾取' }}</el-button>
+            </div>
+            <div v-if="showTargetPicker && !draft.target && !canInspect" class="field-hint is-warn">
+              浏览器已关闭，拾不到元素了。要加带元素的断言，得重新开始一次录制；
+              不需要元素的可以先加：地址包含、整页文字、两值比较。
+            </div>
+            <!-- 值跟上面那行同一套列：目标行的标签列已经占掉 68px，
+                 值输入框如果还是通栏，两行的左缘就会差一截。 -->
+            <div v-if="needsValue(draft.intentType)" class="slider-field">
+              <span class="poll-label">{{ valueLabel(draft.intentType) }}</span>
+              <el-input
+                v-model="draft.value"
+                placeholder="文字或值"
+                maxlength="500"
+              />
+            </div>
+          </div>
+
+          <!-- 两值比较：两侧都可以是「变量」或「页面元素 + 取第几个数字」。
+               元素那一路插入时会自动补两条提取步骤，所以不用先去工具栏建变量——
+               只比一次的时候，变量是纯中间物，让用户为它跑两遍表单等于把一件事拆成三遍。 -->
+          <div v-if="draft.kind === 'assert' && draft.intentType === 'values_match'" class="match-body">
+            <div class="slider-field">
+              <span class="poll-label">左值</span>
+              <el-radio-group v-model="draft.matchLeftMode" size="small" style="justify-self: start">
+                <el-radio-button label="var">变量</el-radio-button>
+                <el-radio-button label="element">页面元素</el-radio-button>
+              </el-radio-group>
+            </div>
+            <div v-if="draft.matchLeftMode === 'var'" class="slider-field">
+              <span class="poll-label"></span>
+              <el-select v-model="draft.matchLeft" placeholder="选一个变量" clearable filterable>
+                <el-option
+                  v-for="name in captureVars"
+                  :key="name"
+                  :label="`变量 ${name}`"
+                  :value="name"
+                />
+              </el-select>
+            </div>
+            <template v-else>
+              <div class="slider-field">
+                <span class="poll-label"></span>
+                <el-input :model-value="draft.matchLeftTarget || ''" readonly placeholder="点右侧拾取，再点左边那个元素" />
+                <el-button
+                  size="small"
+                  :type="draft.picking && draft.pickField === 'match_left' ? 'warning' : 'default'"
+                  :plain="draft.picking && draft.pickField === 'match_left'"
+                  :disabled="!canInspect"
+                  :title="canInspect ? '在浏览器里点一下左边的元素' : '浏览器已关闭，无法再拾取'"
+                  @click="pickForDraft('match_left')"
+                >{{ draft.picking && draft.pickField === 'match_left' ? '请点击…' : '拾取' }}</el-button>
+              </div>
+              <div v-if="matchLeftNumbers.length > 1" class="capture-picks">
+                <div class="capture-hint">这段文字里有 {{ matchLeftNumbers.length }} 个数字，点一个来比</div>
+                <div class="capture-chips">
+                  <button
+                    v-for="(num, i) in matchLeftNumbers"
+                    :key="i"
+                    type="button"
+                    :class="['capture-chip', { 'is-on': draft.matchLeftPick.mode === 'number' && draft.matchLeftPick.nth === i + 1 }]"
+                    @click="draft.matchLeftPick = { mode: 'number', nth: i + 1 }"
+                  >
+                    {{ num }}<i>第 {{ i + 1 }}</i>
+                  </button>
+                </div>
+              </div>
+              <div v-else-if="draft.matchLeftTarget && draft.matchLeftPick.mode === 'number' && !matchLeftNumbers.length" class="field-hint is-warn">
+                这段文字里没有数字。换一个元素，或先用「提取变量」按整段文字取
+              </div>
+              <div v-else-if="draft.matchLeftPick.mode === 'text'" class="field-hint">
+                按整段文字比较（旧写法）
+              </div>
+            </template>
+            <div class="slider-field">
+              <span class="poll-label">关系</span>
+              <el-radio-group v-model="draft.matchOp" size="small">
+                <el-radio-button label="equal">相等</el-radio-button>
+                <el-radio-button label="not_equal">不相等</el-radio-button>
+              </el-radio-group>
+            </div>
+
+            <!-- 右值两种来源。默认「变量」：拿两个提取值互相比是最常见的用法，
+                 而元素那一路要先拾取，只有「页面上另有一处数字、不值得单独提取」时才用得上。 -->
+            <div class="slider-field">
+              <span class="poll-label">右值</span>
+              <el-radio-group v-model="draft.matchRightMode" size="small" style="justify-self: start">
+                <el-radio-button label="var">变量</el-radio-button>
+                <el-radio-button label="element">页面元素</el-radio-button>
+              </el-radio-group>
+            </div>
+            <template v-if="draft.matchRightMode === 'var'">
+              <div class="slider-field">
+                <span class="poll-label"></span>
+                <el-select v-model="draft.matchRight" placeholder="选另一个变量" clearable filterable>
+                  <el-option
+                    v-for="name in rightVarOptions"
+                    :key="name"
+                    :label="`变量 ${name}`"
+                    :value="name"
+                  />
+                </el-select>
+              </div>
+              <div v-if="!rightVarOptions.length" class="field-hint is-warn">
+                除左值外没有别的变量可选。再提取一处，或把右值切到「页面元素」
+              </div>
+            </template>
+            <template v-else>
+              <div class="slider-field">
+                <span class="poll-label">右边</span>
+                <el-input :model-value="draft.target || ''" readonly placeholder="点右侧拾取，再点页面上的元素" />
+                <el-button
+                  size="small"
+                  :type="draft.picking && draft.pickField === 'match_right' ? 'warning' : 'default'"
+                  :plain="draft.picking && draft.pickField === 'match_right'"
+                  :disabled="!canInspect"
+                  :title="canInspect ? '在浏览器里点一下右边那个元素' : '浏览器已关闭，无法再拾取'"
+                  @click="pickForDraft('match_right')"
+                >{{ draft.picking && draft.pickField === 'match_right' ? '请点击…' : '拾取' }}</el-button>
+              </div>
+              <div v-if="matchRightNumbers.length > 1" class="capture-picks">
+                <div class="capture-hint">这段文字里有 {{ matchRightNumbers.length }} 个数字，点一个来比</div>
+                <div class="capture-chips">
+                  <button
+                    v-for="(num, i) in matchRightNumbers"
+                    :key="i"
+                    type="button"
+                    :class="['capture-chip', { 'is-on': draft.matchRightPick.mode === 'number' && draft.matchRightPick.nth === i + 1 }]"
+                    @click="draft.matchRightPick = { mode: 'number', nth: i + 1 }"
+                  >
+                    {{ num }}<i>第 {{ i + 1 }}</i>
+                  </button>
+                </div>
+              </div>
+              <div v-else-if="draft.target && draft.matchRightPick.mode === 'number' && !matchRightNumbers.length" class="field-hint is-warn">
+                这段文字里没有数字。换一个元素，或先用「提取变量」按整段文字取
+              </div>
+              <div v-else-if="draft.matchRightPick.mode === 'text'" class="field-hint">
+                按整段文字比较（旧写法）
+              </div>
+              <div v-if="!canInspect && !draft.target" class="field-hint is-warn">
+                浏览器已关闭，拾不到元素了。这条只能改成「变量」，或重新开一次录制
+              </div>
+            </template>
+
+            <div v-if="!captureVars.length && (draft.matchLeftMode === 'var' || draft.matchRightMode === 'var')" class="field-hint is-warn">
+              还没有提取变量的步骤。把那一侧切到「页面元素」直接拾取，或先去工具栏点「提取变量」
+            </div>
+            <div v-else class="field-hint">
+              <template v-if="draft.matchLeftMode === 'element' || draft.matchRightMode === 'element'">
+                元素那一侧插入时会自动补一条「提取变量」（变量名取 cmp_1 / cmp_2，插入后能改）
+              </template>
+              <template v-else>
+                两个变量都在回放时现取；想直接拾两处来比，把对应一侧切到「页面元素」
+              </template>
+            </div>
           </div>
 
           <!-- 表格行断言：同一行里多列同时成立。拾取只是「认表」——点表格里任意一格，
@@ -1815,11 +2072,7 @@
               <span class="verify-val">{{ draft.verify.actual ?? '—' }}</span>
             </div>
             <div v-if="draft.verify.detail" class="verify-detail">{{ draft.verify.detail }}</div>
-            <div class="verify-note">
-              {{ draft.verify.poll
-                ? '轮询等待在插入时通常还没到那一步，现在不成立是正常的；它会在回放时按「最长等待」自己等到满足或超时。'
-                : '只反映点「验证」这一刻的页面，不是回放结论；断言写在操作之后时，现在不成立是正常的。' }}
-            </div>
+            <div class="verify-note">{{ verifyNote }}</div>
           </div>
 
           <div class="draft-actions">
@@ -2774,7 +3027,7 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Aim, ArrowDown, ArrowUp, Box, CircleCheck, Clock, Close, Connection, Delete, Document, Download, EditPen, Files, FolderOpened, Loading, MoreFilled, Plus, Pointer, Postcard, Refresh, Search, Setting, Tickets, Timer, Unlock, Upload, VideoCamera, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { Aim, ArrowDown, ArrowUp, Box, CircleCheck, Clock, Close, Connection, Delete, Document, EditPen, Files, FolderOpened, Loading, MoreFilled, Plus, Pointer, Postcard, Refresh, Search, Setting, Tickets, Timer, Unlock, VideoCamera, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import Sortable from 'sortablejs'
 import api from '../api'
 import PathPickerDialog from '../components/PathPickerDialog.vue'
@@ -2791,7 +3044,7 @@ const FRAMEWORKS = [
   { value: 'robot-selenium', label: 'Robot Framework（SeleniumLibrary）', short: 'Robot Framework' },
   { value: 'playwright-ts', label: 'Playwright TypeScript', short: 'Playwright TS' }
 ]
-const ASSERT_TYPES = ['visible', 'hidden', 'text_contains', 'text_equals', 'value_equals', 'enabled', 'url_contains', 'page_text_contains', 'row_match']
+const ASSERT_TYPES = ['visible', 'hidden', 'text_contains', 'text_equals', 'value_equals', 'enabled', 'url_contains', 'page_text_contains', 'row_match', 'values_match']
 // 行范围：任意一行（默认，抗插队/分页）、只认首行（最新一条）、自定义第几行。
 // custom 用在「表里就固定这几条、我认第 2 行」的场景：any 会放宽到全表，first 又对不上。
 const ROW_SCOPES = [
@@ -2802,7 +3055,7 @@ const ROW_SCOPES = [
 // 合并前的老类型 wait_visible / wait_hidden 只会从历史数据里读到，不再出现在下拉里，
 // 落到表单时由 LEGACY_WAIT 拆成 visible / hidden + 「允许等待」。
 const SLEEP_TYPES = ['sleep']
-const NEEDS_TARGET = new Set(['visible', 'hidden', 'text_contains', 'text_equals', 'value_equals', 'enabled', 'wait_visible', 'wait_hidden'])
+const NEEDS_TARGET = new Set(['visible', 'hidden', 'text_contains', 'text_equals', 'value_equals', 'enabled', 'wait_visible', 'wait_hidden', 'values_match'])
 const NEEDS_VALUE = new Set(['text_contains', 'text_equals', 'value_equals', 'url_contains', 'page_text_contains'])
 // 「是不是等待」不再看类型，而是看有没有给最长等待：给了就等到成立，没给就是立即判定。
 const MAX_WAIT_SECONDS = 3600
@@ -2812,7 +3065,7 @@ const INTENT_LABELS = {
   visible: '元素可见', hidden: '元素隐藏', text_contains: '文字包含', text_equals: '文字等于',
   value_equals: '值等于', enabled: '元素可用', url_contains: '地址包含',
   page_text_contains: '页面包含文字', wait_visible: '等待出现', wait_hidden: '等待消失', sleep: '固定等待',
-  page_ready: '等待加载', row_match: '表格行包含'
+  page_ready: '等待加载', row_match: '表格行包含', values_match: '两值比较'
 }
 // 「等待加载」的三档，与后端 ir.READY_STATES 一一对应。默认 load：
 // 用户说的「页面加载完」就是 window.onload，图片样式脚本都就绪那一档。
@@ -2828,11 +3081,11 @@ const STEP_LABELS = {
   goto: '打开页面', reload: '刷新', click: '点击', fill: '输入', select: '选择', press: '按键',
   dialog: '弹窗', new_page: '新标签页', call: '动作', close: '关闭浏览器',
   assert: '断言', wait: '等待', sleep: '固定等待', slider: '滑块验证', captcha: '验证码识别',
-  upload: '导入文件', download: '校验下载'
+  upload: '文件操作', download: '文件操作', capture: '提取变量'
 }
 // 动作调用用紫色系（kind-action 在样式里单独定义）：它不是一种操作，
 // 而是「一串操作的入口」，跟任何一种原子步骤共色都会让人误读。
-const STEP_TONES = { goto: 'info', reload: 'warning', click: 'primary', fill: 'primary', select: 'primary', press: 'primary', dialog: 'warning', new_page: 'info', assert: 'success', wait: 'warning', sleep: 'danger', call: 'action', slider: 'warning', captcha: 'warning', upload: 'primary', download: 'success', close: 'danger' }
+const STEP_TONES = { goto: 'info', reload: 'warning', click: 'primary', fill: 'primary', select: 'primary', press: 'primary', dialog: 'warning', new_page: 'info', assert: 'success', wait: 'warning', sleep: 'danger', call: 'action', slider: 'warning', captcha: 'warning', upload: 'primary', download: 'primary', close: 'danger', capture: 'success' }
 const STATE_LABELS = {
   idle: '未开始', starting: '启动中', recording: '录制中', stopping: '停止中', stopped: '已停止',
   cancelled: '已取消', failed: '失败', idle_timeout: '超时已停止', closed: '浏览器已关闭'
@@ -3466,6 +3719,42 @@ const recordedPages = computed(() => {
 const aliases = computed(() => session.value?.aliases || [])
 // 下拉里要能分清「删除」和「删除#2」：别名 + 它来自第几步。
 const aliasItems = computed(() => session.value?.alias_items || aliases.value.map((alias) => ({ alias, hint: '', desc: '' })))
+// 提取变量要让人看见「这段文字里有几个数字」：13/67 到底取 13 还是 67，只有用户知道，
+// 让他数「第几个」比让他看候选更容易错。text 来自 alias_items，是录制时抓的元素原文。
+// 两值比较的元素侧复用同一份候选——同一套规则，不该有两套数字数法。
+const PICK_NUMBER_RE = /\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?/g
+function numbersFor(alias) {
+  if (!alias) return []
+  const item = aliasItems.value.find(a => a.alias === alias)
+  return String(item?.text || '').match(PICK_NUMBER_RE) || []
+}
+const captureNumbers = computed(() => numbersFor(draft.value?.target))
+const matchLeftNumbers = computed(() => numbersFor(draft.value?.matchLeftTarget))
+const matchRightNumbers = computed(() => numbersFor(draft.value?.target))
+// 取值规则在步骤里是 {mode, nth}；缺省按「数字 / 第 1 个」，和 capture 的默认一致。
+function pickRuleOf(element) {
+  return { mode: (element && element.mode) || 'number', nth: Number(element && element.nth) || 1 }
+}
+// 反向：草稿里的「拾取到的别名 + 芯片选的规则」→ 预演用的取值来源。
+function elementSideOf(alias, pick) {
+  const rule = pick || {}
+  return { target: alias, mode: rule.mode || 'number', nth: Number(rule.nth) || 1 }
+}
+// 两值比较的左边只能引用已插入的提取变量步骤：手写一个变量名会得到永远取不到值的名字，
+// 而且要到回放（甚至生成之后）才暴露。
+const captureVars = computed(() => (steps.value || [])
+  .filter(s => s.type === 'capture' && s.capture && s.capture.var)
+  .map(s => s.capture.var))
+// 右值的变量列表去掉左值：拿一个变量跟它自己比永远成立，留着只会让人误选。
+const rightVarOptions = computed(
+  () => captureVars.value.filter(name => name !== (draft.value?.matchLeft || '')))
+// 元素拾取行的可见性。两值比较自己画「右值」那一行（变量或元素都在卡片里选），
+// 通用这行对它一律不渲染，否则选「页面元素」时会出现两个拾取按钮。
+const showTargetPicker = computed(() => {
+  const current = draft.value
+  if (!current || !needsTarget(current.intentType)) return false
+  return current.intentType !== 'values_match'
+})
 const picking = computed(() => !!session.value?.pick)
 const paused = computed(() => !!session.value?.paused)
 const pausing = ref(false)
@@ -3983,8 +4272,16 @@ function applySession(data) {
       // 行断言里这一格只是「认表」的锚点，不是断言目标：只拿它的别名回去读表头。
       draft.value.tableTarget = latest.target.alias
       loadTable(latest.target.alias)
+    } else if (draft.value.pickField === 'match_left') {
+      // 两值比较的左侧另存一个字段：两侧都可能是元素，共用一个 target 会互相覆盖。
+      draft.value.matchLeftTarget = latest.target.alias
+      // 换了元素，上一次选的「第几个」可能已经超出这段文字的数字个数。
+      draft.value.matchLeftPick = { mode: 'number', nth: 1 }
     } else {
       draft.value.target = latest.target.alias
+      if (draft.value.intentType === 'values_match') {
+        draft.value.matchRightPick = { mode: 'number', nth: 1 }
+      }
     }
     draft.value.picking = false
     draft.value.pickField = ''
@@ -6085,6 +6382,7 @@ function draftKindTypes(kind) {
   // 文件类同理：不是断言，只有自己的几个参数。
   if (kind === 'upload') return ['upload']
   if (kind === 'download') return ['download']
+  if (kind === 'capture') return ['capture']
   return ASSERT_TYPES
 }
 
@@ -6103,9 +6401,12 @@ const rowColumnsFull = computed(() => {
 })
 const DRAFT_TITLES = { assert: '添加断言', sleep: '固定等待', ready: '添加等待加载',
   slider: '添加滑块验证', captcha: '添加验证码识别',
-  upload: '添加导入文件', download: '添加下载校验' }
+  upload: '文件操作', download: '文件操作', capture: '提取变量' }
+// 编辑态标题只有一处，方向必须带上：清单里两种步骤都叫「文件操作」，
+// 不写方向就分不出正在改的是导入还是下载。
 const DRAFT_KIND_NAMES = { assert: '断言 / 等待', sleep: '固定等待', ready: '等待加载',
-  slider: '滑块验证', captcha: '验证码识别', upload: '导入文件', download: '下载校验' }
+  slider: '滑块验证', captcha: '验证码识别',
+  upload: '文件操作（导入）', download: '文件操作（校验下载）', capture: '提取变量' }
 const draftTitle = computed(() => {
   const current = draft.value
   if (!current) return '添加断言'
@@ -6117,7 +6418,8 @@ const insertLabel = computed(() => {
   if (draft.value?.editNo) return '保存修改'
   return ({ sleep: '插入固定等待', ready: '插入等待',
     slider: '插入滑块步骤', captcha: '插入验证码步骤',
-    upload: '插入导入步骤', download: '插入下载校验' })[draft.value?.kind] || '插入断言'
+    upload: '插入文件步骤', download: '插入文件步骤',
+    capture: '插入提取步骤' })[draft.value?.kind] || '插入断言'
 })
 
 // 三档的差别只在一句话里，选哪档要能立刻看懂在等什么。
@@ -6143,6 +6445,11 @@ const formSig = computed(() => {
     current.allowWait ? 1 : 0, current.timeout ?? '', current.interval ?? '', current.reload ? 1 : 0,
     // 表格条件也要进签名：改了列 / 值 / 行范围，上一次「验证当前页面」的结论就该作废。
     current.tableTarget || '', current.rowScope || '', current.rowScopeRows || '',
+    // 两值比较的四样：任一侧换来源 / 换元素 / 换第几个数字，旧结论都不再成立。
+    current.matchLeftMode || '', current.matchLeft || '', current.matchLeftTarget || '',
+    current.matchRightMode || '', current.matchRight || '',
+    JSON.stringify([current.matchLeftPick, current.matchRightPick]),
+    current.matchOp || '',
     JSON.stringify((current.columns || []).map((c) => [c.header, c.index, c.value]))].join('\u0001')
 })
 const formDirty = computed(() => !!draft.value?.parsed && formSig.value !== (draft.value?.parsedSig || ''))
@@ -6163,6 +6470,18 @@ const verifyTitle = computed(() => {
   return `当前页面状态：${result.ok ? '成立' : '不成立'}`
 })
 
+// 结论口径由后端给：两值比较要说明「预演按提取规则重跑了一次」，和普通断言的
+// 「只反映此刻」不是一回事，写死一句话在这里会误导。
+const verifyNote = computed(() => {
+  const result = draft.value?.verify
+  if (!result) return ''
+  if (result.note) return result.note
+  if (result.poll) {
+    return '轮询等待在插入时通常还没到那一步，现在不成立是正常的；它会在回放时按「最长等待」自己等到满足或超时。'
+  }
+  return '只反映点「验证」这一刻的页面，不是回放结论；断言写在操作之后时，现在不成立是正常的。'
+})
+
 // 表单一动，上一次「验证当前页面」的结论就过期了，留着会比没有更误导。
 watch(formSig, () => {
   if (draft.value && draft.value.verify) draft.value.verify = null
@@ -6180,9 +6499,30 @@ function draftSignature(d) {
     d.captchaAttempts, d.captchaTimeout,
     d.uploadAsset && d.uploadAsset.path,
     d.downloadName, d.downloadMinKb, d.downloadParse, d.downloadRows, d.downloadTimeout,
+    d.downloadRowsUseVar, d.downloadRowsVar,
+    d.matchLeft, d.matchOp, d.matchRight, d.matchRightMode,
+    d.matchLeftMode, d.matchLeftTarget, d.matchLeftPick, d.matchRightPick,
     d.allowWait, d.timeout, d.interval, d.reload,
     d.tableTarget, d.table, d.columns, d.rowScope, d.rowScopeRows, d.text
   ])
+}
+
+// 「文件操作」是一个入口、两个方向：导入（往上传控件塞文件）和下载（等文件落地再校验）。
+// 两者共用「拾取一个按钮 + 配一份文件期望」这套形状，分成两个按钮摆只是把同一件事拆开。
+// 记住上次用的方向：连着加几条下载校验时，不用每次都先切一下。
+let lastFileKind = 'upload'
+
+function openFileDraft(afterNo = null) {
+  openDraft(lastFileKind, afterNo)
+}
+
+// 已插入的步骤不能换方向：后端按步骤类型校验字段（upload 只收 file、download 只收 expect），
+// 换方向等于换一种步骤，得删了重加。
+function switchFileDraft(kind) {
+  const current = draft.value
+  if (!current || current.editNo || current.kind === kind) return
+  current.kind = kind
+  lastFileKind = kind
 }
 
 function openDraft(kind, afterNo = null, editNo = null) {
@@ -6239,7 +6579,28 @@ function openDraft(kind, afterNo = null, editNo = null) {
     downloadMinKb: 1,
     downloadParse: 'none',
     downloadRows: 2,
+    // 行数也可以引用一个已提取的变量：导出条数本身是页面上的数时，写死只会在数据变多时误报。
+    // 只引用、不在这儿拾取——变量统一在工具栏「提取变量」里建，两种入口各建一套会变成两个来源。
+    downloadRowsUseVar: false,
+    downloadRowsVar: '',
     downloadTimeout: 30,
+    // 提取变量：把一处文字读进变量。mode 为 number 时按出现顺序取第 nth 个数字，
+    // 存的是「第几个」这条规则而不是具体的值——数据变了回放照样对。
+    captureMode: 'number',
+    captureNth: 1,
+    captureVar: '',
+    // 两值比较：两侧都可以是变量或「页面元素 + 取第几个数字」。
+    // 没有变量时两边都默认「页面元素」——那是刚录完、还没提取过任何值的常见状态，
+    // 默认成变量会让表单一打开就是两个空下拉。
+    // pick 用对象而不是两个平铺字段：mode/nth 是「这条规则」的两半，拆开容易只改一半。
+    matchLeft: '',
+    matchLeftMode: captureVars.value.length ? 'var' : 'element',
+    matchLeftTarget: '',
+    matchLeftPick: { mode: 'number', nth: 1 },
+    matchOp: 'equal',
+    matchRight: '',
+    matchRightMode: captureVars.value.length > 1 ? 'var' : 'element',
+    matchRightPick: { mode: 'number', nth: 1 },
     // 两个拾取按钮共用一个 picking 状态，用它区分这次点的是哪个。
     pickField: '',
     // 高级默认收起，不勾就是立即断言。默认 30 秒比框架默认的 5 秒实用；
@@ -6319,7 +6680,15 @@ function openDraftForStep(step) {
     d.downloadMinKb = (Number(expect.min_bytes) || 0) / 1024
     d.downloadParse = expect.parse || 'none'
     d.downloadRows = expect.min_rows == null ? 2 : Number(expect.min_rows)
+    d.downloadRowsVar = expect.min_rows_var || ''
+    d.downloadRowsUseVar = !!d.downloadRowsVar
     d.downloadTimeout = expect.timeout == null ? 30 : Number(expect.timeout)
+  } else if (kind === 'capture') {
+    const cfg = step.capture || {}
+    d.target = (step.target && step.target.alias) || ''
+    d.captureMode = cfg.mode || 'number'
+    d.captureNth = Number(cfg.nth) || 1
+    d.captureVar = cfg.var || ''
   } else if (kind === 'ready') {
     d.state = intent.state || 'load'
     d.readyTimeout = intent.timeout == null ? READY_TIMEOUT_DEFAULT : Number(intent.timeout)
@@ -6335,6 +6704,20 @@ function openDraftForStep(step) {
     if (intent.timeout != null) d.timeout = Number(intent.timeout)
     if (intent.interval != null) d.interval = Number(intent.interval)
     d.reload = !!intent.reload
+    if (intent.type === 'values_match') {
+      // 两侧各自的来源。老数据没有 *_element，只有 right_var 或 target：
+      // target 那一路读的是整段文字，标成 text，别让表单把它悄悄改成「第 1 个数字」。
+      d.matchLeft = intent.left_var || ''
+      d.matchLeftMode = intent.left_element ? 'element' : 'var'
+      d.matchLeftTarget = (intent.left_element && intent.left_element.target) || ''
+      d.matchLeftPick = pickRuleOf(intent.left_element)
+      d.matchOp = intent.op || 'equal'
+      d.matchRight = intent.right_var || ''
+      d.matchRightMode = intent.right_var ? 'var' : 'element'
+      d.matchRightPick = intent.right_element
+        ? pickRuleOf(intent.right_element)
+        : { mode: 'text', nth: 1 }
+    }
     if (intent.type === 'row_match') {
       const table = intent.table || {}
       const headers = table.headers || []
@@ -6396,15 +6779,14 @@ function buildDraftEditPayload(current) {
   }
   if (current.kind === 'download') {
     if (!current.target) throw new Error('请先拾取触发下载的按钮')
-    const parse = current.downloadParse || 'none'
-    return { target_alias: current.target,
-      expect: {
-        name: (current.downloadName || '').trim(),
-        min_bytes: minBytesFromKb(current.downloadMinKb),
-        parse,
-        min_rows: parse === 'none' ? 0 : Number(current.downloadRows) || 0,
-        timeout: current.downloadTimeout
-      } }
+    return { target_alias: current.target, expect: downloadExpect(current) }
+  }
+  if (current.kind === 'capture') {
+    if (!current.target) throw new Error('请先拾取要提取的元素')
+    const name = (current.captureVar || '').trim()
+    if (!name) throw new Error('变量名不能为空')
+    return { target_alias: current.target, var: name,
+      mode: current.captureMode, nth: current.captureNth }
   }
   // 断言 / 等待：整条意图替换。换类型、改期望值、行断言改列都在里面。
   return { intent: buildFormIntent(current) }
@@ -6471,6 +6853,11 @@ function revealStep(no) {
 
 function needsTarget(type) { return NEEDS_TARGET.has(type) }
 function needsValue(type) { return NEEDS_VALUE.has(type) }
+// 同一个输入框在不同类型下要的是不同的东西：文字、值、地址。
+// 写上具体名字，用户不用回头看上面选的是哪种断言。
+const VALUE_LABELS = { text_contains: '文字', text_equals: '文字', value_equals: '值',
+  url_contains: '地址', page_text_contains: '文字' }
+function valueLabel(type) { return VALUE_LABELS[type] || '值' }
 
 async function parseDraft() {
   const current = draft.value
@@ -6636,6 +7023,10 @@ function onInsertTool(kind) {
 
 function onMoreTool(kind) {
   if (!canEdit.value) return
+  if (kind === 'file') {
+    openFileDraft()
+    return
+  }
   openDraft(kind)
 }
 
@@ -6771,6 +7162,47 @@ function buildFormIntent(current) {
   const intent = { type, target: null, value: null, seconds: null,
     timeout: null, interval: null, reload: false,
     table: null, columns: null, scope: null }
+  if (type === 'values_match') {
+    // 两侧各自是「变量」或「页面元素 + 取第几个」。元素侧不写 target：插入时走
+    // add_compare_steps，由它先把规则落成变量，落库的断言永远是「变量 vs 变量」。
+    const leftMode = current.matchLeftMode || 'var'
+    if (leftMode === 'var') {
+      const left = (current.matchLeft || '').trim()
+      if (!left) throw new Error('左边选一个变量，或把左值切到「页面元素」再拾取一个')
+      intent.left_var = left
+    } else {
+      if (!current.matchLeftTarget) throw new Error('左边还没拾取元素：点「拾取」再点页面上的元素')
+      intent.left_element = elementSideOf(current.matchLeftTarget, current.matchLeftPick)
+    }
+    intent.op = current.matchOp || 'equal'
+    intent.compare = 'auto'
+    intent.right_var = null
+    if ((current.matchRightMode || 'var') === 'var') {
+      const right = (current.matchRight || '').trim()
+      if (!right) throw new Error('右边选一个变量，或把右值切到「页面元素」再拾取一个')
+      if (leftMode === 'var' && right === (current.matchLeft || '').trim()) {
+        throw new Error('两边是同一个变量，这条断言永远成立，换一个吧')
+      }
+      intent.right_var = right
+    } else {
+      if (!current.target) throw new Error('右边还没拾取元素：点「拾取」再点页面上的元素')
+      intent.right_element = elementSideOf(current.target, current.matchRightPick)
+    }
+    // 编辑已有步骤只能改值、不能改形状：回放那侧只认 right_var / target，
+    // 「元素 + 取第几个」要多一条提取步骤，属于新插一条比较，不是改这一条。
+    if (current.editNo) {
+      if (intent.left_element) {
+        throw new Error('编辑已有步骤不能把左值换成「页面元素」；要比新的一对，直接插一条新的')
+      }
+      if (intent.right_element) {
+        if ((current.matchRightPick || {}).mode !== 'text') {
+          throw new Error('编辑已有步骤时，元素那侧只能按整段文字比；要比数字请插一条新的两值比较')
+        }
+        delete intent.right_element
+        intent.target = current.target
+      }
+    }
+  }
   if (type === 'row_match') {
     if (!current.table) throw new Error('请先拾取表格：点「拾取」，再点表格里任意一格')
     const columns = (current.columns || [])
@@ -6799,8 +7231,11 @@ function buildFormIntent(current) {
       intent.scope_rows = spec
     }
   }
-  if (needsTarget(type)) {
-    if (!current.target) throw new Error('请选择目标元素，或点击「拾取元素」')
+  // 两值比较的元素侧走 *_element（只有预演用），不占 target；唯一会用到 target 的
+  // 是「编辑老的变量 vs 元素」那一路，它在上面的分支里已经把 target 填好了。
+  const needsTargetHere = needsTarget(type) && type !== 'values_match'
+  if (needsTargetHere) {
+    if (!current.target) throw new Error('请先拾取目标元素：点「拾取」，再点页面上的那个元素')
     intent.target = current.target
   }
   if (needsValue(type)) {
@@ -6858,6 +7293,17 @@ function insertFromForm() {
     insertDownloadStep()
     return
   }
+  if (draft.value?.kind === 'capture') {
+    insertCaptureStep()
+    return
+  }
+  // 两值比较里只要有一侧是「页面元素」，就得先有变量：交给合并插入，一次把
+  // 两条提取 + 一条比较插进去。两侧都是变量时照旧走单条断言，产物和以前一样。
+  if (draft.value?.kind === 'assert' && draft.value.intentType === 'values_match'
+    && (draft.value.matchLeftMode === 'element' || draft.value.matchRightMode === 'element')) {
+    insertCompareSteps()
+    return
+  }
   let intent
   try {
     intent = buildFormIntent(draft.value)
@@ -6866,6 +7312,74 @@ function insertFromForm() {
     return
   }
   insertIntent(intent, draft.value.text)
+}
+
+async function insertCaptureStep() {
+  const current = draft.value
+  const alias = (current.target || '').trim()
+  if (!alias) {
+    ElMessage.warning('先拾取要提取的元素')
+    return
+  }
+  const name = (current.captureVar || '').trim()
+  if (!name) {
+    ElMessage.warning('给这个值起个变量名：后面的断言要用它引用')
+    return
+  }
+  current.inserting = true
+  try {
+    const { data } = await api.addRecordingCapture({
+      after_no: current.afterNo,
+      target_alias: alias,
+      var: name,
+      mode: current.captureMode,
+      nth: current.captureNth,
+    })
+    applySession(data)
+    closeDraft()
+    ElMessage.success(`已插入提取变量步骤：${name}`)
+  } catch (error) {
+    ElMessage.warning(errorText(error))
+  } finally {
+    current.inserting = false
+  }
+}
+
+async function insertCompareSteps() {
+  const current = draft.value
+  // 先过一遍和「插入断言」同一套校验：少了拾取、变量名不合法、两边同一个变量，
+  // 报错都来自 buildFormIntent，两个入口不会给出两种说法。
+  let intent
+  try {
+    intent = buildFormIntent(current)
+  } catch (error) {
+    ElMessage.warning(error.message)
+    return
+  }
+  const sideOf = (variable, element) => (element
+    ? { target_alias: element.target, mode: element.mode, nth: element.nth }
+    : { var: variable })
+  const left = sideOf(intent.left_var, intent.left_element)
+  const right = sideOf(intent.right_var, intent.right_element)
+  current.inserting = true
+  try {
+    const { data } = await api.addRecordingCompare({
+      after_no: current.afterNo || null,
+      op: intent.op,
+      compare: intent.compare,
+      left,
+      right,
+    })
+    const added = [left, right].filter((side) => side.target_alias).length
+    closeDraft()
+    applySession(data)
+    revealInserted(current.afterNo)
+    ElMessage.success(added ? `已插入 ${added} 条提取变量 + 1 条比较` : '已插入两值比较')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    current.inserting = false
+  }
 }
 
 async function insertSliderStep() {
@@ -6933,6 +7447,34 @@ function minBytesFromKb(kb) {
   return Math.max(1, Math.round(value * 1024))
 }
 
+// 文件名后缀直接定解析器：选错方向时报出来的是「只有 1 行，像是空表」，
+// 比选对时的报错难查得多——csv 解析器读 xlsx 能「解码成功」，只是数出来一行。
+function syncDownloadParse() {
+  const current = draft.value
+  if (!current) return
+  const name = String(current.downloadName || '').toLowerCase()
+  if (/\.(xlsx|xlsm|xls)$/.test(name)) current.downloadParse = 'xlsx'
+  else if (/\.csv$/.test(name)) current.downloadParse = 'csv'
+}
+
+// 下载校验的条件只在这里拼：插入和编辑共用一份，两个入口不会对「数字还是变量」给出两种结论。
+function downloadExpect(current) {
+  const parse = current.downloadParse || 'none'
+  const useVar = parse !== 'none' && !!current.downloadRowsUseVar
+  const varName = (current.downloadRowsVar || '').trim()
+  if (useVar && !varName) throw new Error('行数选了「变量」，但还没选具体的变量')
+  return {
+    name: (current.downloadName || '').trim(),
+    min_bytes: minBytesFromKb(current.downloadMinKb),
+    parse,
+    // 不校验内容时行数要归零，否则后端会按「0 行也算要求」记一条没意义的约束。
+    // 用变量时固定数字也归零：两个都留着，回放到底读哪个会变成猜。
+    min_rows: parse === 'none' || useVar ? 0 : Number(current.downloadRows) || 0,
+    min_rows_var: useVar ? varName : '',
+    timeout: current.downloadTimeout,
+  }
+}
+
 // 回放报告里那一行文件摘要。三个字段拼一句，缺哪个就少哪个。
 function fileSummary(file) {
   if (!file) return ''
@@ -6990,7 +7532,7 @@ async function insertUploadStep() {
     })
     applySession(data)
     closeDraft()
-    ElMessage.success('已插入导入文件步骤')
+    ElMessage.success('已插入文件步骤 · 导入')
   } catch (error) {
     ElMessage.warning(errorText(error))
   } finally {
@@ -7004,24 +7546,23 @@ async function insertDownloadStep() {
     ElMessage.warning('请先拾取触发下载的按钮')
     return
   }
-  const parse = current.downloadParse || 'none'
+  let expect
+  try {
+    expect = downloadExpect(current)
+  } catch (error) {
+    ElMessage.warning(error.message)
+    return
+  }
   current.inserting = true
   try {
     const { data } = await api.addRecordingDownload({
       after_no: current.afterNo,
       target: current.target,
-      expect: {
-        name: (current.downloadName || '').trim(),
-        min_bytes: minBytesFromKb(current.downloadMinKb),
-        parse,
-        // 不校验内容时行数要归零，否则后端会按「0 行也算要求」记一条没意义的约束。
-        min_rows: parse === 'none' ? 0 : Number(current.downloadRows) || 0,
-        timeout: current.downloadTimeout,
-      },
+      expect,
     })
     applySession(data)
     closeDraft()
-    ElMessage.success('已插入下载校验步骤')
+    ElMessage.success('已插入文件步骤 · 校验下载')
   } catch (error) {
     ElMessage.warning(errorText(error))
   } finally {
@@ -7094,6 +7635,16 @@ function intentDescription(intent, target) {
       const spec = String(intent.scope_rows || '').replace('-', '~')
       text += spec ? `（第 ${spec} 行）` : '（自定义行）'
     } else text += '（任意一行）'
+    if (intent.timeout) text += `，最多 ${intent.timeout} 秒`
+    return text
+  }
+  // 两值比较：左边是变量、右边是元素，不写变量名就等于没说在比什么——
+  // 套下面那套「类型 + 别名」只会得到「两值比较 「筛选结果」」，看不出比较的另一半。
+  if (intent.type === 'values_match') {
+    const left = intent.left_var || '变量'
+    const rightAlias = intent.target || (target && target.alias)
+    const right = intent.right_var ? `变量 ${intent.right_var}` : `「${rightAlias || '元素'}」`
+    let text = `${left} ${intent.op === 'not_equal' ? '≠' : '='} ${right}`
     if (intent.timeout) text += `，最多 ${intent.timeout} 秒`
     return text
   }
@@ -7190,6 +7741,16 @@ function stepDescription(step) {
       if (cfg.min_bytes) bits.push(`≥ ${formatBytes(cfg.min_bytes)}`)
       const tail = bits.length ? ` · ${bits.join(' · ')}` : ' · 有文件即可'
       return `校验下载「${step.target ? step.target.alias : '按钮'}」${tail}`
+    }
+    // 提取变量：把「取什么」和「存成什么」都写出来——只写「提取变量」等于没说，
+    // 而第几个数字恰恰是这一步最该一眼看到的东西（13/67 取 13 还是 67 全在这）。
+    case 'capture': {
+      const cfg = step.capture || {}
+      const name = cfg.var || '变量'
+      // 变量名放最前面：面板一行只放得下 13 个字左右，超了会截断，
+      // 而「存成什么」比「第几个数字」更该先看到（两者都能在表单里看，变量名还能被后面引用）。
+      if ((cfg.mode || 'number') === 'text') return `${name} = 整段文字`
+      return `${name} = 第 ${cfg.nth || 1} 个数字`
     }
     case 'assert':
     case 'wait': return intentDescription(step.intent, step.target)
@@ -9165,6 +9726,25 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .sleep-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 /* 滑块验证：一行选择器 + 一行参数，和固定等待的排版保持一致 */
 .slider-body { display:flex; flex-direction:column; gap:8px; }
+/* 提取变量：候选数字点选。13/67 里取哪个只有用户知道，所以不猜——列出来让他点。
+   只有一个数字时不显示这一段，用一句 field-hint 说明「已自动选中」。 */
+.capture-body { display:flex; flex-direction:column; gap:8px; }
+.capture-picks { display:flex; flex-direction:column; gap:6px; }
+.capture-hint { font-size:11.5px; color:var(--muted); }
+.capture-chips { display:flex; flex-wrap:wrap; gap:6px; }
+.capture-chip {
+  display:inline-flex; align-items:baseline; gap:5px; height:24px; padding:0 9px;
+  border:1px solid var(--line-field); border-radius:6px; background:var(--bg-card);
+  font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px;
+  color:var(--ink-2); cursor:pointer;
+  transition:border-color .14s ease, background .14s ease, color .14s ease;
+}
+.capture-chip i { font-style:normal; font-size:9.5px; color:var(--faint); }
+.capture-chip:hover { border-color:var(--line-field-hover); }
+.capture-chip.is-on { background:var(--accent-soft); border-color:var(--accent); color:var(--accent); }
+.capture-chip.is-on i { color:var(--accent); opacity:.7; }
+.field-hint.is-warn { color:var(--warn); }
+.match-body { display:flex; flex-direction:column; gap:8px; margin-top:10px; }
 /* 目标控件 / 导入的文件 这类「标签 + 输入框 + 按钮」的行。
    标签用固定列而不是自然宽度：「目标控件」4 字、「导入的文件」5 字，
    自然宽度会让两行输入框左缘差 12px，整张表看着歪。
@@ -9177,6 +9757,16 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .slider-body .poll-row { margin-top:2px; }
 /* 隐藏的原生文件选择器：只用来触发浏览器的选文件，界面上由「选择文件」按钮代劳 */
 .file-hidden { display:none; }
+/* 文件操作的方向开关：导入 / 校验下载。选中态沿用提取变量候选芯片那套（浅蓝底 + 蓝边 + 蓝字），
+   而不是「白底 + 投影」——草稿卡本身就是白底，白底药丸压在 #f2f5fa 上几乎看不出选没选。 */
+.file-seg-row { display:flex; align-items:center; gap:8px; }
+.file-seg { display:inline-flex; gap:2px; padding:2px; border-radius:8px; background:var(--bg-sunken); }
+.file-seg-item { border:1px solid transparent; background:transparent; padding:4px 12px; border-radius:6px; font-size:12.5px; color:var(--muted); cursor:pointer; transition:background .14s ease, color .14s ease, border-color .14s ease; }
+.file-seg-item:hover:not(:disabled):not(.is-on) { color:var(--ink); background:var(--bg-hover); }
+.file-seg-item.is-on { background:var(--accent-soft); border-color:var(--accent); color:var(--accent); font-weight:600; }
+/* 编辑态不允许换方向（等于换一种步骤类型），未选中的那侧淡出，当前方向仍然清楚 */
+.file-seg-item:disabled { cursor:default; }
+.file-seg-item:not(.is-on):disabled { opacity:.5; }
 .sleep-label { font-size:13px; color:var(--ink-2); }
 .sleep-unit { font-size:13px; color:var(--muted); }
 .sleep-hint { margin-left:4px; font-size:12px; color:var(--muted); }
@@ -9201,9 +9791,6 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .row-cond-col { width:112px; flex:0 0 auto; }
 .row-cond .el-input { flex:1 1 auto; min-width:0; }
 .row-assert code { font-family:var(--mono); font-size:11.5px; background:var(--bg-sunken); padding:0 3px; border-radius:3px; }
-.alias-option { display:flex; align-items:baseline; justify-content:space-between; gap:12px; }
-.alias-option-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.alias-option-hint { flex:none; color:var(--faint); font-size:11.5px; }
 .draft-actions { margin-top:12px; display:flex; align-items:center; justify-content:flex-end; gap:8px; }
 /* 编辑态的免责说明：和按钮同一行、靠左，不单独占一行把表单撑长 */
 .draft-actions-hint { margin-right:auto; font-size:11.5px; line-height:1.5; color:var(--muted); }

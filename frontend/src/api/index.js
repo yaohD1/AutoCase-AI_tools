@@ -396,6 +396,14 @@ batchDeleteTestcases(ids) {
     return api.delete('/automation/recording/teardown')
   },
   // 滑块验证：没有目标元素，只有容器选择器（可空）、重试次数、单次超时。
+  // 取值：把页面上的一处文字读进变量。纯读操作，停止录制后也能加。
+  addRecordingCapture(payload) {
+    return api.post('/automation/recording/capture', payload)
+  },
+  // 两值比较的合并插入：两侧直接拾元素时，后端一次补两条提取步骤 + 一条比较。
+  addRecordingCompare(payload) {
+    return api.post('/automation/recording/compare', payload)
+  },
   addRecordingSlider(payload) {
     return api.post('/automation/recording/slider', payload, { timeout: 30000 })
   },

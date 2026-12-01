@@ -1,0 +1,457 @@
+"""取值与两值比较：数字怎么切、变量怎么存、比较怎么判。
+
+重点在三处边界：
+- 13/67 里取第 2 个；千分位和小数不能被拆成两个数（1,234 不是 1 和 234）；
+- 数字个数不够时明确失败，不拿别的数字凑数——静默取错会生成一条看起来
+  完全正常的断言，比直接报错难查得多；
+- 两边都在回放时现取，失败信息要带上两个实际值。
+"""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from app.services.recording import intent, ir, replay, spec_render, values
+from app.services.recording.session import RecordingError, RecordingSession
+
+
+def _target(text, tag='span', mark=None):
+    snap = {'tag': tag, 'text': text}
+    if mark:
+        snap['id'] = mark
+    return ir.make_target(
+        snap, [],
+        {'kind': 'role', 'desc': "getByRole('%s', name='%s')" % (tag, text), 'count': 1},
+        'unique')
+
+
+def _pw_target(text, tag='span'):
+    """投影测试专用：要让 locator_expr 拿到 primary.spec。
+
+    make_target 造出来的 primary 只有 kind/desc/count（那是给界面看的），
+    投影读的是 spec.method + spec.args，缺了会当成「没有可用定位」。
+    """
+    return {
+        'alias': text,
+        'snap': {'tag': tag, 'text': text},
+        'candidates': [],
+        'primary': {'kind': 'role', 'desc': "getByRole('%s', name='%s')" % (tag, text),
+                    'count': 1,
+                    'spec': {'method': 'get_by_role', 'args': [tag, text], 'kwargs': {}}},
+        'status': 'unique',
+    }
+
+
+class _Loc:
+    """只实现取值需要的四个方法，别的一概不认——顺便证明取值不碰别的东西。"""
+
+    def __init__(self, text='', tag='span', value=''):
+        self.text = text
+        self.tag = tag
+        self.value = value
+
+    def evaluate(self, script):
+        return self.tag
+
+    def inner_text(self):
+        return self.text
+
+    def input_value(self):
+        return self.value
+
+
+class _Page:
+    def wait_for_timeout(self, ms):
+        pass
+
+
+class NumberSplitTest(unittest.TestCase):
+    def test_slash_keeps_order(self):
+        self.assertEqual(replay.extract_numbers('13/67'), ['13', '67'])
+
+    def test_thousand_separator_is_one_number(self):
+        # 顺序反了就会先匹配到 1 和 234，用户选「第 1 个」时拿到 1。
+        self.assertEqual(replay.extract_numbers('共 1,234 条，本页 10 条'), ['1,234', '10'])
+
+    def test_decimal(self):
+        self.assertEqual(replay.extract_numbers('共 12.5 万'), ['12.5'])
+
+    def test_no_number(self):
+        self.assertEqual(replay.extract_numbers('已启用'), [])
+        self.assertEqual(replay.extract_numbers(''), [])
+        self.assertEqual(replay.extract_numbers(None), [])
+
+    def test_to_number(self):
+        self.assertEqual(replay.to_number('1,234'), 1234)
+        self.assertEqual(replay.to_number('27'), 27)
+        self.assertIsNone(replay.to_number('已启用'))
+
+
+class ValueCompareTest(unittest.TestCase):
+    """比较口径只定义一处（values.py）：回放和「验证当前页面」的预演共用。"""
+
+    def test_both_numbers_compare_by_value(self):
+        for left, right in (('67', '67.0'), ('1,234', '1234'), ('067', '67')):
+            ok, shown = values.compare(left, right)
+            self.assertTrue(ok, (left, right))
+            # 展示按数字来，67 不该显示成 67.0
+            self.assertEqual(values.show(shown[0]), values.show(shown[1]))
+
+    def test_string_fallback_is_exact(self):
+        ok, shown = values.compare('共 67 件', '67')
+        self.assertFalse(ok)
+        self.assertEqual(shown, ('共 67 件', '67'))
+        # 中间空格也不忽略：字符串比的是全等
+        self.assertFalse(values.compare('共 67 件', '共  67 件')[0])
+
+    def test_number_mode_refuses_text(self):
+        with self.assertRaises(values.CompareError):
+            values.compare('共 67 件', '67', compare='number')
+
+    def test_text_mode_never_coerces(self):
+        self.assertFalse(values.compare('67', '67.0', compare='text')[0])
+
+    def test_not_equal_op(self):
+        self.assertTrue(values.compare('67', '68', op='not_equal')[0])
+        self.assertFalse(values.compare('67', '67.0', op='not_equal')[0])
+
+
+class ValuesMatchElementSideTest(unittest.TestCase):
+    """「页面元素 + 取第几个」这种一侧：只在预演还没插入的草稿时出现。
+
+    校验口径必须和「提取变量」一致（别名存在、方式合法、第几个在范围内），
+    否则预演能过、插入时后端另一套规则又拒，用户不知道该信哪个。
+    """
+
+    ALIASES = ['按钮']
+
+    def test_element_side_is_accepted_without_a_variable(self):
+        out = intent.validate({
+            'type': 'values_match', 'op': 'equal', 'compare': 'auto',
+            'left_element': {'target': '按钮', 'mode': 'number', 'nth': 2},
+            'right_var': 'total',
+        }, self.ALIASES)
+        self.assertEqual(out['left_element'], {'target': '按钮', 'mode': 'number', 'nth': 2})
+        self.assertIsNone(out['left_var'])
+
+    def test_unknown_alias_is_rejected(self):
+        with self.assertRaises(intent.IntentError):
+            intent.validate({'type': 'values_match',
+                             'left_element': {'target': '不在列表里', 'mode': 'number', 'nth': 1},
+                             'right_var': 'total'}, self.ALIASES)
+
+    def test_nth_out_of_range_is_rejected(self):
+        with self.assertRaises(intent.IntentError):
+            intent.validate({'type': 'values_match',
+                             'left_element': {'target': '按钮', 'mode': 'number', 'nth': 99},
+                             'right_var': 'total'}, self.ALIASES)
+
+    def test_one_side_is_still_required(self):
+        with self.assertRaises(intent.IntentError):
+            intent.validate({'type': 'values_match', 'right_var': 'total'}, self.ALIASES)
+
+
+class VarNameTest(unittest.TestCase):
+    def test_ok(self):
+        self.assertEqual(ir.check_var_name('  total  '), 'total')
+        self.assertEqual(ir.check_var_name('total_1'), 'total_1')
+
+    def test_reject(self):
+        for bad in ('', '1abc', 'a-b', 'a' * 30, 'a b'):
+            with self.assertRaises(ValueError):
+                ir.check_var_name(bad)
+
+    def test_reserved_word(self):
+        # 叫 class 会生成出 `const class = ...`，报错在几十行之后，很难联想到这里。
+        with self.assertRaises(ValueError):
+            ir.check_var_name('class')
+        with self.assertRaises(ValueError):
+            ir.check_var_name('await')
+
+
+class _Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name)
+        (self.ws / '.assets').mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def session(self, steps, picks=None):
+        session = RecordingSession('http://example.test/', workspace=str(self.ws))
+        session._steps = steps
+        session._picks = picks or []
+        for step in steps:
+            if step.get('target') and not step['target'].get('alias'):
+                step['target']['alias'] = '元素%d' % step['no']
+        return session
+
+    def recorded(self, text='共 27 条', no=1):
+        step = ir.make_step('click', no=no, target=_target(text), label=text)
+        step['target']['alias'] = text
+        return step
+
+
+class CaptureInsertTest(_Base):
+    def test_insert_number(self):
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total',
+                                  'mode': 'number', 'nth': 2})
+        step = session._steps[-1]
+        self.assertEqual(step['type'], 'capture')
+        self.assertEqual(step['capture'], {'mode': 'number', 'nth': 2, 'var': 'total'})
+
+    def test_default_nth_is_first(self):
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total'})
+        self.assertEqual(session._steps[-1]['capture']['nth'], 1)
+
+    def test_missing_alias(self):
+        session = self.session([self.recorded()])
+        with self.assertRaises(RecordingError):
+            session.add_capture_step({'var': 'total'})
+
+    def test_missing_var(self):
+        session = self.session([self.recorded()])
+        with self.assertRaises(RecordingError):
+            session.add_capture_step({'target_alias': '共 27 条'})
+
+    def test_duplicate_var(self):
+        # 同名变量会让后面的断言不知道引用的是哪一个，生成出来是两个重复赋值。
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total'})
+        with self.assertRaises(RecordingError) as ctx:
+            session.add_capture_step({'target_alias': '共 27 条', 'var': 'total'})
+        self.assertIn('已经用过', str(ctx.exception))
+
+    def test_bad_mode_and_nth(self):
+        session = self.session([self.recorded()])
+        with self.assertRaises(RecordingError):
+            session.add_capture_step({'target_alias': '共 27 条', 'var': 'a', 'mode': 'date'})
+        with self.assertRaises(RecordingError):
+            session.add_capture_step({'target_alias': '共 27 条', 'var': 'b', 'nth': 0})
+        with self.assertRaises(RecordingError):
+            session.add_capture_step({'target_alias': '共 27 条', 'var': 'c', 'nth': 99})
+
+    def test_insert_middle(self):
+        session = self.session([self.recorded('第一', no=1), self.recorded('第二', no=2)])
+        session.add_capture_step({'target_alias': '第一', 'var': 'total'}, after_no=1)
+        self.assertEqual([s['type'] for s in session._steps], ['click', 'capture', 'click'])
+
+
+class ValuesMatchInsertTest(_Base):
+    """两值比较的两种右值：变量对变量时这一步完全没有元素。"""
+
+    def session_with_vars(self):
+        session = self.session([self.recorded('共 915 条')])
+        session.add_capture_step({'target_alias': '共 915 条', 'var': 'total_product'})
+        session.add_capture_step({'target_alias': '共 915 条', 'var': 'product_total'})
+        return session
+
+    def test_var_vs_var_needs_no_target(self):
+        # 两个变量比较时页面上不需要任何东西：target 必须是 None，
+        # 否则回放会去页面找那个元素，而这一步本来跟页面无关。
+        session = self.session_with_vars()
+        checked = intent.validate({'type': 'values_match', 'left_var': 'total_product',
+                                   'right_var': 'product_total'}, ['共 915 条'])
+        session.add_intent_step(checked)
+        step = session._steps[-1]
+        self.assertEqual(step['type'], 'assert')
+        self.assertIsNone(step['target'])
+        self.assertEqual(step['intent']['right_var'], 'product_total')
+
+    def test_var_vs_element_keeps_target(self):
+        session = self.session_with_vars()
+        checked = intent.validate({'type': 'values_match', 'left_var': 'total_product',
+                                   'target': '共 915 条'}, ['共 915 条'])
+        session.add_intent_step(checked)
+        step = session._steps[-1]
+        self.assertEqual(step['target']['alias'], '共 915 条')
+        self.assertIsNone(step['intent']['right_var'])
+
+
+class CaptureRunTest(unittest.TestCase):
+    def run_capture(self, text, nth=1, mode='number', tag='span', value=''):
+        step = {'type': 'capture', 'target': {'alias': 't'},
+                'capture': {'var': 'total', 'mode': mode, 'nth': nth}}
+        variables = {}
+        with mock.patch.object(replay, '_locator',
+                               lambda p, t, f: (_Loc(text, tag, value), {'kind': 'x'})):
+            chosen, poll = replay._do_capture(step, _Page(), 'playwright-ts', variables)
+        return variables, poll
+
+    def test_take_second_number(self):
+        variables, poll = self.run_capture('13/67', 2)
+        self.assertEqual(variables['total'], '67')
+        self.assertEqual(poll['capture']['raw'], '13/67')
+        self.assertEqual(poll['capture']['value'], '67')
+
+    def test_take_first_number(self):
+        variables, _ = self.run_capture('共 27 条', 1)
+        self.assertEqual(variables['total'], '27')
+
+    def test_text_mode(self):
+        variables, _ = self.run_capture('  已启用  ', mode='text')
+        self.assertEqual(variables['total'], '已启用')
+
+    def test_input_uses_value(self):
+        # 输入框里的数字在 innerText 里看不到。
+        variables, _ = self.run_capture('', tag='input', value='27')
+        self.assertEqual(variables['total'], '27')
+
+    def test_not_enough_numbers(self):
+        with self.assertRaises(replay.ReplayError) as ctx:
+            self.run_capture('13/67', 3)
+        message = str(ctx.exception)
+        self.assertIn('只有 2 个数字', message)
+        self.assertIn('第 3 个', message)
+
+
+class ValuesMatchTest(unittest.TestCase):
+    def match(self, left, right_text, op='equal', compare='auto', right_var=None,
+              variables=None):
+        intent_obj = {'type': 'values_match', 'left_var': 'total', 'op': op,
+                      'compare': compare}
+        if right_var:
+            intent_obj['right_var'] = right_var
+        table = dict(variables or {'total': left})
+        target = None if right_var else {'alias': 'stat'}
+        with mock.patch.object(replay, '_locator',
+                               lambda p, t, f: (_Loc(right_text), {'kind': 'x'})):
+            replay._match_values(intent_obj, target, _Page(), 'playwright-ts', 0, table)
+
+    def test_equal(self):
+        self.match('67', '67')
+
+    def test_equal_with_thousand_separator(self):
+        # 页面写 1,234、变量里是 1234，按数字比应当成立。
+        self.match('1,234', '1234')
+
+    def test_equal_with_decimal_form(self):
+        self.match('27', '27.00')
+
+    def test_not_equal(self):
+        self.match('67', '68', op='not_equal')
+
+    def test_fail_reports_both_values(self):
+        with self.assertRaises(replay.ReplayError) as ctx:
+            self.match('27', '23')
+        message = str(ctx.exception)
+        self.assertIn('total = 27', message)
+        self.assertIn('stat = 23', message)
+
+    def test_element_text_with_extra_words_hints_next_step(self):
+        # 右边读的是整段文字时，失败信息要说清「先加一步提取变量」，而不是让人去查业务。
+        with self.assertRaises(replay.ReplayError) as ctx:
+            self.match('27', '共 23 条')
+        self.assertIn('提取变量', str(ctx.exception))
+
+    def test_number_mode_rejects_text(self):
+        with self.assertRaises(replay.ReplayError) as ctx:
+            self.match('27', '已启用', compare='number')
+        self.assertIn('不是数字', str(ctx.exception))
+
+    def test_missing_variable(self):
+        with self.assertRaises(replay.ReplayError) as ctx:
+            self.match('27', '27', variables={'other': 'x'})
+        self.assertIn('还没有值', str(ctx.exception))
+
+    def test_two_variables(self):
+        self.match('77', '77', right_var='filtered',
+                   variables={'total': '77', 'filtered': '77'})
+
+    def test_text_mode_is_exact(self):
+        self.match('27', '27.0', compare='text', op='not_equal')
+
+
+class ValidateTest(unittest.TestCase):
+    ALIASES = ['stat']
+
+    def test_minimal(self):
+        out = intent.validate({'type': 'values_match', 'left_var': 'total',
+                               'target': 'stat'}, self.ALIASES)
+        self.assertEqual(out['left_var'], 'total')
+        self.assertEqual(out['op'], 'equal')
+        self.assertEqual(out['compare'], 'auto')
+        self.assertEqual(out['target'], 'stat')
+        self.assertIsNone(out['right_var'])
+
+    def test_two_vars(self):
+        out = intent.validate({'type': 'values_match', 'left_var': 'total',
+                               'right_var': 'filtered', 'op': 'not_equal'}, self.ALIASES)
+        self.assertIsNone(out['target'])
+        self.assertEqual(out['right_var'], 'filtered')
+
+    def test_needs_a_right_side(self):
+        with self.assertRaises(intent.IntentError):
+            intent.validate({'type': 'values_match', 'left_var': 'total'}, self.ALIASES)
+
+    def test_bad_op(self):
+        with self.assertRaises(intent.IntentError):
+            intent.validate({'type': 'values_match', 'left_var': 'total',
+                             'target': 'stat', 'op': 'gt'}, self.ALIASES)
+
+    def test_not_offered_to_model(self):
+        # 模型看不到页面上的变量，让它产出这个类型只会编出取不到值的名字。
+        self.assertNotIn('values_match', ir.CONDITION_INTENT_TYPES)
+        self.assertIn('values_match', ir.MANUAL_INTENT_TYPES)
+
+
+class RenderTest(unittest.TestCase):
+    def test_capture_and_match(self):
+        steps = [
+            {'no': 1, 'type': 'capture', 'target': _pw_target('共 27 条'),
+             'capture': {'var': 'total', 'mode': 'number', 'nth': 2}},
+            {'no': 2, 'type': 'assert', 'target': _pw_target('27'),
+             'intent': {'type': 'values_match', 'left_var': 'total',
+                        'op': 'equal', 'compare': 'auto', 'timeout': 10}},
+        ]
+        out = spec_render.render(steps, title='t')
+        code = out['code']
+        self.assertIn('__acNums', code)
+        self.assertIn('const total = total_nums[1]', code)
+        self.assertIn('expect.poll', code)
+        self.assertEqual(out['unsupported'], [])
+
+    def test_text_mode_has_no_number_logic(self):
+        steps = [{'no': 1, 'type': 'capture', 'target': _pw_target('已启用'),
+                  'capture': {'var': 'status', 'mode': 'text', 'nth': 1}}]
+        code = spec_render.render(steps, title='t')['code']
+        self.assertIn('const status = (await', code)
+        self.assertNotIn('status_nums', code)
+
+    def test_two_variables_do_not_poll(self):
+        steps = [{'no': 1, 'type': 'assert',
+                  'intent': {'type': 'values_match', 'left_var': 'total',
+                             'right_var': 'filtered', 'op': 'not_equal',
+                             'compare': 'auto'}}]
+        code = spec_render.render(steps, title='t')['code']
+        self.assertIn('throw new Error', code)
+        self.assertNotIn('expect.poll', code)
+
+
+class RenameTest(_Base):
+    def test_rename_updates_references(self):
+        """改变量名要连后面的引用一起改，否则断言指向一个不存在的名字。"""
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total'})
+        session.add_intent_step(intent.validate(
+            {'type': 'values_match', 'left_var': 'total', 'target': '共 27 条'},
+            session.aliases()))
+        capture = [s for s in session._steps if s['type'] == 'capture'][0]
+        session.update_step(capture['no'], {'var': 'sum'})
+        assert_step = [s for s in session._steps if s['type'] == 'assert'][0]
+        self.assertEqual(assert_step['intent']['left_var'], 'sum')
+
+    def test_rename_rejects_taken_name(self):
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total'})
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'other'})
+        first = [s for s in session._steps if s['type'] == 'capture'][0]
+        with self.assertRaises(RecordingError):
+            session.update_step(first['no'], {'var': 'other'})
+
+
+if __name__ == '__main__':
+    unittest.main()

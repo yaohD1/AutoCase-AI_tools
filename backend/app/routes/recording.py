@@ -653,6 +653,50 @@ def add_recording_step():
         return _error(str(exc), 400)
 
 
+@recording_bp.route('/automation/recording/capture', methods=['POST'])
+def add_recording_capture():
+    """插入一步「取值」：把页面上的一处文字读出来存进变量。
+
+    和点击、输入不同，这一步不改变页面，所以停止录制之后也能加。
+    变量名在这里就查重，不留到回放：同名变量会让后面的断言指向不明，
+    生成出来也是两个重复赋值，从脚本里很难看出问题出在哪。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    body = request.get_json(silent=True) or {}
+    try:
+        after_no = body.get('after_no')
+        after_no = int(after_no) if after_no is not None else None
+        return jsonify(session.add_capture_step({
+            'target_alias': body.get('target_alias'),
+            'var': body.get('var'),
+            'mode': body.get('mode'),
+            'nth': body.get('nth'),
+        }, after_no=after_no)), 200
+    except (RecordingError, TypeError, ValueError) as exc:
+        return _error(str(exc), 400)
+
+
+@recording_bp.route('/automation/recording/compare', methods=['POST'])
+def add_recording_compare():
+    """一次插入「取两个值 + 比一次」。
+
+    两值比较的表单里直接拾两侧时走这里：三次单独调用中间任意一次失败，都会留下
+    两条没人引用的提取步骤，用户在列表里看不出那是废的。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    body = request.get_json(silent=True) or {}
+    try:
+        after_no = body.get('after_no')
+        after_no = int(after_no) if after_no is not None else None
+        return jsonify(session.add_compare_steps(body, after_no=after_no)), 200
+    except (RecordingError, TypeError, ValueError) as exc:
+        return _error(str(exc), 400)
+
+
 @recording_bp.route('/automation/recording/slider', methods=['POST'])
 def add_recording_slider():
     """插入一步「滑块验证」。

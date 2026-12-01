@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from app.services.recording import assets, emit, files, files_bundle, ir
+from app.services.recording import assets, emit, files, files_bundle, ir, replay
 from app.services.recording.session import RecordingError, RecordingSession
 
 
@@ -440,9 +440,56 @@ class SessionGuardTest(unittest.TestCase):
         self.assertEqual(expect['min_rows'], 1000000)
         self.assertEqual(expect['timeout'], 180)
 
+    def test_download_accepts_min_rows_var(self):
+        """行数引用变量：固定数字留着但回放不用它，两边不会「到底读哪个」靠猜。"""
+        self._run('_add_download', {
+            'target': '选择文件',
+            'expect': {'parse': 'xlsx', 'min_rows': 2, 'min_rows_var': 'total_count'},
+        })
+        expect = self.session._steps[0]['expect']
+        self.assertEqual(expect['min_rows_var'], 'total_count')
+
+    def test_download_rejects_bad_var_name(self):
+        with self.assertRaises(RecordingError):
+            self._run('_add_download', {
+                'target': '选择文件',
+                'expect': {'parse': 'xlsx', 'min_rows_var': '1abc'},
+            })
+
     def test_download_without_target(self):
         with self.assertRaises(RecordingError):
             self.session._add_download({'expect': {}}, None)
+
+
+class MinRowsVariableTest(unittest.TestCase):
+    """回放时把「至少几行」算出来：取不到变量就报错，不能静默当 0。
+
+    退回 0 等于整条行数校验消失，而它的表现是「校验通过」——比直接报错难查得多。
+    """
+
+    def test_fixed_number_is_unchanged(self):
+        self.assertEqual(replay.min_rows_of({'min_rows': 2}, {}), 2)
+
+    def test_variable_wins_over_the_fixed_number(self):
+        self.assertEqual(
+            replay.min_rows_of({'min_rows': 2, 'min_rows_var': 'total'}, {'total': '67'}), 67)
+
+    def test_thousand_separator(self):
+        self.assertEqual(
+            replay.min_rows_of({'min_rows_var': 'total'}, {'total': '1,234'}), 1234)
+
+    def test_missing_variable_is_an_error(self):
+        with self.assertRaises(replay.ReplayError) as caught:
+            replay.min_rows_of({'min_rows_var': 'total'}, {})
+        self.assertIn('还没有值', str(caught.exception))
+
+    def test_non_numeric_variable_is_an_error(self):
+        with self.assertRaises(replay.ReplayError) as caught:
+            replay.min_rows_of({'min_rows_var': 'total'}, {'total': '共 67 条'})
+        self.assertIn('不是数字', str(caught.exception))
+
+    def test_negative_clamps_to_zero(self):
+        self.assertEqual(replay.min_rows_of({'min_rows_var': 'total'}, {'total': -5}), 0)
 
 
 if __name__ == '__main__':

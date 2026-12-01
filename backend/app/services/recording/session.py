@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 from app.services.recording import intent as intent_mod
 from app.services.recording import actions as actions_mod
 from app.services.recording import assets, files
-from app.services.recording import emit, ir, progress, table_probe, verify, winwindows
+from app.services.recording import emit, ir, progress, table_probe, values, verify, winwindows
 from app.services.recording.ask_pool import STOP_DELAY_SECONDS as ASK_STOP_DELAY_SECONDS
 from app.services.recording.ask_pool import AskPool, disabled_snapshot
 from app.services.recording.locators import (PW_SEMANTIC_KINDS, RF_SEMANTIC_KINDS,
@@ -402,7 +402,10 @@ NAV_FROM_CLICK_SECONDS = 1.5
 STEP_TITLES = {'goto': '打开', 'reload': '刷新', 'click': '点击', 'fill': '输入', 'select': '选择',
                'press': '按键', 'dialog': '弹窗',
                'new_page': '标签页', 'assert': '断言', 'wait': '等待', 'sleep': '等待',
-               'slider': '滑块验证', 'captcha': '验证码识别', 'close': '关闭浏览器'}
+               'slider': '滑块验证', 'captcha': '验证码识别', 'close': '关闭浏览器',
+               # 下面几类也要有名字：元素下拉的「第 N 步 · xx」直接取这张表，
+               # 缺了就会把内部类型名（capture / upload）暴露给用户。
+               'call': '动作', 'upload': '文件操作', 'download': '文件操作', 'capture': '提取变量'}
 STATUS_LABELS = {'unique': '唯一定位', 'fragile': '结构定位', 'ambiguous': '定位不唯一', 'stale': '定位已变化'}
 STATUS_TONES = {'unique': 'ok', 'fragile': 'warn', 'ambiguous': 'bad'}
 # 就地编辑允许改的字段。参数类字段只改值；target_alias 是「换元素」的入口——
@@ -424,6 +427,9 @@ EDITABLE_FIELDS = {
     'click': ('settle',),
     # 滑块 / 验证码的参数都在 step 上（不是 target）：改它不碰页面，纯数据。
     'slider': ('selector', 'attempts', 'timeout'),
+    # 提取变量是纯读操作：改取法、改第几个数字、改变量名都不碰页面，停止录制后也能改。
+    # 换元素走统一的 target_alias。
+    'capture': ('mode', 'nth', 'var'),
     'captcha': ('selector', 'input_selector', 'charset', 'length', 'attempts', 'timeout'),
     # 导入：换文件（path 由前端传资产相对路径），换控件（target_alias）。
     # 下载：换校验条件，换触发按钮。
@@ -497,16 +503,26 @@ def _clean_expect(expect):
 
     min_rows 写成一千万、timeout 写成半小时，都会让一次回放卡到没法用；
     parse 认不出来就退回 none（只看存在和体积），不要因为一个可选字段就整步失败。
+
+    min_rows_var 和 min_rows 二选一：导出条数本身是页面上的数时，用变量表达
+    「至少和页面说的一样多」，那条固定数字就作废（回放优先读变量）。
     """
     expect = expect if isinstance(expect, dict) else {}
     parse = str(expect.get('parse') or 'none').strip().lower()
     if parse not in ir.DOWNLOAD_PARSERS:
         parse = 'none'
+    min_rows_var = str(expect.get('min_rows_var') or '').strip()
+    if min_rows_var:
+        try:
+            min_rows_var = ir.check_var_name(min_rows_var)
+        except ValueError as exc:
+            raise RecordingError(str(exc)) from exc
     return {
         'name': str(expect.get('name') or '').strip()[:80],
         'min_bytes': _clamp(expect.get('min_bytes'), 0, 1024 * 1024 * 1024, 0),
         'parse': parse,
         'min_rows': _clamp(expect.get('min_rows'), 0, 1000000, 0),
+        'min_rows_var': min_rows_var,
         'timeout': _clamp(expect.get('timeout'), 5, 180, 30),
     }
 
@@ -1027,6 +1043,9 @@ class RecordingSession(object):
                 'alias': alias,
                 'hint': ('第 %d 步 · %s' % (no, STEP_TITLES.get(kind, kind))) if no else '拾取',
                 'desc': (target.get('primary') or {}).get('desc'),
+                # 元素上的原文（录制时抓的，最多 80 字）。「提取变量」要拿它算出
+                # 「这段文字里有几个数字」让用户点选，否则只能让人自己数是第几个。
+                'text': ((target.get('snap') or {}).get('text') or '')[:80],
             })
         return items
 
@@ -1578,7 +1597,48 @@ class RecordingSession(object):
             # 先换元素：后面处理 file 时要按新控件决定旧的 input 路径还留不留。
             if 'target_alias' in changes:
                 self._replace_step_target(step, changes.get('target_alias'))
-            if kind == 'goto':
+            if kind == 'capture':
+                conf = dict(step.get('capture') or {})
+                old_var = conf.get('var')
+                if 'mode' in changes:
+                    mode = str(changes.get('mode') or '').strip()
+                    if mode not in ir.CAPTURE_MODES:
+                        raise RecordingError('取值方式只能是 %s' % ' / '.join(ir.CAPTURE_MODES))
+                    conf['mode'] = mode
+                if 'nth' in changes:
+                    try:
+                        nth = int(changes.get('nth'))
+                    except (TypeError, ValueError):
+                        raise RecordingError('取第几个数字必须是整数')
+                    if not 1 <= nth <= ir.MAX_CAPTURE_INDEX:
+                        raise RecordingError('取第几个数字需在 1 ~ %d 之间' % ir.MAX_CAPTURE_INDEX)
+                    conf['nth'] = nth
+                if 'var' in changes:
+                    try:
+                        var = ir.check_var_name(changes.get('var'))
+                    except ValueError as exc:
+                        raise RecordingError(str(exc))
+                    for other in self._steps:
+                        if other is not step and other.get('type') == 'capture' \
+                                and (other.get('capture') or {}).get('var') == var:
+                            raise RecordingError('变量名 %s 已经用过了，换一个' % var)
+                    conf['var'] = var
+                    # 改名要连后面的引用一起改。否则断言还指着一个已经不存在的变量名，
+                    # 到回放才报「变量未定义」，而用户刚才只是想把名字改短一点。
+                    if old_var and old_var != var:
+                        for other in self._steps:
+                            intent = other.get('intent') or {}
+                            if intent.get('type') != 'values_match':
+                                continue
+                            patch = {}
+                            if intent.get('left_var') == old_var:
+                                patch['left_var'] = var
+                            if intent.get('right_var') == old_var:
+                                patch['right_var'] = var
+                            if patch:
+                                other['intent'] = dict(intent, **patch)
+                step['capture'] = conf
+            elif kind == 'goto':
                 url = (changes.get('url') or '').strip()
                 parsed = urlparse(url)
                 if parsed.scheme not in ('http', 'https') or not parsed.netloc:
@@ -1838,6 +1898,174 @@ class RecordingSession(object):
                      'after': (r['after'].get('primary') or {}).get('desc')}
                     for r in self._heal_history]
 
+    def add_capture_step(self, config=None, after_no=None):
+        """插入一步「提取变量」：把页面上一处文字读出来存进变量。
+
+        capture 是纯读：不改页面，所以和点击 / 输入不同，**录制中和停止后走同一条路**。
+        不需要命令通道，也不要求浏览器还开着——真正去读页面发生在回放时，
+        录制这边只是把「读哪个元素、抽第几个数字、存成什么名字」记下来。
+        """
+        config = config or {}
+        alias = str(config.get('target_alias') or '').strip()
+        if not alias:
+            raise RecordingError('先拾取要提取的元素')
+        try:
+            var = ir.check_var_name(config.get('var'))
+        except ValueError as exc:
+            raise RecordingError(str(exc))
+        mode = str(config.get('mode') or 'number').strip()
+        if mode not in ir.CAPTURE_MODES:
+            raise RecordingError('取值方式只能是 %s' % ' / '.join(ir.CAPTURE_MODES))
+        raw_nth = config.get('nth')
+        if raw_nth in (None, ''):
+            nth = 1
+        else:
+            try:
+                nth = int(raw_nth)
+            except (TypeError, ValueError):
+                raise RecordingError('取第几个数字必须是整数')
+        if not 1 <= nth <= ir.MAX_CAPTURE_INDEX:
+            raise RecordingError('取第几个数字需在 1 ~ %d 之间' % ir.MAX_CAPTURE_INDEX)
+        with self._lock:
+            target = self._find_target(alias)
+            if target is None:
+                raise RecordingError('没有名为 %r 的元素' % alias)
+            # 同名变量会让后面的断言不知道引用的是哪一个，生成出来也是重复赋值。
+            for other in self._steps:
+                if other.get('type') == 'capture' and (other.get('capture') or {}).get('var') == var:
+                    raise RecordingError('变量名 %s 已经用过了，换一个' % var)
+            step = ir.make_step('capture', no=0, target=target, source='manual',
+                                page_index=self._page_index_near(after_no),
+                                capture={'mode': mode, 'nth': nth, 'var': var})
+            self._insert_step(step, after_no)
+            self._renumber()
+        self._schedule_hud()
+        return self.snapshot()
+
+    def add_compare_steps(self, config=None, after_no=None):
+        """一次插好「取两个值 + 比一次」。
+
+        表单里直接拾两侧时走这里。变量在这儿是纯中间物：只比一次的话，让用户先插
+        两条提取步骤、再回来选两次变量，等于把一件事拆成三遍做。
+
+        产物仍然是标准的三条步骤——变量看得见、改得动，后面的断言也能复用，
+        生成出来就是「抽两个数 + 比一次」，读得懂。三条一起插是为了不留半截：
+        只插进一条提取步骤，用户根本看不出发生过什么。
+        """
+        config = config or {}
+        op = str(config.get('op') or 'equal').strip()
+        if op not in ('equal', 'not_equal'):
+            raise RecordingError('比较关系只能是相等或不相等')
+        compare = str(config.get('compare') or 'auto').strip()
+        if compare not in ('auto', 'number', 'text'):
+            raise RecordingError('比较方式只能是自动 / 数字 / 文字')
+        # 先在锁外把两侧都校验完：报错时手上不能已经有插进去的步骤。
+        sides = [self._compare_side(config.get('left'), '左边'),
+                 self._compare_side(config.get('right'), '右边')]
+        with self._lock:
+            used = self._var_names()
+            for side in sides:
+                if not side.get('target_alias'):
+                    # 这一侧引用已有变量：不新建提取步骤，但变量必须真的存在，
+                    # 否则这条断言要到回放才报「还没有值」，那时已经离现场很远了。
+                    if side['var'] not in used:
+                        raise RecordingError('变量 %s 还没有值：先给它插一步「提取变量」'
+                                             % side['var'])
+                    continue
+                name = side.get('var')
+                if name:
+                    if name in used:
+                        raise RecordingError('变量名 %s 已经用过了，换一个' % name)
+                else:
+                    name = self._next_var_name(used)
+                used.append(name)
+                side['var'] = name
+            page_index = self._page_index_near(after_no)
+            block = []
+            for side in sides:
+                if not side.get('target_alias'):
+                    continue          # 引用已有变量：不新建提取步骤
+                target = self._find_target(side['target_alias'])
+                if target is None:
+                    raise RecordingError('没有名为 %r 的元素' % side['target_alias'])
+                block.append(ir.make_step('capture', no=0, target=target, source='manual',
+                                          page_index=page_index,
+                                          capture={'mode': side['mode'], 'nth': side['nth'],
+                                                   'var': side['var']}))
+            match = {'type': 'values_match', 'target': None, 'value': None,
+                     'timeout': None, 'interval': None, 'reload': False,
+                     'left_var': sides[0]['var'], 'left_element': None,
+                     'right_var': sides[1]['var'], 'right_element': None,
+                     'op': op, 'compare': compare}
+            step = ir.make_step(ir.step_type_for_intent('values_match', match), no=0,
+                                target=None, source='manual', page_index=page_index)
+            step['intent'] = match
+            step['text'] = None
+            block.append(step)
+            self._insert_block(block, after_no)
+            self._renumber()
+        self._schedule_hud()
+        return self.snapshot()
+
+    def _compare_side(self, raw, label):
+        """一侧值从哪来：引用已有变量，或者「页面元素 + 取第几个数字」。"""
+        if not isinstance(raw, dict):
+            raise RecordingError('%s还没有选' % label)
+        var = str(raw.get('var') or '').strip()
+        alias = str(raw.get('target_alias') or '').strip()
+        if not alias:
+            if not var:
+                raise RecordingError('%s还没有选变量，也没有拾取元素' % label)
+            try:
+                return {'var': ir.check_var_name(var), 'target_alias': None}
+            except ValueError as exc:
+                raise RecordingError(str(exc)) from exc
+        mode = str(raw.get('mode') or 'number').strip()
+        if mode not in ir.CAPTURE_MODES:
+            raise RecordingError('取值方式只能是 %s' % ' / '.join(ir.CAPTURE_MODES))
+        try:
+            nth = int(raw.get('nth') or 1)
+        except (TypeError, ValueError):
+            raise RecordingError('取第几个数字必须是整数') from None
+        if not 1 <= nth <= ir.MAX_CAPTURE_INDEX:
+            raise RecordingError('取第几个数字需在 1 ~ %d 之间' % ir.MAX_CAPTURE_INDEX)
+        if var:
+            try:
+                var = ir.check_var_name(var)
+            except ValueError as exc:
+                raise RecordingError(str(exc)) from exc
+        return {'var': var or None, 'target_alias': alias, 'mode': mode, 'nth': nth}
+
+    def _var_names(self):
+        return [s['capture']['var'] for s in self._steps
+                if s.get('type') == 'capture' and (s.get('capture') or {}).get('var')]
+
+    def _next_var_name(self, used=None):
+        """自动变量名：cmp_1、cmp_2……跳过已经占用的。
+
+        比「提取变量」表单里那个必填的名字好记：这一路是临时中间物，用户没有
+        理由在插入前先想一个名字；名字进了步骤列表之后随时能改。
+        """
+        used = set(used if used is not None else self._var_names())
+        index = 1
+        while 'cmp_%d' % index in used:
+            index += 1
+        return 'cmp_%d' % index
+
+    def _insert_block(self, block, after_no):
+        """整块插在 after_no 后面，块内顺序不变。
+
+        不能复用 _insert_step 循环插：那样每插一条都要重算一次位置，遇到
+        「点击 → 新标签页」的挪位规则时会把自己挤散。取值必须排在比较前面。
+        """
+        if after_no is None:
+            self._steps.extend(block)
+            return
+        idx = self._index_of(after_no) + 1
+        if idx < len(self._steps) and self._steps[idx]['type'] == 'new_page':
+            idx += 1
+        self._steps[idx:idx] = block
+
     def add_intent_step(self, intent, text=None, after_no=None):
         """插入断言 / 等待 / 睡眠。intent 必须已由 intent.validate 校验过。
 
@@ -1941,7 +2169,8 @@ class RecordingSession(object):
         独立成一步而不是挂在点击上：文件什么时候下完由后端和网络决定，
         和点击不是同一件事，分开才能单独设超时、单独看失败原因。
 
-        config: {'target': 元素别名, 'expect': {'name', 'min_bytes', 'parse', 'min_rows', 'timeout'}}
+        config: {'target': 元素别名, 'expect': {'name', 'min_bytes', 'parse',
+                 'min_rows', 'min_rows_var', 'timeout'}}
         """
         return self._call('download', config=config or {}, after_no=after_no)
 
@@ -4819,6 +5048,10 @@ class RecordingSession(object):
         断言插在点击之后时，当前页面可能还没走到那一步。
         """
         kind = intent.get('type')
+        # 两值比较的右值可以是另一个变量，那种情况下这一步根本没有元素。必须在解析
+        # 目标之前分出去，否则会拿 None 去查别名，报「没有名为 None 的元素」。
+        if kind == 'values_match':
+            return self._verify_values(intent)
         # 行断言没有目标别名：它要的是「表格在哪」。表格信息里带着拾取时的别名，
         # 用它回到原来的 frame；别名被删了才退回按页序号找。
         if kind == 'row_match':
@@ -4841,6 +5074,99 @@ class RecordingSession(object):
         # frame 已经随着页面导航失效时退回当前页，至少给个「找不到」而不是抛异常。
         frame = frame if self._page_of(frame) is not None else None
         return verify.check(frame or self._text_frame(page), target, intent)
+
+    def _verify_values(self, intent):
+        """两值比较的预演：按各自的「提取变量」规则把两边的值现在读一遍，再按回放
+        同一套口径判一次。
+
+        录制阶段变量本来没有值——capture 存的是「取第几个数字」这条规则，所以预演
+        只能把规则重跑一遍。结论仍然是「此刻」：元素来自流程前面另一页、当前页面上
+        已经没有它时，明确说预演不了，不拿别的数字凑一个看起来正常的结论。
+        """
+        left_name = (intent.get('left_var') or '').strip()
+        left_element = intent.get('left_element') or None
+        if left_element:
+            # 草稿里直接拾的一侧：变量还没建出来，只有别名和「取第几个」。
+            left_value = self._preview_element(left_element)
+            left_label = left_element['target']
+        else:
+            left_value = self._preview_var(left_name)
+            left_label = left_name
+        right_var = (intent.get('right_var') or '').strip()
+        right_element = intent.get('right_element') or None
+        if right_var:
+            right_value = self._preview_var(right_var)
+            right_label = right_var
+            note = ('两边都是变量，各自按「提取变量」的规则当场读了一次；'
+                    '回放时是另一套页面数据，数字会随页面变')
+        elif right_element:
+            right_value = self._preview_element(right_element)
+            right_label = right_element['target']
+            note = ('两边都直接读页面上的数字，插入时会自动补两条「提取变量」；'
+                    '回放时数字随页面变，比的是同一次运行里的两处')
+        else:
+            target, frame = self._target_on_live_page(intent.get('target'))
+            right_value, _ = verify.element_value(frame, target)
+            right_label = target.get('alias') or '右边元素'
+            note = ('右边读的是整段文字，和变量里归一化过的数字全等比较基本不成立；'
+                    '要跟其中的数字比，先对它加一步「提取变量」')
+        try:
+            ok, shown = values.compare(left_value, right_value,
+                                       intent.get('op') or 'equal',
+                                       intent.get('compare') or 'auto')
+        except values.CompareError as exc:
+            # 和回放同一条规则：要求按数字比但有一边不是数字，是写法问题不是页面问题。
+            raise verify.VerifyError(str(exc)) from exc
+        return verify.values_match_result(intent, ok, left_label, shown[0],
+                                          right_label, shown[1], note=note)
+
+    def _preview_element(self, element):
+        """草稿里「元素 + 取第几个数字」那一侧：当场按规则读一次。"""
+        target, frame = self._target_on_live_page(element.get('target'))
+        value, _, _ = verify.capture_value(frame, target, element.get('mode'),
+                                           int(element.get('nth') or 1))
+        return value
+
+    def _preview_var(self, name):
+        """把一个变量按它那一步的提取规则，在当前页面上算出来。"""
+        step = None
+        for s in self._steps:
+            conf = s.get('capture') or {}
+            if s.get('type') == 'capture' and (conf.get('var') or '').strip() == name:
+                # 同名变量本该唯一（插入时就挡了）；真重复时以最后一步为准，和回放
+                # 边走边覆盖的语义一致。
+                step = s
+        if step is None:
+            raise verify.VerifyError('变量 %s 没有对应的「提取变量」步骤，预演不了' % name)
+        if not step.get('target'):
+            raise verify.VerifyError('第 %s 步「提取变量」没有元素，预演不了' % step.get('no'))
+        conf = step.get('capture') or {}
+        value, _, _ = verify.capture_value(
+            self._frame_for_step(step), step.get('target'),
+            conf.get('mode'), int(conf.get('nth') or 1))
+        return value
+
+    def _target_on_live_page(self, alias):
+        """在「此刻能读的页面」上还原一个目标；找不到就明确报错，不要退化成空值。"""
+        target, frame = self._find_target_with_frame(alias)
+        page = self._page_of(frame) or self._current_page()
+        if page is None:
+            raise RecordingError('浏览器里没有可用的页面')
+        if target is None:
+            raise RecordingError('没有名为 %r 的元素' % alias)
+        return target, (frame if self._page_of(frame) is not None else self._text_frame(page))
+
+    def _frame_for_step(self, step):
+        """这一步的元素该在哪读：优先它录制时所在的 frame，失效了退回它所在的那一页。
+
+        提取变量的元素未必在当前这一页（例如它录在购物车页，用户此刻停在下单页），
+        所以按步骤记下的页序号找，而不是「用户正在看的那一页」。
+        """
+        frame = step.get('_frame')
+        page = self._page_of(frame) or self._page_at(step.get('page_index'))
+        if page is None:
+            raise RecordingError('浏览器里没有可用的页面')
+        return frame if self._page_of(frame) is not None else self._text_frame(page)
 
     @staticmethod
     def _page_of(frame):

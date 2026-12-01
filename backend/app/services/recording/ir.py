@@ -8,6 +8,9 @@ import re
 STEP_TYPES = ('goto', 'reload', 'click', 'fill', 'select', 'press', 'dialog',
               'new_page', 'assert', 'wait', 'sleep', 'call', 'slider', 'captcha',
               'upload', 'download',
+              # 把页面上的一个值取出来存进变量。它不改变页面，只读，
+              # 所以停止录制之后也能加、也能改（不像点击那样要浏览器还开着）。
+              'capture',
               # 关掉被测浏览器。录制时不会真的关（关了就录不下去了），它只是一条
               # 「这里该结束浏览器」的声明，真正执行在生成出的脚本/回放之外。
               'close')
@@ -24,12 +27,40 @@ INTENT_TYPES = (
     # 所以单独一个类型，**只由面板直接给**——自然语言解析看不到页面结构，
     # 让它产出这个类型只会编出不存在的表头（见 MANUAL_INTENT_TYPES）。
     'row_match',
+    # 两个运行时值的比较。左值通常来自 capture 步骤存的变量，右值是页面元素或另一个变量。
+    # 和 row_match 同理，只由面板直接给：自然语言说「这两个数应该一样」时，
+    # 模型看不到页面上有哪些变量，产出的变量名一定是编的；而且它也没法知道
+    # 「13/67 里取哪一个」。取值规则只能由人在拾取时指定。
+    'values_match',
 )
 
 # 行范围：任意一行成立 / 只认第一行（最新一条）/ 自定义（第 N 行或第 N~M 行，见 scope_rows）。
 # custom 单独一档是因为「表里就 3 行、我要认第 2 行」这种场景用 any 会误判，
 # 用 first 又对不上——固定写死一个窗口最直接。
 ROW_SCOPES = ('any', 'first', 'custom')
+
+# capture 的两种取值口径：
+# - number：从这段文字里抽第 N 个数字（13/67 抽第 2 个得到 67）；
+# - text：整段文字，去首尾空白（状态词、枚举值这类没有数字的用这个）。
+CAPTURE_MODES = ('number', 'text')
+# 一段文字里最多认这么多个数字。分页器 + 统计栏叠在一起也很少超过 5 个，
+# 给到 20 是为了万一遇到长报表不至于报错，同时挡住「整页文字」这种明显误拾取。
+MAX_CAPTURE_INDEX = 20
+# 变量名：字母开头，字母数字下划线，最长 24。
+# 要求字母开头有两个原因：生成 RF 的 ${total} 和 TS 的 total 都不用转义；
+# 也避免纯数字变量名在提示词里被当成字面量。
+VAR_NAME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,23}$')
+# TS / Python 的保留字。变量名会被原样写成 `const total = ...` 和 `${total}`，
+# 叫 class 或 for 会直接生成出非法代码，而报错在几十行之后，很难联想到这里。
+VAR_RESERVED = frozenset((
+    'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default',
+    'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for',
+    'function', 'if', 'import', 'in', 'instanceof', 'new', 'null', 'return', 'super',
+    'switch', 'this', 'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with',
+    'yield', 'let', 'static', 'await', 'async', 'function', 'def', 'lambda', 'None',
+    'True', 'False', 'and', 'or', 'not', 'pass', 'global', 'assert', 'with',
+))
+
 # 单元格比较方式。面板只产 contains；含 * ? 的值按 glob 处理，
 # equals 留给以后，读老数据也要能认。
 CELL_MATCHES = ('contains', 'equals', 'glob')
@@ -51,11 +82,23 @@ DEFAULT_READY_SECONDS = 15
 
 # 只能由面板构造、不让自然语言解析产出的类型。行断言要知道表头长什么样，
 # 模型只看一句中文描述，产出的表头名和列序号一定是编的。
-MANUAL_INTENT_TYPES = ('row_match',)
+MANUAL_INTENT_TYPES = ('row_match', 'values_match')
 
 # 给用户和模型看的类型集合：等待不再是独立类型，而是任意条件 + timeout。
 CONDITION_INTENT_TYPES = tuple(
     t for t in INTENT_TYPES if t not in POLL_INTENT_TYPES and t not in MANUAL_INTENT_TYPES)
+
+
+def check_var_name(name):
+    """校验变量名，返回规范化后的名字。不合法直接抛，不做静默修正。"""
+    value = str(name or '').strip()
+    if not value:
+        raise ValueError('变量名不能为空')
+    if not VAR_NAME_RE.match(value):
+        raise ValueError('变量名只能字母开头，用字母、数字、下划线，最长 24 位：%s' % value[:30])
+    if value in VAR_RESERVED:
+        raise ValueError('%s 是编程语言保留字，换一个变量名' % value)
+    return value
 
 
 def step_type_for_intent(kind, intent=None):
@@ -170,7 +213,7 @@ def make_target(snap, candidates, primary, status, page=None):
 
 def make_step(step_type, no, target=None, value=None, label=None, url=None, page_index=0,
               source='record', dialog=None, action=None, args=None, slider=None, captcha=None,
-              file=None, expect=None):
+              file=None, expect=None, capture=None):
     """一步操作。source 为 record（录制得到）或 manual（用户在工具栏添加）。
 
     press 用 value 存键名（Playwright 写法，如 Enter / Control+Enter）；
@@ -181,7 +224,8 @@ def make_step(step_type, no, target=None, value=None, label=None, url=None, page
     selector 空表示按常见图片命名猜一遍（猜不到会报错让人拾取，不静默跳过）。
     upload 的 file 是 {'path', 'name', 'size', 'sha256', 'selector'}：path 是工作区相对路径，
     selector 是从拾取到的按钮出发找到的 input[type=file] 的 CSS 路径（回放优先用它）。
-    download 的 expect 是 {'name', 'min_bytes', 'parse', 'min_rows'}，留空表示有文件即可。
+    download 的 expect 是 {'name', 'min_bytes', 'parse', 'min_rows', 'min_rows_var', 'timeout'}，
+    留空表示有文件即可。min_rows_var 非空时行数取自变量，min_rows 那个固定数字作废。
     """
     if step_type not in STEP_TYPES:
         raise ValueError('unknown step type: %s' % step_type)
@@ -213,6 +257,9 @@ def make_step(step_type, no, target=None, value=None, label=None, url=None, page
         step['file'] = dict(file or {})
     if step_type == 'download':
         step['expect'] = dict(expect or {})
+    # capture 同理：取哪个值、怎么取、存成什么名字，都不是「指向一个元素」能表达的。
+    if step_type == 'capture':
+        step['capture'] = dict(capture or {})
     return step
 
 

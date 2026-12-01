@@ -150,7 +150,7 @@ class DownloadEditTest(_Base):
                                            'parse': 'xlsx', 'min_rows': 3, 'timeout': 60}})
         self.assertEqual(session._steps[0]['expect'], {
             'name': '导出_*.xlsx', 'min_bytes': 2048, 'parse': 'xlsx',
-            'min_rows': 3, 'timeout': 60})
+            'min_rows': 3, 'min_rows_var': '', 'timeout': 60})
 
     def test_bad_parse_falls_back_and_numbers_are_clamped(self):
         session = self.session([self._step()])

@@ -8,7 +8,7 @@
 
 正因为口径是「此刻」，结果里必须带上实际看到的值，让用户自己判断有没有意义。
 """
-from app.services.recording import table_probe
+from app.services.recording import table_probe, values
 from app.services.recording.locators import best_effort, build_locator, pick_for
 
 PW_FRAMEWORK = 'playwright-ts'
@@ -21,6 +21,13 @@ JS_VISIBLE_TEXT = (
     "? (el.value || '') : (el.innerText || el.textContent || '')"
 )
 JS_BODY_TEXT = "() => (document.body ? (document.body.innerText || '') : '')"
+# 读「提取变量」的元素时用这一条，和回放的 element_value 逐字对应：输入类控件读
+# value，其余读可见文本。两值比较里的数字是拿这条读出来的，口径差一点就对不上。
+JS_ELEMENT_VALUE = (
+    "el => { const t = (el.tagName || '').toLowerCase();"
+    " if (t === 'input' || t === 'textarea' || t === 'select') return el.value || '';"
+    " return el.innerText != null ? el.innerText : (el.textContent || ''); }"
+)
 
 
 class VerifyError(ValueError):
@@ -144,6 +151,55 @@ def _check_with_locator(kind, value, locator, chosen):
         raw = locator.input_value(timeout=READ_TIMEOUT_MS)
         return _result(kind, _norm(raw) == _norm(value), raw, expected=value, chosen=chosen)
     raise VerifyError('未知的断言意图：%s' % kind)
+
+
+def element_value(frame, target):
+    """读某个目标此刻的值，返回 (原文, 命中的候选)。找不到就抛 VerifyError。
+
+    口径和回放的 element_value 一致：输入类控件读 value，其余读可见文本。
+
+    这里刻意不做空白折叠（本文件其他断言用 _norm 把连续空白压成一个）：两值比较
+    是全等判断，折叠过的字符串会让预演比回放宽松，而「预演说成立、回放失败」是最
+    难查的一类差异。
+    """
+    locator, chosen = _locator(frame, target)
+    if locator.count() == 0:
+        raise VerifyError('这个元素当前在页面上找不到（所有候选都匹配 0 个）')
+    raw = str(locator.evaluate(JS_ELEMENT_VALUE, timeout=READ_TIMEOUT_MS) or '').strip()
+    return raw, chosen
+
+
+def capture_value(frame, target, mode='number', nth=1):
+    """按「提取变量」的规则当场取一次值，返回 (值, 原文, 命中的候选)。
+
+    录制阶段变量本来没有值——capture 存的是「取第几个数字」这条规则。所以预演只能
+    把规则重跑一遍。取不到就报错，不拿别的数字凑数：和回放同一个原则，静默取错会
+    让人拿着一个错的基准去查业务。
+    """
+    raw, chosen = element_value(frame, target)
+    if (mode or 'number') == 'text':
+        return raw, raw, chosen
+    numbers = values.extract_numbers(raw)
+    if len(numbers) < nth:
+        raise VerifyError('这段文字里只有 %d 个数字，取不到第 %d 个（原文：%s）'
+                          % (len(numbers), nth, raw[:60] or '空'))
+    return numbers[nth - 1], raw, chosen
+
+
+def values_match_result(intent, ok, left_label, left_value, right_label, right_value, note=None):
+    """两值比较的预演结论：期望放右边、实际放左边，和表单里「左边是基准」的读法一致。
+
+    不相等时给期望加个 ≠，否则结果块里两个值看起来像「要求相等却写着不成立」。
+    """
+    prefix = '≠ ' if (intent.get('op') or 'equal') == 'not_equal' else ''
+    return {
+        'ok': bool(ok),
+        'kind': 'values_match',
+        'expected': '%s%s = %s' % (prefix, right_label, values.show(right_value)),
+        'actual': '%s = %s' % (left_label, values.show(left_value)),
+        'detail': None,
+        'note': note,
+    }
 
 
 def describe(result):

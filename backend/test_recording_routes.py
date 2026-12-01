@@ -341,6 +341,18 @@ class RecordingRoutesTest(unittest.TestCase):
         self.assertEqual(self.client.get('/api/automation/recording/events').status_code, 404)
         self.assertEqual(self.client.post('/api/automation/recording/steps', json={}).status_code, 404)
         self.assertEqual(self.client.post('/api/automation/recording/intent', json={}).status_code, 404)
+        self.assertEqual(self.client.post('/api/automation/recording/compare', json={}).status_code, 404)
+
+    def test_compare_rejects_unknown_alias(self):
+        """合并插入的入口：元素没拾过就报 400，别等到回放才发现那一步是空的。"""
+        self._start()
+        r = self.client.post('/api/automation/recording/compare', json={
+            'op': 'equal',
+            'left': {'target_alias': '不存在的元素'},
+            'right': {'target_alias': '也不存在'},
+        })
+        self.assertEqual(r.status_code, 400, r.get_json())
+        self.assertIn('没有名为', r.get_json()['error'])
 
     def test_highlight_requires_a_step_number(self):
         r = self.client.post('/api/automation/recording/highlight', json={'index': 1})

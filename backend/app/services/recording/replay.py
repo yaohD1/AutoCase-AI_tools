@@ -12,7 +12,9 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-from app.services.recording import assets, captcha, files, slider
+from app.services.recording import assets, captcha, files, slider, values
+# 重新导出：取值规则是 values.py 定的，但回放调用点（含测试）一直按 replay 的名字用。
+from app.services.recording.values import extract_numbers, to_number
 from app.services.recording.ir import PAGE_READY
 from app.services.recording.locators import best_effort, build_locator, pick_for
 
@@ -31,10 +33,28 @@ class ReplayError(Exception):
 
 
 def _page_for(context, step):
-    # 每一步都记录了它发生在哪个标签页（page_index），不能简单使用“最新打开的页面”。
+    # 每一步都记录了它发生在哪个标签页（page_index），不能简单使用"最新打开的页面"。
     pages = context.pages
     index = step.get('page_index') or 0
     return pages[index] if index < len(pages) else pages[-1]
+
+
+def element_value(loc):
+    """读元素当前的值：输入类控件读 value，其余读可见文本。
+
+    只看可见文本会漏掉输入框里的数字（比如筛选条件填了 27，页面上并没有这段文字）。
+    """
+    tag = ''
+    try:
+        tag = (loc.evaluate('el => (el.tagName || "").toLowerCase()') or '')
+    except Exception:
+        pass
+    if tag in ('input', 'textarea', 'select'):
+        try:
+            return (loc.input_value() or '').strip()
+        except Exception:
+            pass
+    return (loc.inner_text() or '').strip()
 
 
 def _frame_of(page, snap):
@@ -94,7 +114,7 @@ def _locator(page, target, framework=PW_FRAMEWORK):
     return locator, chosen
 
 
-def _assert(intent, target, page, framework=PW_FRAMEWORK):
+def _assert(intent, target, page, framework=PW_FRAMEWORK, variables=None):
     """执行一条断言/等待，返回 (选中的候选, 轮询信息或 None)。
 
     分两种口径：
@@ -104,12 +124,12 @@ def _assert(intent, target, page, framework=PW_FRAMEWORK):
       单次判断吃掉整个超时。
     """
     if intent.get('reload'):
-        return _poll_with_reload(intent, target, page, framework)
+        return _poll_with_reload(intent, target, page, framework, variables)
     timeout_ms = int(float(intent['timeout']) * 1000) if intent.get('timeout') else ASSERT_TIMEOUT_MS
-    return _assert_once(intent, target, page, framework, timeout_ms), None
+    return _assert_once(intent, target, page, framework, timeout_ms, variables), None
 
 
-def _poll_with_reload(intent, target, page, framework):
+def _poll_with_reload(intent, target, page, framework, variables=None):
     timeout = float(intent['timeout'])
     interval = float(intent.get('interval') or 5)
     started = time.monotonic()
@@ -121,7 +141,7 @@ def _poll_with_reload(intent, target, page, framework):
         try:
             # reload 之后 DOM 已经就绪，这里只是给渲染留一点余量，不能给太长，
             # 否则「1 秒判断 + 间隔」会让实际周期明显大于用户设的间隔。
-            chosen = _assert_once(intent, target, page, framework, POLL_CHECK_MS)
+            chosen = _assert_once(intent, target, page, framework, POLL_CHECK_MS, variables)
             return chosen, {'attempts': attempts, 'reload': True,
                             'interval': interval, 'elapsed': round(time.monotonic() - started, 1)}
         except Exception as exc:  # noqa: BLE001 - 判断失败就是还没好，继续下一轮
@@ -134,7 +154,109 @@ def _poll_with_reload(intent, target, page, framework):
         page.wait_for_timeout(interval * 1000)
 
 
-def _assert_once(intent, target, page, framework, timeout):
+def _do_capture(step, page, framework, variables):
+    """把元素上的一个值读出来存进变量。
+
+    存的是「取第几个数字」这条规则，回放时才落到具体值——所以录制那天是 13/67、
+    回放这天是 18/77，取到的自然是 77。取不到就明确失败，不拿别的数字凑数：
+    静默取错会生成一条看起来完全正常的断言，比直接报错难查得多。
+    """
+    if variables is None:
+        raise ReplayError('取值需要变量表，回放调用方式不对')
+    conf = step.get('capture') or {}
+    var = (conf.get('var') or '').strip()
+    if not var:
+        raise ReplayError('这一步没有变量名')
+    mode = conf.get('mode') or 'number'
+    nth = int(conf.get('nth') or 1)
+    loc, chosen = _locator(page, step['target'], framework)
+    try:
+        raw = element_value(loc)
+    except Exception as exc:
+        raise ReplayError('读不到「%s」的值：%s' % (var, exc)) from exc
+    if mode == 'text':
+        value = raw.strip()
+    else:
+        numbers = extract_numbers(raw)
+        if len(numbers) < nth:
+            raise ReplayError(
+                '这段文字里只有 %d 个数字，取不到第 %d 个（原文：%s）'
+                % (len(numbers), nth, (raw or '')[:60] or '空'))
+        value = numbers[nth - 1]
+    variables[var] = value
+    return chosen, {'capture': {'var': var, 'value': value, 'mode': mode,
+                                'nth': nth, 'raw': (raw or '')[:80]}}
+
+
+def _compare_values(left, right, op, compare):
+    """按口径比较两个值，返回 (是否通过, 展示用的一对值)。
+
+    口径本身在 values.py：同一套规则还要给「验证当前页面」的预演用，那边要是自己
+    写一份，就会出现预演说成立、回放说失败的场面。这里只负责把错误换成带步骤语义的。
+    """
+    try:
+        return values.compare(left, right, op, compare)
+    except values.CompareError as exc:
+        raise ReplayError(str(exc)) from exc
+
+
+def _mismatch_text(left_name, shown, right_name, op, element_side=False):
+    a, b = shown
+    want = '相等' if op == 'equal' else '不相等'
+    # 两个实际值都要报出来：只说「不相等」，用户不知道是取错了数还是页面真的不一致。
+    text = '要求两边%s，实际 %s = %s，%s = %s' % (want, left_name, values.show(a), right_name, values.show(b))
+    # 右值直接读元素时，拿到的是整段文字。和变量里归一化过的数字比当然不等，
+    # 这不是页面不一致，是用法差一步——把话说清楚，别让用户去查业务。
+    if element_side:
+        text += '（右边读的是整段文字；要跟其中的数字比，先对它加一步「提取变量」抽出数字）'
+    return text
+
+
+def _match_values(intent, target, page, framework, timeout, variables):
+    """比较两个运行时值：左值来自变量，右值是元素（读文本 / value）或另一个变量。
+
+    右值要轮询——筛选、排序之后的统计数字是异步刷新的，取第一次很可能还是旧值。
+    左值不重试：它是基准，在 capture 那一步已经取过一次了，这里再等没有意义。
+    """
+    variables = variables or {}
+    left_name = (intent.get('left_var') or '').strip()
+    if not left_name:
+        raise ReplayError('两值比较缺少左边引用的变量')
+    if left_name not in variables:
+        raise ReplayError('变量 %s 还没有值：它前面的「提取变量」步骤可能漏了，或者变量名被改过'
+                          % left_name)
+    left = variables[left_name]
+    op = intent.get('op') or 'equal'
+    if op not in ('equal', 'not_equal'):
+        raise ReplayError('比较关系只能是相等或不相等')
+    compare = intent.get('compare') or 'auto'
+    right_var = (intent.get('right_var') or '').strip()
+    if right_var:
+        if right_var not in variables:
+            raise ReplayError('变量 %s 还没有值' % right_var)
+        ok, shown = _compare_values(left, variables[right_var], op, compare)
+        if not ok:
+            raise ReplayError(_mismatch_text(left_name, shown, right_var, op))
+        return None
+    loc, chosen = _locator(page, target, framework)
+    right_name = (target or {}).get('alias') or '右边元素'
+    deadline = time.monotonic() + max(timeout, 0) / 1000.0
+    shown = None
+    while True:
+        try:
+            current = element_value(loc)
+        except Exception as exc:
+            raise ReplayError('读不到右边元素的值：%s' % exc) from exc
+        ok, shown = _compare_values(left, current, op, compare)
+        if ok:
+            return chosen
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(200)
+    raise ReplayError(_mismatch_text(left_name, shown, right_name, op, element_side=True))
+
+
+def _assert_once(intent, target, page, framework, timeout, variables=None):
     kind = intent['type']
     value = intent.get('value')
     if kind == PAGE_READY:
@@ -149,6 +271,9 @@ def _assert_once(intent, target, page, framework, timeout):
         # 整页文字断言没有目标元素：body 的文字里包含即可，和生成时写的 expect(body).toContainText 同口径。
         expect(page.locator('body')).to_contain_text(value, timeout=timeout)
         return None
+    if kind == 'values_match':
+        # 放在解析目标之前：右值可能是另一个变量，那种情况下这一步根本没有元素。
+        return _match_values(intent, target, page, framework, timeout, variables)
     loc, chosen = _locator(page, target, framework)
     if kind in ('visible', 'wait_visible'):
         expect(loc).to_be_visible(timeout=timeout)
@@ -281,13 +406,37 @@ def _do_upload(step, page, framework, workspace):
     return chosen, {'file': {'name': path.name, 'size': size, 'path': rel}}
 
 
-def _do_download(step, page, framework, run_dir):
+def min_rows_of(expect_conf, variables):
+    """这一步「至少几行」到底是多少：固定数字，或者一个变量的值。
+
+    变量那一路取不到、或者不是数字，一律报错。静默退回 0 会让整条行数校验消失，
+    而这种失败看起来像「校验通过了」——比直接报错难查得多。
+    """
+    conf = expect_conf or {}
+    var = (conf.get('min_rows_var') or '').strip()
+    if not var:
+        return int(conf.get('min_rows') or 0)
+    pool = variables or {}
+    if var not in pool:
+        raise ReplayError('行数变量 %s 还没有值：它前面的「提取变量」步骤可能漏了，'
+                          '或者变量名被改过' % var)
+    raw = pool[var]
+    try:
+        rows = int(float(str(raw).replace(',', '').strip()))
+    except (TypeError, ValueError):
+        raise ReplayError('行数变量 %s 的值不是数字：%r' % (var, raw)) from None
+    return max(0, rows)
+
+
+def _do_download(step, page, framework, run_dir, variables=None):
     """点一下触发下载，等文件落盘并按 expect 校验。
 
     不用「盯目录里多了谁」来等（Selenium 那边才需要那么做）：Playwright 的 download 事件
     由浏览器直接交给我们，save_as 写完才算返回，天然没有 .crdownload 半截文件的问题。
     """
-    expect_conf = step.get('expect') or {}
+    expect_conf = dict(step.get('expect') or {})
+    # 行数可能是变量：导出条数跟着页面数据变时，写死一个数只会在数据变多时误报。
+    expect_conf['min_rows'] = min_rows_of(expect_conf, variables)
     timeout = float(expect_conf.get('timeout') or 30)
     # 正常路径由 _run 传 run_dir；单独调这一步（测试、预览）时给个临时目录，不要抛 TypeError。
     folder = Path(run_dir or tempfile.mkdtemp(prefix='ac-download-')) / 'downloads'
@@ -319,12 +468,14 @@ def _do_download(step, page, framework, run_dir):
     return chosen, {'file': result}
 
 
-def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None):
+def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None, variables=None):
     """执行一步，返回 (这一步实际用到的定位候选, 附加信息)。
 
     附加信息目前只有轮询等待用得上（试了几次、刷了几轮），没有的话是 None。
     """
     kind = step['type']
+    if kind == 'capture':
+        return _do_capture(step, page, framework, variables)
     if kind == 'goto':
         page.goto(step['url'], wait_until='domcontentloaded')
         return None, None
@@ -382,9 +533,9 @@ def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None):
     if kind == 'upload':
         return _do_upload(step, page, framework, workspace)
     if kind == 'download':
-        return _do_download(step, page, framework, run_dir)
+        return _do_download(step, page, framework, run_dir, variables)
     if kind in ('assert', 'wait'):
-        return _assert(step['intent'], step.get('target'), page, framework)
+        return _assert(step['intent'], step.get('target'), page, framework, variables)
     raise ReplayError('回放不支持的步骤：%s' % kind)
 
 
@@ -402,6 +553,12 @@ def _step_label(step):
         action = '确定' if (info.get('action') or step.get('value')) == 'accept' else '取消'
         message = (info.get('message') or '').strip()
         return '弹窗（%s）：%s' % (action, message[:40] or info.get('kind') or '未捕获')
+    if kind == 'capture':
+        conf = step.get('capture') or {}
+        var = conf.get('var') or '变量'
+        if (conf.get('mode') or 'number') == 'text':
+            return '提取变量：读整段文字存入 %s' % var
+        return '提取变量：取第 %s 个数字存入 %s' % (conf.get('nth') or 1, var)
     if kind == 'slider':
         selector = ((step.get('slider') or {}).get('selector') or '').strip()
         return '滑块验证（%s）' % (selector or '自动识别容器')
@@ -424,6 +581,7 @@ def _entry(step, chosen, ok, error=None, poll=None):
     slider_detail = poll.get('slider') if isinstance(poll, dict) else None
     captcha_detail = poll.get('captcha') if isinstance(poll, dict) else None
     file_detail = poll.get('file') if isinstance(poll, dict) else None
+    capture_detail = poll.get('capture') if isinstance(poll, dict) else None
     used = None
     if chosen:
         matches = chosen.get('count')
@@ -454,9 +612,12 @@ def _entry(step, chosen, ok, error=None, poll=None):
         # 轮询等待才有的明细：等了几秒、刷新了几轮。失败时靠它区分「设备没起来」和「定位写错了」。
         # 滑块的结果不能塞进 poll：前端把 poll 当「等了多久 / 刷新几次」渲染，
         # 塞进去就会显示成「轮询 undefineds」。单独一个字段。文件同理。
-        'poll': None if (slider_detail or captcha_detail or file_detail) else poll,
+        'poll': None if (slider_detail or captcha_detail or file_detail or capture_detail) else poll,
         'slider': slider_detail,
         'captcha': captcha_detail,
+        # 取值的落点：变量名 + 这次读到的值。前端据此显示「total = 67」，
+        # 比只给一个对勾有用——用户能立刻看出抽的是不是他想要的那个数。
+        'capture': capture_detail,
         # upload / download 的落盘结果：文件名、体积、行数。前端拿它在步骤行里显示
         # 「导出成功 · 123KB · 18 行」，比只给一个绿色对勾有用得多。
         'file': file_detail,
@@ -475,6 +636,9 @@ def _run(steps, framework, headless, on_step, workspace=None):
             # expect_download 永远等不到事件，报出来的错会指向「按钮没点中」这个错误方向。
             context = browser.new_context(ignore_https_errors=True, accept_downloads=True)
             context.new_page()
+            # 取值步骤写进来、两值比较读出去，都走这张表。作用域是一次回放：
+            # 两次运行之间不该串值，否则上一轮的 27 会顶替这一轮没取到的情况。
+            variables = {}
             i = 0
             # 下一步要是弹窗步骤，处理方式必须在当前步执行之前交给浏览器，所以在这里拿着。
             probe = None
@@ -489,7 +653,8 @@ def _run(steps, framework, headless, on_step, workspace=None):
                         # 录制时这一步打开了新标签页，回放时同样要接住它，并等它加载完。
                         with context.expect_page() as info:
                             chosen, poll = _run_step(step, _page_for(context, step), framework,
-                                                     workspace=workspace, run_dir=run_dir)
+                                                     workspace=workspace, run_dir=run_dir,
+                                                     variables=variables)
                         info.value.wait_for_load_state()
                         if on_step:
                             on_step(_entry(step, chosen, True, poll=poll))
@@ -498,7 +663,8 @@ def _run(steps, framework, headless, on_step, workspace=None):
                         done += 2
                         continue
                     chosen, poll = _run_step(step, _page_for(context, step), framework,
-                                             workspace=workspace, run_dir=run_dir)
+                                             workspace=workspace, run_dir=run_dir,
+                                             variables=variables)
                     if step['type'] == 'dialog' and probe and probe.get('no') == step.get('no'):
                         # 弹窗没出现就别装作成功：多半是上一步没点中，或者页面改成了自定义弹层。
                         if not probe['seen']:

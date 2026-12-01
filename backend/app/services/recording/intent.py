@@ -6,9 +6,10 @@
 import json
 import re
 
-from app.services.recording.ir import (CELL_MATCHES, CONDITION_INTENT_TYPES, DEFAULT_READY_SECONDS,
-                                       INTENT_TYPES, PAGE_READY, POLL_INTENT_TYPES, READY_STATES,
-                                       ROW_SCOPES)
+from app.services.recording.ir import (CAPTURE_MODES, CELL_MATCHES, CONDITION_INTENT_TYPES,
+                                       DEFAULT_READY_SECONDS, INTENT_TYPES, MAX_CAPTURE_INDEX,
+                                       PAGE_READY, POLL_INTENT_TYPES, READY_STATES,
+                                       ROW_SCOPES, check_var_name)
 
 # 需要目标元素的意图。url_contains / page_text_contains 不需要目标。sleep 只需要秒数。
 NEEDS_TARGET = {'visible', 'hidden', 'text_contains', 'text_equals', 'value_equals', 'enabled',
@@ -195,6 +196,74 @@ def _row_match_fields(obj):
             'scope_rows': spec or None}
 
 
+def _element_side(raw, aliases):
+    """「页面元素 + 取哪一个数字」这种取值写法。
+
+    只在预演还没插入的草稿时出现：那种时候变量还没有名字，页面上只有别名和规则。
+    插入时走 add_compare_steps，它先把这些规则变成真正的「提取变量」步骤，
+    所以落进录制的断言永远是「变量 vs 变量」这一种形态。
+    """
+    if not isinstance(raw, dict):
+        raise IntentError('取值来源格式不对')
+    alias = str(raw.get('target') or '').strip()
+    if alias not in aliases:
+        raise IntentError('元素 %r 不在已录元素中，请先拾取' % alias)
+    mode = str(raw.get('mode') or 'number').strip()
+    if mode not in CAPTURE_MODES:
+        raise IntentError('取值方式只能是 %s' % ' / '.join(CAPTURE_MODES))
+    try:
+        nth = int(raw.get('nth') or 1)
+    except (TypeError, ValueError):
+        raise IntentError('取第几个数字必须是整数')
+    if not 1 <= nth <= MAX_CAPTURE_INDEX:
+        raise IntentError('取第几个数字需在 1 ~ %d 之间' % MAX_CAPTURE_INDEX)
+    return {'target': alias, 'mode': mode, 'nth': nth}
+
+
+def _values_match_fields(obj, aliases):
+    """两值比较：两侧都是「变量」或「元素 + 取第几个」。
+
+    这里不校验「变量是否已经存在」：断言可以先写好、提取变量步骤后补，步骤顺序也能再调。
+    名字合法就行，有没有值由回放判——真缺了会报「变量 total 还没有值」，
+    比在插入时猜更准，也不会挡住「先写断言」这种正常操作。
+
+    element 那两侧同样是「此时还没有变量」的产物：预演一条还没插入的草稿时，
+    前端只有别名和规则，先按元素算一次，插入时才落成变量。
+    """
+    left = str(obj.get('left_var') or '').strip()
+    left_element = _element_side(obj['left_element'], aliases) if obj.get('left_element') else None
+    if not left and not left_element:
+        raise IntentError('两值比较要先指定左边的变量')
+    if left:
+        try:
+            left = check_var_name(left)
+        except ValueError as exc:
+            raise IntentError(str(exc))
+    op = str(obj.get('op') or 'equal').strip()
+    if op not in ('equal', 'not_equal'):
+        raise IntentError('比较关系只能是相等或不相等')
+    compare = str(obj.get('compare') or 'auto').strip()
+    if compare not in ('auto', 'number', 'text'):
+        raise IntentError('比较方式只能是自动 / 数字 / 文字')
+    out = {'left_var': left or None, 'left_element': left_element,
+           'op': op, 'compare': compare, 'right_var': None, 'right_element': None}
+    right_var = str(obj.get('right_var') or '').strip()
+    right_element = _element_side(obj['right_element'], aliases) if obj.get('right_element') else None
+    if right_var:
+        try:
+            out['right_var'] = check_var_name(right_var)
+        except ValueError as exc:
+            raise IntentError(str(exc))
+    elif right_element:
+        out['right_element'] = right_element
+    else:
+        target = obj.get('target')
+        if target not in aliases:
+            raise IntentError('右边要选一个元素，或者引用另一个变量')
+        out['target'] = target
+    return out
+
+
 def validate(obj, aliases):
     """校验意图对象，返回规范化后的意图。字段不合法时抛 IntentError。"""
     if not isinstance(obj, dict):
@@ -210,6 +279,11 @@ def validate(obj, aliases):
 
     if kind == 'row_match':
         intent.update(_row_match_fields(obj))
+        intent.update(_poll_fields(obj))
+        return intent
+
+    if kind == 'values_match':
+        intent.update(_values_match_fields(obj, aliases))
         intent.update(_poll_fields(obj))
         return intent
 
