@@ -250,6 +250,14 @@ STOPPED_IDLE_SECONDS = 60 * 60
 # 元素早被页面卸掉了，再去数就是 0（未核实）。压到 30ms，按下鼠标的那次预计数
 # 才来得及在 click 之前跑完；代价只是录制线程每秒多醒几次。
 PUMP_MS = 30
+# 就地回放的单步超时。Playwright 默认 30s，放在回放里就是「点一下停止要等半分钟」——
+# 命令队列要等当前这一步的同步调用返回才能被处理。
+# 但也不能压太狠：5s 会把「查询要 8 秒才出结果」误判成定位失效，
+# 而报错文案一样是 Timeout，用户会照着去改定位。10s 能把「慢」和「坏」分开。
+REPLAY_STEP_TIMEOUT = 10000
+REPLAY_NAV_TIMEOUT = 20000
+# 恢复用。录制本身不靠 Playwright 的动作，改默认超时不影响录制。
+DEFAULT_TIMEOUT = 30000
 # 按下鼠标时的预计数缓存多久：拖拽、按下后移开鼠标都不会有 click，过期就丢。
 PRECOUNT_TTL = 5.0
 # 最多留几条：只可能命中紧接着的那次 click，不需要攒。
@@ -427,11 +435,11 @@ EDITABLE_FIELDS = {
     # 点击的「执行前等待」：先等这一步的元素出现，再点它。空值表示关掉。
     'click': ('settle',),
     # 滑块 / 验证码的参数都在 step 上（不是 target）：改它不碰页面，纯数据。
-    'slider': ('selector', 'attempts', 'timeout'),
+    'slider': ('selector', 'attempts', 'timeout', 'model'),
     # 提取变量是纯读操作：改取法、改第几个数字、改变量名都不碰页面，停止录制后也能改。
     # 换元素走统一的 target_alias。
     'capture': ('mode', 'nth', 'var', 'target_alias'),
-    'captcha': ('selector', 'input_selector', 'charset', 'length', 'attempts', 'timeout'),
+    'captcha': ('selector', 'input_selector', 'charset', 'length', 'attempts', 'timeout', 'model'),
     # 导入：换文件（path 由前端传资产相对路径），换控件（target_alias）。
     # 下载：换校验条件，换触发按钮。
     'upload': ('file', 'target_alias'),
@@ -636,6 +644,13 @@ class RecordingSession(object):
         # 就地续录的锚点：录到的下一步落在这个步骤后面，而不是列表末尾。None = 末尾。
         # 存的是步骤对象本身，不是编号：插入/删除/拖动都会重编号，编号一变锚点就指错。
         self._insert_after = None
+        # 就地回放：在**录制用的这个浏览器**里按步骤执行，失败停在原地不关窗口。
+        # 和 replay.py 的区别是那边另起一个浏览器求结论，这边复用现场求「改完能接着验」。
+        # None = 没跑过；dict 结构见 replay_snapshot()。
+        self._replay = None
+        # 长等待里被「插队」处理命令时，不属于快通道的命令原样存这儿，
+        # 等这一步跑完再按原顺序处理（queue.Queue 没法塞回队头）。
+        self._deferred = []
         # 具名动作库：项目级（.autocase/actions.json）+ 本次会话新封装的。
         # 读不出来只是没有可复用的动作，不该让录制起不来。
         try:
@@ -983,6 +998,8 @@ class RecordingSession(object):
                 'panel_hidden': bool(getattr(self, '_panel_hidden', False)),
                 # 浏览器的生命周期比录制长：停止后仍开着，前端据此决定能否继续拾取 / 验证。
                 'browser_open': self._browser_open(),
+                # 就地回放：null 表示没跑过；running 时前端把轮询调快并在列表里跟高亮。
+                'replay': self.replay_snapshot(),
                 # 停止收尾进度：closing 时前端显示转圈，close_done 时才收起弹窗。
                 # 两个值都走 getattr：测试 / 工具会绕过 __init__ 直接造会话。
                 'closing': bool(getattr(self, '_closing', False)),
@@ -1698,8 +1715,12 @@ class RecordingSession(object):
         它们不在文件里，草稿不带上就会在续录后变成「动作已删除」的空白调用。
         """
         def build():
+            # 没有工作区就没有动作库文件：这时候「封装」出来的动作只活在内存里，
+            # 存档不带上，重启或续录后调用点全变成「动作已删除」。
+            persisted = bool(getattr(self, 'workspace', None))
             return [actions_mod.clean(a) for a in
-                    (getattr(self, '_actions', None) or {}).values() if a.get('local')]
+                    (getattr(self, '_actions', None) or {}).values()
+                    if a.get('local') or not persisted]
 
         lock = getattr(self, '_lock', None)
         if lock is None:
@@ -2059,6 +2080,9 @@ class RecordingSession(object):
                     cfg['attempts'] = _clamp(changes.get('attempts'), 0, 5, 2)
                 if 'timeout' in changes:
                     cfg['timeout'] = _clamp(changes.get('timeout'), 5, 90, 20)
+                if 'model' in changes:
+                    # 空串是有意义的：表示「回到设置里的那个」，不是「没改」
+                    cfg['model'] = str(changes.get('model') or '').strip()[:200]
                 step['slider'] = cfg
             elif kind == 'captcha':
                 cfg = dict(step.get('captcha') or {})
@@ -2077,6 +2101,8 @@ class RecordingSession(object):
                     cfg['attempts'] = _clamp(changes.get('attempts'), 0, 5, 2)
                 if 'timeout' in changes:
                     cfg['timeout'] = _clamp(changes.get('timeout'), 5, 90, 20)
+                if 'model' in changes:
+                    cfg['model'] = str(changes.get('model') or '').strip()[:200]
                 step['captcha'] = cfg
             elif kind == 'upload':
                 if 'file' in changes:
@@ -2491,15 +2517,39 @@ class RecordingSession(object):
         return self.snapshot()
 
     def _insert_step(self, step, after_no):
-        """插到 after_no 之后（None 表示追加到末尾）。调用方需持有 self._lock。"""
+        """插到 after_no 之后（None 表示追加到末尾）。调用方需持有 self._lock。
+
+        `0` 是特殊值：插到最前面。列表里没有「第 0 步」，但「补在第 1 步之前」
+        需要一个落点——回放从第 1 步就挂了的时候，补的那一步只能在它前面。
+        """
         if after_no is None:
             self._steps.append(step)
+            return
+        if int(after_no) == 0:
+            self._steps.insert(0, step)
             return
         idx = self._index_of(after_no)
         # 不能插进「点击 → 标签页切换」之间，否则那一步的绑定就断了。
         if idx + 1 < len(self._steps) and self._steps[idx + 1]['type'] == 'new_page':
             idx += 1
         self._steps.insert(idx + 1, step)
+
+    def _after_no_for_manual(self, after_no):
+        """手动插入的落点：显式给了就用，否则跟着「补录锚点」，都没有就追加到末尾。
+
+        为什么需要这条兜底：滑块、验证码、导入、下载在列表行里没有「+」，
+        只能从工具栏加，而工具栏不知道用户想插在哪儿——不带锚点就永远落在末尾，
+        用户只能加完再往上拖。有了这条，「从这一步之后继续录制」和「回放失败停在哪」
+        这两个已经存在的锚点能顺手把手动加的一步也带过去。
+        """
+        if after_no is not None:
+            return after_no
+        anchor = getattr(self, '_insert_after', None)
+        if anchor is None:
+            return None
+        if self._identity_index(anchor) is None:
+            return None
+        return anchor.get('no')
 
     def set_insert_after(self, no=None):
         """把「接下来录到的步骤落在哪里」指到某一步之后；no 为空表示回到末尾。
@@ -2651,15 +2701,20 @@ class RecordingSession(object):
     def _add_slider(self, config=None, after_no=None, **_):
         config = config or {}
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
             page = self._current_page()
             step = ir.make_step(
                 'slider', no=0, source='manual',
-                page_index=self._page_index(page) if page is not None else 0,
+                page_index=self._page_index_near(after_no) if after_no else (
+                    self._page_index(page) if page is not None else 0),
                 slider={
                     # 拾取给的是绝对路径，200 字容易截断成非法选择器，放宽到 500。
                     'selector': str(config.get('selector') or '').strip()[:500],
                     'attempts': max(0, min(int(config.get('attempts') or 2), 5)),
                     'timeout': max(5, min(int(config.get('timeout') or 20), 90)),
+                    # 这一步单独用的视觉模型（provider/model）。空 = 跟设置里的。
+                    # 有的模型偶尔不响应，用户不想为了换一次模型去改全局设置。
+                    'model': str(config.get('model') or '').strip()[:200],
                 },
             )
             self._insert_step(step, after_no)
@@ -2675,13 +2730,16 @@ class RecordingSession(object):
         """
         config = config or {}
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
             page = self._current_page()
             step = ir.make_step(
                 'captcha', no=0, source='manual',
-                page_index=self._page_index(page) if page is not None else 0,
+                page_index=self._page_index_near(after_no) if after_no else (
+                    self._page_index(page) if page is not None else 0),
                 captcha={
                     # 拾取给的是绝对路径，200 字容易截断成非法选择器，放宽到 500。
                     'selector': str(config.get('selector') or '').strip()[:500],
+                    'model': str(config.get('model') or '').strip()[:200],
                     'input_selector': str(config.get('input_selector') or '').strip()[:500],
                     'charset': str(config.get('charset') or 'digits').strip()[:10],
                     'length': max(0, min(int(config.get('length') or 0), 12)),
@@ -2776,11 +2834,13 @@ class RecordingSession(object):
         if not real.is_file():
             raise RecordingError('文件不存在：%s' % rel)
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
             target = self._resolve_target(raw)
             if target is None:
                 raise RecordingError('没有名为 %r 的元素' % alias)
             page = self._current_page()
-            page_index = self._page_index(page) if page is not None else 0
+            page_index = self._page_index_near(after_no) if after_no else (
+                self._page_index(page) if page is not None else 0)
         selector = ''
         if page is not None:
             try:
@@ -2818,13 +2878,15 @@ class RecordingSession(object):
             raise RecordingError('请先拾取触发下载的按钮')
         clean = _clean_expect(config.get('expect'))
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
             target = self._resolve_target(raw)
             if target is None:
                 raise RecordingError('没有名为 %r 的元素' % alias)
             page = self._current_page()
             step = ir.make_step(
                 'download', no=0, target=target, source='manual',
-                page_index=self._page_index(page) if page is not None else 0,
+                page_index=self._page_index_near(after_no) if after_no else (
+                    self._page_index(page) if page is not None else 0),
                 expect=clean,
             )
             self._insert_step(step, after_no)
@@ -3004,6 +3066,10 @@ class RecordingSession(object):
             self._process_inbox()
             if self._drain_commands():
                 return
+            # 回放不是一个阻塞命令：每轮跑一步就回主循环，这样「停止」能插进来，
+            # 帧也能继续出。75 步一口气跑完的话，用户既停不了也看不清。
+            if self._replay_running():
+                self._replay_tick()
             if self.status == 'recording' and not self._paused and time.time() - self._last_activity > IDLE_SECONDS:
                 # 暂停期间不判超时：用户可能正在页面上查资料或读提示。
                 self._mark_stopped('idle_timeout', revalidate=False)
@@ -3021,6 +3087,281 @@ class RecordingSession(object):
                 self._shutdown()
                 return
 
+    # ---- 就地回放：在录制用的这个浏览器里跑，失败停在原地 ----
+    #
+    # 和 replay.py 的分工：那边另起一个浏览器，求的是「这份录制还能不能走通」的结论；
+    # 这里复用现场，求的是「错了就地改，改完接着验」。所以这边失败**不关浏览器、
+    # 不抛异常**，只把状态留在 self._replay 里等用户处理。
+    #
+    # 为什么要拆成一轮一步（而不是像 replay._run 那样 while 到底）：
+    # 同步 Playwright 调用会一直占着录制线程，75 步跑完之前「停止」进不来，用户只能等。
+    # 拆开之后每步回到 _loop，命令队列就能插进来。
+
+    def _replay_running(self):
+        st = getattr(self, '_replay', None)
+        return bool(st and st.get('running'))
+
+    def replay_snapshot(self):
+        """给前端的回放状态。任意线程只读，所以不带 steps/page 这类重对象。"""
+        st = getattr(self, '_replay', None)
+        if not st:
+            return None
+        return {
+            'running': bool(st.get('running')),
+            'status': st.get('status'),
+            'from_no': st.get('from_no'),
+            'total': st.get('total'),
+            'done': st.get('done'),
+            'current': st.get('current'),
+            'failed_no': st.get('failed_no'),
+            'error': st.get('error'),
+            'fresh': bool(st.get('fresh')),
+            'seconds': st.get('seconds'),
+        }
+
+    def start_replay(self, from_no=None, fresh=False):
+        """开始就地回放。from_no 为空或 fresh 为真时从第 1 步开始。"""
+        return self._call('replay_start', from_no=from_no, fresh=fresh)
+
+    def stop_replay(self):
+        """停回放：先把标志位落下，再走命令收尾。
+
+        只发命令是不够的——命令要等当前这一步的同步调用返回才轮得到。
+        标志位一改，这一步跑完 `_replay_tick` 就不会再开始下一步。
+        """
+        st = getattr(self, '_replay', None)
+        if st and st.get('running'):
+            st['running'] = False
+            st['status'] = 'stopping'
+        return self._call('replay_stop')
+
+    @staticmethod
+    def _replay_origin_no(step):
+        """展开后的步骤对应前端看到的哪一步。
+
+        动作调用会展开成多条子步骤，编号就重排了；前端只认原编号，
+        所以子步骤一律回指它那次 call 的编号。
+        """
+        if step.get('_orig_no') is not None:
+            return step['_orig_no']
+        action = step.get('_action') or {}
+        return action.get('call_no')
+
+    def _page_for_step(self, step):
+        pages = self._context.pages
+        index = step.get('page_index') or 0
+        return pages[index] if index < len(pages) else pages[-1]
+
+    def _step_by_no(self, no):
+        for step in self._steps:
+            if step.get('no') == no:
+                return step
+        return None
+
+    def _start_replay_now(self, from_no=None, fresh=False):
+        if self._context is None or not self._context.pages:
+            raise RecordingError('浏览器已关闭，没有可以回放的页面')
+        if self.status not in ('recording', 'stopped'):
+            raise RecordingError('当前状态不能回放')
+        # 全程用副本：actions.expand 会就地改 no，直接喂会话里的步骤会把它编号打乱。
+        raw = []
+        for step in self._steps:
+            item = dict(step)
+            item['_orig_no'] = step.get('no')
+            raw.append(item)
+        from app.services.recording import replay as replay_mod
+        steps = replay_mod._expand(raw, self._actions)
+        if not steps:
+            raise RecordingError('还没有可回放的步骤')
+        start = 0
+        if from_no is not None and not fresh:
+            for i, step in enumerate(steps):
+                if self._replay_origin_no(step) == int(from_no):
+                    start = i
+                    break
+        # 回放期间必须停收步骤：系统自己的点击同样会走 expose_binding，
+        # 不停的话就跑一步往列表里插一步。暂停态仍然允许拾取（见 _on_event），
+        # 失败后改定位正好用得上。
+        self._set_paused(True)
+        self._replay = {
+            'running': True,
+            'status': 'running',
+            'steps': steps,
+            'index': start,
+            'from_no': self._replay_origin_no(steps[start]),
+            'total': len(steps),
+            'done': 0,
+            'current': None,
+            'failed_no': None,
+            'error': None,
+            'fresh': bool(fresh or from_no is None),
+            'framework': getattr(self, 'framework', None),
+            'workspace': getattr(self, 'workspace', None),
+            'run_dir': replay_mod._replay_dir(),
+            'vars': {},
+            'probe': None,
+            'started_at': time.time(),
+        }
+        # 回给前端的是完整快照，不是 replay 那一小块：前端拿它直接 applySession，
+        # 只回 replay 会把整份会话覆盖成「只有回放字段」，列表当场变空。
+        return self.snapshot()
+
+    def _stop_replay_now(self):
+        st = getattr(self, '_replay', None)
+        if st:
+            # 不加 running 判断：stop_replay 在外面已经把标志位落下了，
+            # 这里再判一次会导致状态永远停在 stopping。
+            st.update({'running': False, 'status': 'stopped', 'current': None,
+                       'seconds': round(time.time() - st.get('started_at', time.time()), 1)})
+            self._replay_restore_timeout()
+        return self.snapshot()
+
+    def _replay_should_stop(self):
+        """给长循环的停止钩子：滑块、验证码、断言轮询都靠它做到「一秒内收手」。
+
+        这些循环本来就是 while，自己在每圈开头问一句，比在超时上做文章准得多——
+        Playwright 的同步调用没法中途取消，但循环是我们自己的。
+        """
+        st = getattr(self, '_replay', None)
+        if st is None or not st.get('running'):
+            from app.services.recording.replay import ReplayStopped
+            raise ReplayStopped()
+
+    def _replay_arm_timeout(self, page):
+        """把这一步的等待上限压到 5s。
+
+        只在回放期间生效：默认的 30s 会让「点停止」等半分钟才有人应答，
+        用户以为按钮坏了。
+        """
+        try:
+            page.set_default_timeout(REPLAY_STEP_TIMEOUT)
+            page.set_default_navigation_timeout(REPLAY_NAV_TIMEOUT)
+        except Exception:  # noqa: BLE001 - 页面可能刚被关掉
+            pass
+
+    def _replay_restore_timeout(self):
+        if self._context is None:
+            return
+        for page in list(self._context.pages):
+            try:
+                page.set_default_timeout(DEFAULT_TIMEOUT)
+                page.set_default_navigation_timeout(DEFAULT_TIMEOUT)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _replay_tick(self):
+        st = getattr(self, '_replay', None)
+        # 主循环已经用 _replay_running 挡过一道，这里再挡一次：停止命令和 tick
+        # 可能在同一轮里交错，少这一句就会在已经失败/停止的状态上再跑一步。
+        if not st or not st.get('running'):
+            return
+        from app.services.recording import replay as replay_mod
+        try:
+            self._replay_step(st, replay_mod)
+        except replay_mod.ReplayStopped:
+            # 人不看了，不是这一步错了：不写红标，也不留 failed_no
+            st.update({'running': False, 'status': 'stopped', 'current': None,
+                       'seconds': round(time.time() - st['started_at'], 1)})
+            self._replay_restore_timeout()
+            return
+        except Exception as exc:  # noqa: BLE001 - 一步失败不能把整次录制带走
+            self._replay_fail(st, exc)
+            return
+        if st['index'] >= len(st['steps']):
+            st.update({'running': False, 'status': 'done', 'current': None,
+                       'done': st['total'],
+                       'seconds': round(time.time() - st['started_at'], 1)})
+            self._replay_restore_timeout()
+            self._touch()
+
+    def _replay_step(self, st, replay_mod):
+        """跑一步。dialog / new_page 需要「下一步提前布控」，逻辑照抄 replay._run。"""
+        steps = st['steps']
+        i = st['index']
+        step = steps[i]
+        st['current'] = self._replay_origin_no(step)
+        upcoming = steps[i + 1] if i + 1 < len(steps) else None
+        page = self._page_for_step(step)
+        self._replay_arm_timeout(page)
+        probe = st.get('probe')
+        if upcoming and upcoming.get('type') == 'dialog' and probe is None:
+            probe = replay_mod._arm_dialog(self._page_for_step(upcoming), upcoming,
+                                           {'seen': [], 'no': upcoming.get('no')})
+            st['probe'] = probe
+        if upcoming and upcoming.get('type') == 'new_page':
+            with self._context.expect_page() as info:
+                replay_mod._run_step(step, page, st['framework'],
+                                     workspace=st['workspace'], run_dir=st['run_dir'],
+                                     variables=st['vars'], should_stop=self._replay_should_stop,
+                                     pump=self._serve_ui_commands)
+            info.value.wait_for_load_state()
+            self._replay_arm_timeout(info.value)
+            st['index'] = i + 2
+            st['done'] = i + 2
+            st['current'] = self._replay_origin_no(upcoming)
+            self._replay_clear_error(st)
+            return
+        replay_mod._run_step(step, page, st['framework'],
+                             workspace=st['workspace'], run_dir=st['run_dir'],
+                             variables=st['vars'], should_stop=self._replay_should_stop,
+                             pump=self._serve_ui_commands)
+        if step.get('type') == 'dialog' and probe and probe.get('no') == step.get('no'):
+            if not probe.get('seen'):
+                raise RecordingError('这一步应该有弹窗，但实际没有弹出来（上一步可能没点中）')
+            replay_mod._disarm_dialog(probe)
+            st['probe'] = None
+        st['index'] = i + 1
+        st['done'] = i + 1
+        self._replay_clear_error(st)
+
+    def _replay_fail(self, st, exc):
+        no = st.get('current')
+        message = str(exc)
+        # 挂在「调用动作」这一步上的失败，光说第 2 步没意义——真正的现场在动作内部。
+        action = self._replay_action_of(st) or {}
+        if action.get('name'):
+            message = '动作「%s」第 %s/%s 步 · %s' % (
+                action.get('name'), action.get('index') or '?', action.get('total') or '?', message)
+        # 一句话的 message 对排查不够（「NoneType is not callable」看不出哪一行），
+        # 堆栈只进服务端日志，不进界面。
+        logger.error('就地回放失败（第 %s 步）：%s', no, message, exc_info=True)
+        st.update({'running': False, 'status': 'failed', 'failed_no': no,
+                   'error': message, 'current': None,
+                   'seconds': round(time.time() - st['started_at'], 1)})
+        self._replay_restore_timeout()
+        origin = self._step_by_no(no)
+        if origin is not None:
+            # 失败原因写回步骤：用户切走再回来还看得到，也随草稿一起存。
+            # 只记第一次（后续重试失败不动它原来的时间），免得覆盖掉最早那条现场。
+            if not origin.get('replay_error'):
+                origin['replay_error'] = {
+                    'message': message[:400],
+                    'at': time.strftime('%Y-%m-%d %H:%M:%S'),
+                }
+            # 锚点落到失败步：用户接下来拾取到的东西应该插在它后面，而不是列表末尾。
+            self._insert_after = origin
+        self._touch()
+
+    @staticmethod
+    def _replay_action_of(st):
+        """当前这一步属于哪个动作调用（不在动作里就是 None）。"""
+        try:
+            step = st['steps'][st['index']]
+        except (KeyError, IndexError, TypeError):
+            return None
+        return step.get('_action')
+
+    def _replay_clear_error(self, st):
+        """这一步跑通了，把上一轮留在它身上的失败标记摘掉。
+
+        不做这一步的话，用户改完定位、回放绿了，列表里那条红色还挂着，
+        看起来像没修好。
+        """
+        origin = self._step_by_no(st.get('current'))
+        if origin is not None:
+            origin.pop('replay_error', None)
+
+
     def _pump(self):
         pages = self._context.pages
         if not pages:
@@ -3031,16 +3372,71 @@ class RecordingSession(object):
         for cast in list(self._casts.values()):
             cast.flush_acks()
 
-    def _drain_commands(self):
+    # 回放的一步可能卡十几秒（等模型、等断言），这期间队列里的命令没人取，
+    # 界面上点「收起面板」「停止」就是整整十几秒没反应。
+    # 这几个命令只动窗口几何 / 回放标志，不碰页面内容也不碰步骤列表，允许插队。
+    FAST_COMMANDS = ('panel_mode', 'panel_width', 'panel_expand', 'panel_restore',
+                     'relayout', 'replay_stop')
+
+    def _serve_ui_commands(self):
+        """在当前一步的等待里顺手把「改窗口 / 停回放」做掉。
+
+        其余命令（加步骤、拾取、验证、保存……）原样暂存，等这一步结束再按原顺序处理：
+        在一段同步操作中间改步骤列表，编号和落点都会错。
+        """
+        queued = []
         while True:
             try:
-                name, kwargs, reply = self._commands.get_nowait()
+                queued.append(self._commands.get_nowait())
             except queue.Empty:
-                return False
+                break
+        if not queued:
+            return
+        keep = []
+        for name, kwargs, reply in queued:
+            if name not in self.FAST_COMMANDS:
+                keep.append((name, kwargs, reply))
+                continue
+            self._touch()
+            try:
+                reply.put((True, self._run_fast_command(name, kwargs)))
+            except Exception as exc:  # noqa: BLE001 - 出错也要回话，否则请求线程干等 60 秒
+                reply.put((False, str(exc)))
+        if keep:
+            self._deferred.extend(keep)
+
+    def _run_fast_command(self, name, kwargs):
+        if name == 'replay_stop':
+            return self._stop_replay_now()
+        if name == 'panel_mode':
+            return self._set_panel_mode_now(bool(kwargs.get('mode')))
+        if name == 'panel_width':
+            return self._set_panel_width_now(int(kwargs['width']))
+        if name == 'panel_expand':
+            return self._expand_panel_now()
+        if name == 'panel_restore':
+            return self._restore_panel_now()
+        return {'laid_out': self.layout_windows()}
+
+    def _drain_commands(self):
+        while True:
+            deferred = getattr(self, '_deferred', None)
+            if deferred:
+                # 先处理被插队时暂存的：它们比队列里的先到，顺序不能翻。
+                name, kwargs, reply = deferred.pop(0)
+            else:
+                try:
+                    name, kwargs, reply = self._commands.get_nowait()
+                except queue.Empty:
+                    return False
             self._touch()
             try:
                 if name == 'stop':
                     if self.status == 'recording':
+                        if self._replay_running():
+                            # 回放中点「停止」：先把回放收掉。不停的话
+                            # `_revalidate_all` 会带着回放抢同一个页面，两边都在跳页签。
+                            self._stop_replay_now()
                         result = self._mark_stopped('stopped', revalidate=True)
                         # 停止 = 结束：浏览器不再保留，生成 / 回放 / 改步骤都不需要它。
                         # 嵌入模式例外：那个浏览器就是用户的操作界面（被测页在 iframe 里），
@@ -3079,6 +3475,10 @@ class RecordingSession(object):
                     result = self._open_replay_window_now(kwargs.get('framework'))
                 elif name == 'replay_window_close':
                     result = self._close_replay_window_now()
+                elif name == 'replay_start':
+                    result = self._start_replay_now(kwargs.get('from_no'), kwargs.get('fresh'))
+                elif name == 'replay_stop':
+                    result = self._stop_replay_now()
                 elif name == 'relayout':
                     result = {'laid_out': self.layout_windows()}
                 elif name == 'panel_mode':

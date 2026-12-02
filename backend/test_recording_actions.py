@@ -627,5 +627,94 @@ class SessionActionsTest(unittest.TestCase):
         self.assertEqual('admin', expanded[0]['value'])
 
 
+
+class ApplyChangesTest(unittest.TestCase):
+    """编辑动作里的某一步：只收参数级字段，改动落在副本上。
+
+    动作是共享的，所以有一条硬约束：参数化的值（`{{key}}`）不能在这里改成常量，
+    否则动作的对外参数表和步骤就对不上，其它调用点会拿到一个没人用的参数。
+    """
+
+    def _fill(self, value='admin'):
+        return ir.make_step('fill', 1, target=target('用户名'), value=value)
+
+    def test_text_value_is_written(self):
+        step = self._fill()
+        a.apply_changes(step, {'value': ' root '})
+        self.assertEqual(step['value'], 'root')
+
+    def test_placeholder_value_is_refused(self):
+        step = self._fill('{{username}}')
+        with self.assertRaises(a.ActionError):
+            a.apply_changes(step, {'value': 'root'})
+
+    def test_non_placeholder_fields_stay_editable(self):
+        """值被参数化了，但超时/重试这些不是参数，照样要能改。"""
+        step = ir.make_step('slider', 2, slider={'selector': '.p', 'attempts': 1, 'timeout': 20})
+        a.apply_changes(step, {'attempts': 3, 'timeout': 200})
+        self.assertEqual(step['slider']['attempts'], 3)
+        self.assertEqual(step['slider']['timeout'], 90)
+        self.assertEqual(step['slider']['selector'], '.p')
+
+    def test_unknown_field_is_refused(self):
+        """换元素不在这条路上：静默忽略会让人以为改上了。"""
+        step = self._fill()
+        with self.assertRaises(a.ActionError):
+            a.apply_changes(step, {'target': {'alias': '别的'}})
+
+    def test_click_settle_can_be_turned_off(self):
+        step = ir.make_step('click', 3, target=target('登录'))
+        step['settle'] = {'timeout': 5}
+        a.apply_changes(step, {'settle_timeout': 0})
+        self.assertNotIn('settle', step)
+        a.apply_changes(step, {'settle_timeout': 8})
+        self.assertEqual(step['settle'], {'timeout': 8.0})
+
+    def test_poll_fields_go_through_the_shared_rules(self):
+        step = {'no': 4, 'type': 'assert', 'target': None,
+                'intent': {'type': 'visible', 'target': 'x'}}
+        a.apply_changes(step, {'timeout': 12, 'reload': True})
+        self.assertEqual(step['intent']['timeout'], 12)
+        self.assertTrue(step['intent']['reload'])
+
+    def test_edit_applies_changes_to_the_action_copy(self):
+        steps, action = a.group(LOGIN, [1, 2, 3, 4], '登录', params=login_params())
+        flow = [{'kind': 'step', 'no': 1}]
+        items = [{'src': 'action', 'no': 1, 'changes': {'attempts': 1}},
+                 {'src': 'action', 'no': 2},
+                 {'src': 'action', 'no': 3},
+                 {'src': 'action', 'no': 4}]
+        # 第 1 步是 fill，没有 attempts —— 未知字段要被拒绝
+        aid = action['id']
+        with self.assertRaises(a.ActionError):
+            a.edit(steps, {aid: action}, aid, 1, items, flow)
+
+    def test_changes_survive_moving_the_step_out(self):
+        """「改了再移出」不能把改动吞掉：移出后那一步用的是带上改动的新值。"""
+        steps, action = a.group(LOGIN, [1, 2, 3, 4], '登录', params=login_params())
+        items = [{'src': 'action', 'no': 1}, {'src': 'action', 'no': 2},
+                 {'src': 'action', 'no': 4}]
+        # 第 3 步拖出动作，同时在弹窗里改过等待——改动挂在 flow 的这一条上
+        flow = [{'kind': 'step', 'no': 1}, {'kind': 'out', 'no': 3, 'changes': {'settle_timeout': 7}}]
+        aid = action['id']
+        new_steps, new_action = a.edit(steps, {aid: action}, aid, 1, items, flow)
+        moved = new_steps[-1]
+        self.assertEqual(moved['type'], 'click')
+        self.assertEqual(moved['settle'], {'timeout': 7.0})
+        self.assertEqual([s['no'] for s in new_action['steps']], [1, 2, 3])
+
+    def test_dialog_accepts_only_known_values(self):
+        step = ir.make_step('dialog', 5, value='accept', dialog={'kind': 'alert'})
+        with self.assertRaises(a.ActionError):
+            a.apply_changes(step, {'value': 'ok'})
+        a.apply_changes(step, {'value': 'dismiss'})
+        self.assertEqual(step['value'], 'dismiss')
+
+    def test_goto_requires_http(self):
+        step = ir.make_step('goto', 1, url='http://a/')
+        with self.assertRaises(a.ActionError):
+            a.apply_changes(step, {'url': 'javascript:alert(1)'})
+
+
 if __name__ == '__main__':
     unittest.main()

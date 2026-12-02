@@ -8,12 +8,14 @@
 这个文件**必须自包含**：它以 `--listener` 的形式被 robot 子进程加载，跑在目标项目
 自己的 Python 环境里（比如 Python 3.9 + Robot 3.1.2），不能 import 本项目的任何模块。
 
-它做三件事：
+它做四件事：
 
 1. 只把**顶层步骤**算作一步。Robot 的 listener 会把自定义关键字内部的调用也报上来，
    不按深度过滤的话，`登录网管` 一步会膨胀成十几步，对不上源码。
 2. 每一步执行前在这里阻塞，等父进程写的 `control.json`。这就是「暂停 / 单步 / 继续」。
-3. 步骤失败时同样阻塞，且**不返回**——用例没结束，`Suite Teardown    Close Browser`
+3. 顺便把**调用栈**上报出去（只用于显示，不影响闸门）：父进程据此把
+   `*** Keywords ***` 里的当前行高亮出来，「这一步里面跑到哪一行」才看得见。
+4. 步骤失败时同样阻塞，且**不返回**——用例没结束，`Suite Teardown    Close Browser`
    就不会执行，浏览器窗口留着给人查现场。这是这个功能最主要的价值。
 
 为什么用文件而不是 HTTP：Flask 那个进程正在等 robot 结束，listener 又反过来请求它，
@@ -43,6 +45,19 @@ def _atomic_write(path, data):
     os.replace(tmp, path)
 
 
+def _norm(name):
+    """`BuiltIn.Log` 和源码里的 `Log` 是同一个关键字，比对时要去掉库前缀。"""
+    return (name or '').split('.')[-1].strip().lower()
+
+
+def _short(name):
+    """上报给界面时也去掉库前缀：`BuiltIn.Sleep` 写成 `Sleep` 更像源码那一行。
+
+    只用于展示，匹配仍走 `_norm`——两者对大小写的处理不同，不能合并。
+    """
+    return (name or '').split('.')[-1].strip()
+
+
 class RfDebugListener:
     ROBOT_LISTENER_API_VERSION = 2
 
@@ -62,12 +77,29 @@ class RfDebugListener:
         self.waited_ms = 0
         self.state = self._load_state()
         self.total = len(self.state.get('steps') or [])
+        # `*** Keywords ***` 的正文：名字 → {lineno, end, calls}。父进程 prepare 时写好，
+        # 这里只读一次（一次调试里源码不会变，变了就是 drift，另有一套提示）。
+        self.keywords = self._load_keywords()
+        # 当前调用栈，每层一个 {name, type, body, cursor, line}。depth 只用来判断顶层，
+        # 栈用来给「进到关键字里第几行」定位。
+        self.stack = []
         self.state['status'] = 'running'
 
     # ---------- 文件协议 ----------
 
     def _path(self, name):
         return os.path.join(self.dir, name) if self.dir else ''
+
+    def _load_keywords(self):
+        path = self._path('keywords.json')
+        if not path or not os.path.exists(path):
+            return {}
+        try:
+            with open(path, encoding='utf-8') as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     def _load_state(self):
         path = self._path(STATE_FILE)
@@ -163,20 +195,37 @@ class RfDebugListener:
         self.test = name
         self.index = 0
         self.depth = 0
-        self._save(test=name)
+        self.stack = []
+        self._save(test=name, frame=None)
 
     def start_keyword(self, name, attrs):
         self.depth += 1
+        kind = attrs.get('type')
+        # 每一层都入栈（包括 FOR / IF），靠 type 判断要不要更新界面：
+        # 栈必须和 depth 严格对应，否则退回父层时找不到自己的位置。
+        frame = {'name': name, 'type': kind, 'body': None, 'cursor': 0, 'line': None}
+        if kind == 'Keyword':
+            frame['body'] = self.keywords.get(_norm(name))
+        self.stack.append(frame)
+
         # 只有顶层的关键字才算「一步」。FOR / IF 这类结构不是关键字，靠 type 排除。
-        if self.depth != 1 or attrs.get('type') != 'Keyword':
+        if self.depth != 1:
+            if kind == 'Keyword':
+                self._locate(frame)
+                self._save(frame=self._frame_of(frame))
+            return
+        if kind != 'Keyword':
             return
         step_no = self.index + 1
+        steps = self.state.get('steps') or []
+        if 0 <= self.index < len(steps):
+            frame['line'] = steps[self.index].get('lineno')
         # 断点：这一步在执行前要先停一下。把它当成一次「强制暂停」处理——
         # 不能只是把 auto 设成 False 就完事，那样用户点过一次「继续」之后
         # auto 又变 True，下一轮跑到同一个断点（循环里很常见）就悄悄溜过去了。
         if step_no in self._breaks():
             self.auto = False
-            self._save(status='breakpoint', current=step_no)
+            self._save(status='breakpoint', current=step_no, frame=None)
         wait_from = time.monotonic()
         if not self._gate():
             return
@@ -188,7 +237,89 @@ class RfDebugListener:
         # 源码被改过或脚本里有循环，行号高亮会漂——这种情况必须让用户看见，
         # 而不是给一个看起来精确、实际错位的行号。
         self._mark(status='running', actual=name)
-        self._save(status='running', current=self.index + 1, error=None)
+        self._save(status='running', current=self.index + 1, error=None, frame=None)
+
+    def _owner_line(self):
+        """栈里最近的、有确定行号的一层。全都没有就返回 None。"""
+        for item in reversed(self.stack[:-1]):
+            if item.get('line'):
+                return item['line']
+        return None
+
+    def _locate(self, frame):
+        """给「关键字体里的这次调用」找源码行。
+
+        三种父层要分开处理：
+        - 父层是用户关键字（有正文）→ 在正文的调用行里按名字找；
+        - 父层是库关键字（比如 `Wait Until Keyword Succeeds`）→ 它的内部在项目里没有
+          源码，沿用父层那一行就是最诚实的答案；
+        - 父层是 FOR / IF 这类控制结构 → 它本身也在用户关键字正文里，往上穿一层，
+          循环体里的调用仍然要对到真实行，否则一进循环高亮就丢了。
+
+        按名字从上次位置往后找，走到末尾再从头找一遍：循环里同一句会重复出现，
+        回绕比「按调用次数取模」稳，偶发的漂移由父进程的 drift 提示兜住。
+        """
+        parent = self.stack[-2] if len(self.stack) >= 2 else None
+        if parent is None:
+            return
+        body = parent.get('body')
+        if not body:
+            if (parent.get('type') or '').lower() == 'keyword':
+                frame['line'] = self._owner_line()
+                return
+            # 控制结构：找到它所在的那个关键字体，继续按名字对行。
+            parent = None
+            for item in reversed(self.stack[:-2]):
+                if item.get('body'):
+                    parent = item
+                    break
+            if parent is None:
+                frame['line'] = self._owner_line()
+                return
+            body = parent['body']
+        key = _norm(frame['name'])
+        calls = body.get('calls') or []
+        start = parent.get('cursor') or 0
+        found = None
+        for i in range(start, len(calls)):
+            if _norm(calls[i].get('name')) == key:
+                found = i
+                break
+        if found is None:
+            for i in range(0, min(start, len(calls))):
+                if _norm(calls[i].get('name')) == key:
+                    found = i
+                    break
+        if found is None:
+            frame['line'] = self._owner_line()
+            return
+        parent['cursor'] = found + 1
+        frame['line'] = calls[found]['lineno']
+
+    def _frame_of(self, frame):
+        """把「当前在哪个关键字体里」压成前端要的一小块。
+
+        `owner` 取最近的、有正文的祖先——也就是当前这一行所属的关键字。
+        这样嵌一层用户关键字时，下半栏会换成内层关键字的正文；而进到库关键字
+        内部时，仍然停在调用它的那一行，不会跳到一个项目里不存在的定义。
+        """
+        owner = None
+        for item in reversed(self.stack[:-1]):
+            if item.get('body'):
+                owner = item
+                break
+        if owner is None:
+            return None
+        body = owner['body']
+        return {
+            'path': [_short(item['name']) for item in self.stack],
+            'name': _short(frame['name']),
+            'lineno': frame.get('line'),
+            'kw': body['name'],
+            'kw_start': body['lineno'],
+            'kw_end': body['end'],
+            'depth': len(self.stack),
+        }
 
     def end_keyword(self, name, attrs):
         if self.depth == 1 and attrs.get('type') == 'Keyword':
@@ -202,9 +333,12 @@ class RfDebugListener:
             self.waited_ms = 0
             self.index += 1
             if ok:
-                self._save(status='running', current=self.index)
+                # 一步成功就走干净：不清的话，停下时会显示上一步内部最后一行，
+                # 看起来像「停在了那里」，实际那行已经执行完了。
+                self._save(status='running', current=self.index, frame=None)
             else:
                 message = self.last_error or '这一步执行失败'
+                # 失败**保留** frame：出错的那一行正是用户最想看到的东西。
                 self._save(status='failed', error=message, current=self.index,
                            browser='open')
                 self.last_error = ''
@@ -212,6 +346,8 @@ class RfDebugListener:
                 # 浏览器窗口留在失败现场。
                 self._gate(force_pause=True)
                 self._save(status='running', error=None)
+        if self.stack:
+            self.stack.pop()
         self.depth -= 1
 
     def log_message(self, message):

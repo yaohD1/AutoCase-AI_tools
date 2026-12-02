@@ -25,7 +25,7 @@ SPEC = {'kind': 'role', 'desc': "getByRole('button', { name: '登录' })", 'coun
                  'kwargs': {'name': '登录', 'exact': True}}}
 
 STEP = {
-    'no': 1, 'type': 'click', 'source': 'record', 'page_index': 0,
+    'no': 1, 'type': 'click', 'source': 'record', 'page_index': 0, 'group': 'g1',
     'target': {'alias': '登录', 'status': 'unique', 'snap': {'tag': 'button'},
                'primary': copy.deepcopy(SPEC), 'candidates': [copy.deepcopy(SPEC)]},
 }
@@ -44,6 +44,11 @@ class FakeSession(object):
 
     def ir(self):
         return [copy.deepcopy(STEP)]
+
+    def groups_snapshot(self):
+        # 组名只在会话里，步骤上只有一个 gid：不一起带过去，续录后每段都叫「分组」
+        return [{'id': 'g1', 'name': '登录流程', 'desc': '',
+                 'from': 1, 'to': 1, 'count': 1}]
 
     def snapshot(self):
         # 前端那份：候选只剩 kind/desc/count，没有可执行 spec
@@ -94,10 +99,18 @@ class StartKeepStepsTest(unittest.TestCase):
         self.assertIn('spec', steps[0]['target']['primary'])
         self.assertIn('spec', steps[0]['target']['candidates'][0])
 
+    def test_keep_steps_carries_group_names(self):
+        res, started = self._start({'base_url': 'http://x/login', 'keep_steps': True},
+                                   FakeSession())
+        self.assertEqual(res.status_code, 201)
+        groups = started.get('restore_groups') or []
+        self.assertEqual([g['name'] for g in groups], ['登录流程'])
+
     def test_without_flag_starts_empty(self):
         res, started = self._start({'base_url': 'http://x/login'}, FakeSession())
         self.assertEqual(res.status_code, 201)
         self.assertIsNone(started.get('restore_steps'))
+        self.assertIsNone(started.get('restore_groups'))
 
     def test_flag_ignored_while_recording(self):
         # 正在录的时候本来就会被 start_new 拒绝（409），这里防御的是「状态判断读错」：

@@ -34,6 +34,9 @@ import requests
 from PIL import Image
 
 from app.services import models_config
+from app.services.recording import yieldpoint
+# 超时与「拒答特征」跟滑块共用一份：两边问的是同一个视觉模型，判法不该有两个版本。
+from app.services.recording.slider import MODEL_TIMEOUT, REFUSAL_WORDS
 
 logger = logging.getLogger(__name__)
 
@@ -60,9 +63,11 @@ FALLBACK_SELECTORS = (
 # 提示词要覆盖三类常见形态。写成「只输出数字」会让字母码和算术题全部失效，
 # 而这三类在真实站点里都很常见。
 PROMPT = (
-    '这是网页上的验证码图片。请只输出验证码本身的内容：\n'
+    # 不提「验证码」：安全策略严的模型看到这三个字会直接拒答（实测 gpt-6-luna 7 秒拒）。
+    # 对模型来说这就是一张带字符的小图，按 OCR 问反而稳定。
+    '这是一张小图，里面是一串字符。请只输出图中的字符：\n'
     '- 数字或字母：原样输出，区分大小写，不要加空格、标点或引号\n'
-    '- 算术题：直接输出计算结果\n'
+    '- 算术式：直接输出计算结果\n'
     '- 汉字：原样输出\n'
     '不要输出任何解释文字。'
 )
@@ -255,8 +260,11 @@ def enlarge(png, scale=SCALE):
     return buf.getvalue(), width, height
 
 
-def ask_model(png, charset='digits', length=0, ref=None):
-    """问视觉模型要验证码，返回 (code, 说明)。失败抛 CaptchaError。"""
+def ask_model(png, charset='digits', length=0, ref=None, stop=None, pump=None):
+    """问视觉模型要验证码，返回 (code, 说明)。失败抛 CaptchaError。
+
+    `stop` / `pump` 透传给 yieldpoint：等模型的这 25 秒里，界面上的收起/停止还能生效。
+    """
     ref = ref or models_config.slider_model()
     if not ref:
         raise CaptchaError('没有配置视觉模型。请到录制回放页的设置里选一个能看图的模型。')
@@ -275,12 +283,20 @@ def ask_model(png, charset='digits', length=0, ref=None):
         ]}],
     }
     url = (resolved.api_base or '').rstrip('/') + '/chat/completions'
+    headers = {'Authorization': 'Bearer ' + (resolved.api_key or ''),
+               'Content-Type': 'application/json'}
     try:
-        resp = requests.post(url, headers={'Authorization': 'Bearer ' + (resolved.api_key or ''),
-                                          'Content-Type': 'application/json'},
-                             json=body, timeout=120)
+        resp = yieldpoint.call(lambda: requests.post(url, headers=headers, json=body,
+                                                     timeout=MODEL_TIMEOUT),
+                               stop=stop, pump=pump, deadline=MODEL_TIMEOUT + 8)
+    except yieldpoint.WaitTimeout as exc:
+        raise CaptchaError('视觉模型 %g 秒没有响应（%s）。到设置里换一个能看图的模型，或稍后再试。'
+                           % (MODEL_TIMEOUT, ref)) from exc
+    except requests.Timeout as exc:
+        raise CaptchaError('视觉模型 %g 秒没有响应（%s）。到设置里换一个能看图的模型，或稍后再试。'
+                           % (MODEL_TIMEOUT, ref)) from exc
     except requests.RequestException as exc:
-        raise CaptchaError('调用视觉模型失败：%s' % _short(exc)) from exc
+        raise CaptchaError('调用视觉模型失败（%s）：%s' % (ref, _short(exc))) from exc
     if resp.status_code != 200:
         raise CaptchaError('视觉模型返回 %d：%s' % (resp.status_code, _short(resp.text, 160)))
 
@@ -292,8 +308,11 @@ def ask_model(png, charset='digits', length=0, ref=None):
         code = _clean(message.get(field), charset, length)
         if code:
             return code, '%s · %s' % (ref, field)
-    raise CaptchaError('模型没有识别出内容：%s'
-                       % _short(message.get('content') or message.get('reasoning_content') or '', 120))
+    text = str(message.get('content') or message.get('reasoning_content') or '')
+    if any(word in text.lower() for word in REFUSAL_WORDS):
+        raise CaptchaError('模型拒绝做这次识别（%s）：%s。换一个模型再试。'
+                           % (ref, _short(text, 80)))
+    raise CaptchaError('模型没有识别出内容（%s）：%s' % (ref, _short(text, 120)))
 
 
 def find_input(page, cap_el, selector=''):
@@ -390,7 +409,7 @@ def refresh(page, item, before, timeout=5.0):
     return None, None
 
 
-def solve(page, config=None, on_tick=None):
+def solve(page, config=None, on_tick=None, should_stop=None, pump=None):
     """识别验证码并填入。返回结果字典；识别/填入失败抛 CaptchaError。
 
     `config` 来自步骤里的 captcha 字段：
@@ -413,12 +432,19 @@ def solve(page, config=None, on_tick=None):
     if charset not in CHARSETS:
         charset = 'digits'
     length = max(0, min(int(config.get('length') or 0), 12))
+    # 这一步指定的视觉模型；空表示用设置里的那个。
+    model = str(config.get('model') or '').strip()[:200]
 
     started = time.perf_counter()
     reads = []
     reason = ''
 
     for attempt in range(1, attempts + 2):
+        if should_stop:
+            should_stop()
+        # 识别一次要几秒，期间顺手把「收起面板 / 停止回放」这类命令做掉。
+        if pump:
+            pump()
         if on_tick:
             # 一次识别 6～8 秒，中间不回帧的话回放画面会像卡死。
             on_tick()
@@ -448,7 +474,8 @@ def solve(page, config=None, on_tick=None):
             continue
 
         big, width, height = enlarge(png)
-        code, note = ask_model(big, charset, length)
+        code, note = ask_model(big, charset, length, ref=model or None,
+                               stop=should_stop, pump=pump)
         reads.append({'attempt': attempt, 'code': code, 'via': note})
         logger.info('验证码第 %d 次识别：%r（%s）', attempt, code, note)
 

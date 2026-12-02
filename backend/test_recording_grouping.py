@@ -113,11 +113,15 @@ class NormalizeTest(unittest.TestCase):
         out = grouping.normalize(groups_of(STEPS, (1, 2, '甲'), (3, 3, '乙'), (4, 6, '丙')), STEPS)
         self.assertEqual([(1, 3), (4, 6)], [(g['from'], g['to']) for g in out])
 
-    def test_too_long_rejected(self):
+    def test_no_upper_limit(self):
+        """刻意不设段长上限：模型偶尔并得很大，预览名单里一眼能看见。
+
+        以前这里会抛「超过上限」逼着重试，白等十几秒，而用户本来就能取消勾选。
+        现在只保证覆盖，长度交给用户判断。
+        """
         steps = [step(i) for i in range(1, 21)]
-        with self.assertRaises(grouping.NamingError) as ctx:
-            grouping.normalize(groups_of(steps, (1, 20, '一把梭')), steps)
-        self.assertIn('超过上限', str(ctx.exception))
+        out = grouping.normalize(groups_of(steps, (1, 20, '全流程')), steps)
+        self.assertEqual([(1, 20)], [(g['from'], g['to']) for g in out])
 
     def test_unknown_numbers_ignored(self):
         out = grouping.normalize([{'from': 99, 'to': 100, 'name': 'x'},
@@ -217,6 +221,21 @@ class ApplyTest(unittest.TestCase):
         with self.assertRaises(RecordingError):
             session.mark_group([1, 2], '把切换留在外面')
 
+    def test_absorb_one_step_extends_group(self):
+        """把紧挨着段的下一步并进来：范围 = 原段 + 这一步，名字沿用。
+
+        前端「并入相邻段」就是按这个调用：拖拽只在「左右邻居同属一段」时认归属，
+        段尾/段首/1 步的段都落不进去，所以端点得靠再圈一次范围补上。
+        """
+        session = make_session()
+        session.mark_group([1, 2, 3], '登录')
+        data = session.mark_group([1, 2, 3, 4], '登录')
+        self.assertEqual(1, len(data['groups']), '并入后仍然只是一段')
+        self.assertEqual((1, 4), (data['groups'][0]['from'], data['groups'][0]['to']))
+        self.assertEqual('登录', data['groups'][0]['name'])
+        self.assertEqual(['g2'] * 4, [s.get('group') for s in data['steps'][:4]],
+                         '整段换成同一个新 gid，不留两条并存的标记')
+
     def test_rename_keeps_members(self):
         session = make_session()
         session.mark_group([1, 2, 3], '登录')
@@ -272,13 +291,22 @@ class PlanTest(unittest.TestCase):
 
     def test_retries_once_then_fails(self):
         steps = [step(i) for i in range(1, 13)]
-        pool = self.FakePool('{"groups":[{"from":1,"to":12,"name":"一把梭"}]}')
+        # 给一个「没有任何可用分组」的回复：这仍然要重试一次，第二次还不行就失败。
+        pool = self.FakePool('{"groups":[]}')
         with self.assertRaises(grouping.NamingError) as ctx:
             grouping.plan(steps, pool=pool)
-        self.assertIn('超过上限', str(ctx.exception))
+        self.assertIn('没有给出可用的分组', str(ctx.exception))
         # 第二次带上「上一次没覆盖全」的提醒，仍然不行就报错，不交半份结果。
         self.assertEqual(2, len(pool.prompts))
         self.assertIn('没有覆盖全部步骤', pool.prompts[1])
+
+    def test_prompt_asks_for_four_to_twelve_steps(self):
+        """粒度是产品决定：4~12 步是「名字还说得清」与「正文够短」的折中。
+
+        实测 74 步同一条流程：2~6 步出 27 段（太碎），8~16 步出 7 段但名字开始失真
+        （16 步的段叫「验证导入资产结果」）。4~12 是对照后的挡位，别再随手改。
+        """
+        self.assertIn('4~12 步', grouping.SYSTEM)
 
     def test_digest_joins_new_page_into_previous(self):
         steps = [step(1, 'click', '打开'), step(2, 'new_page')]

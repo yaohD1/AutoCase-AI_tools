@@ -18,9 +18,12 @@ from app.services.recording.naming import NamingError, _one_line
 # 分组比起名要看得更长，给它更多时间；超过就报错让用户重试。
 TIMEOUT = 180
 # 一段最少几步：单步的段没有意义（名字比内容还长），直接留在流程里更清楚。
+# 提示词要求 4~12 步，但代码只兜住「1 步」这种结构性无意义的段——下限不硬卡，
+# 因为一条可分组区间的尾巴经常只剩 2~3 步，硬卡会把它并进上一段、把名字带歪。
 MIN_SIZE = 2
-# 一段最多几步：合并兜底时超过这个数就宁可报错，也不悄悄造一个巨大的段。
-MAX_SIZE = 10
+# 刻意**不设上限**：段太长（比如模型把 74 步并成一段）在预览名单里一眼就能看见，
+# 用户可以取消勾选或改小范围再应用。代码里再拦一道只会让「模型这次偏粗」变成
+# 一次失败重试，白等十几秒，而用户本来就看得见结果。
 # 模型答歪时最多问几次。第二次仍不行就如实失败，不拿半份结果改流程。
 ATTEMPTS = 2
 
@@ -29,14 +32,14 @@ SYSTEM = (
     '每段在生成的脚本里会写成一个有名字的小节（Robot Framework 的用户关键字 / TS 的函数）。\n'
     '规则：\n'
     '- 必须覆盖给出的全部步骤，不重不漏，顺序不能变；\n'
-    '- 每段 %d~6 步，单步不要单独成段；\n'
+    '- 每段 4~12 步；不足 4 步的尾巴并进相邻段，单步不要单独成段；\n'
     '- 一段只做一件事：查询、导入、筛选、断言、切换页签各自分开；\n'
     '- 「输入某字段 + 点查询 + 等结果出现」是同一段，不要拆开；\n'
     '- 名字 6~12 个汉字，动宾结构，说清这一段做什么；这个名字会直接当函数名，'
     '所以不要带「动作」「封装」这类词，也不要编号；\n'
     '- 只返回 JSON：{"groups":[{"from":步骤号,"to":步骤号,"name":"...","desc":"..."}]}。\n'
     '  from / to 用给你的步骤号，不要自己重编号；desc 一句话说明，不超过 30 字。'
-) % MIN_SIZE
+)
 
 STRICT = (
     '\n上一次的划分没有覆盖全部步骤。这次务必从第 1 步一直切到最后一步，'
@@ -164,16 +167,9 @@ def normalize(raw, steps):
     if len(merged) == 1 and merged[0]['j'] - merged[0]['i'] + 1 < MIN_SIZE:
         raise NamingError('这一段只有 %d 步，分组没有意义' % total)
 
-    for item in merged:
-        size = item['j'] - item['i'] + 1
-        if size > MAX_SIZE:
-            raise NamingError('模型把第 %s~%s 步并成了一段（%d 步），超过上限 %d'
-                              % (steps[item['i']].get('no'), steps[item['j']].get('no'),
-                                 size, MAX_SIZE))
-
+    # 长度上不设任何校验：太长在预览名单里看得见，由用户决定要不要应用。
+    # 下限已经在上面的「单步段并进邻居」里兜住了。
     fixed = _fix_new_page(merged, steps)
-    if fixed is None:
-        raise NamingError('划分切在了「点击 → 新标签页」中间，无法自动修正')
 
     out = []
     for item in fixed:
@@ -191,7 +187,8 @@ def normalize(raw, steps):
 def _fix_new_page(items, steps):
     """边界不能落在「点击 → new_page」中间：把那一格让给前一段。
 
-    让完如果后一段只剩一步，就并进前一段；并完超过上限才认输（返回 None）。
+    让完如果后一段只剩一步，就并进前一段。不再检查长度上限——太长由用户在
+    预览名单里决定，不在这里拦。
     """
     for k in range(len(items) - 1):
         cur, nxt = items[k], items[k + 1]
@@ -202,9 +199,6 @@ def _fix_new_page(items, steps):
         if nxt['j'] < nxt['i']:
             items.pop(k + 1)
             return _fix_new_page(items, steps)
-    for item in items:
-        if item['j'] - item['i'] + 1 > MAX_SIZE:
-            return None
     return items
 
 

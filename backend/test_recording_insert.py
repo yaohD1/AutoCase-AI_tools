@@ -212,5 +212,58 @@ class InsertAnchorTest(_Base):
         self.assertEqual(session._tail_step()['target']['alias'], '末尾的')
 
 
+class ManualInsertAnchorTest(_Base):
+    """工具栏加的滑块/验证码：不带 after_no 时也要落到锚点上，别永远堆在末尾。
+
+    这两类步骤在列表行里本来没有「+」，只能从工具栏加；工具栏不知道落点，
+    所以只能靠会话里的锚点（「从这一步之后继续录制」/ 回放失败处）兜底。
+    """
+
+    def test_slider_follows_the_recording_anchor(self):
+        session = self.fill_session()
+        session.set_insert_after(2)
+        session._add_slider({'selector': '.puzzle'})
+        types = [s['type'] for s in session._steps]
+        self.assertEqual(types, ['click', 'click', 'slider', 'click'])
+        self.assertEqual([s['no'] for s in session._steps], [1, 2, 3, 4])
+        self.assertEqual(session._steps[2]['slider']['selector'], '.puzzle')
+
+    def test_captcha_follows_the_recording_anchor(self):
+        session = self.fill_session()
+        session.set_insert_after(1)
+        session._add_captcha({'selector': '#code'})
+        self.assertEqual([s['type'] for s in session._steps],
+                         ['click', 'captcha', 'click', 'click'])
+
+    def test_explicit_after_no_wins_over_the_anchor(self):
+        session = self.fill_session()
+        session.set_insert_after(3)
+        session._add_slider({'selector': '.puzzle'}, after_no=1)
+        self.assertEqual([s['type'] for s in session._steps],
+                         ['click', 'slider', 'click', 'click'])
+
+    def test_no_anchor_still_appends(self):
+        session = self.fill_session()
+        session._add_slider({'selector': '.puzzle'})
+        self.assertEqual(session._steps[-1]['type'], 'slider')
+        self.assertEqual(session._steps[-1]['no'], 4)
+
+    def test_dead_anchor_falls_back_to_the_tail(self):
+        """锚点步骤被删掉后不能插到一个不存在的位置上。"""
+        session = self.fill_session()
+        session.set_insert_after(3)
+        session.remove_step(3)
+        session._add_slider({'selector': '.puzzle'})
+        self.assertEqual(session._steps[-1]['type'], 'slider')
+
+    def test_zero_inserts_at_the_head(self):
+        """回放第 1 步就挂了：补的那一步只能落在它前面，用 0 表示「第 1 步之前」。"""
+        session = self.session([self.step(no=1), self.step(no=2, text='保存')])
+        session._add_slider({'selector': '.puzzle'}, after_no=0)
+        self.assertEqual(session._steps[0]['type'], 'slider')
+        self.assertEqual([s['no'] for s in session._steps], [1, 2, 3])
+        self.assertEqual([s['type'] for s in session._steps], ['slider', 'click', 'click'])
+
+
 if __name__ == '__main__':
     unittest.main()

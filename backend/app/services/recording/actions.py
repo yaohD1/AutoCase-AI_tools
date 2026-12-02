@@ -13,6 +13,7 @@ import json
 import re
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 LIBRARY_DIR = '.autocase'
 LIBRARY_FILE = 'actions.json'
@@ -290,12 +291,17 @@ def expand(steps, actions):
         if not action:
             out.append(step)
             continue
-        for sub in action.get('steps') or []:
+        subs = action.get('steps') or []
+        for pos, sub in enumerate(subs, 1):
             clone = fill_args(sub, step.get('args') or {})
             clone['_action'] = {
                 'id': action.get('id'),
                 'name': action.get('name'),
                 'call_no': step.get('no'),
+                # 失败要能说清「动作里第几步」，否则用户只看到第 2 步调用挂，
+                # 不知道是动作内部的滑块挂了。
+                'index': pos,
+                'total': len(subs),
             }
             out.append(clone)
     for i, step in enumerate(out, 1):
@@ -359,6 +365,108 @@ def _placeholder_left(node):
     return ''
 
 
+# 「编辑动作里的这一步」能改的字段。刻意只收参数级的东西：
+# 换元素要重新拾取、断言内容要重新读页面、换文件要重新选，都是另一条路径。
+# 在这里半改只会让动作定义处在「改了一半」的状态，比不改更难查。
+_EDITABLE = {
+    'fill': {'value': 'text'},
+    'select': {'value': 'text', 'label': 'text'},
+    'press': {'value': 'text'},
+    'dialog': {'value': 'enum:accept,dismiss'},
+    'goto': {'url': 'url'},
+    'sleep': {'seconds': 'num:0.1,600'},
+    # 0 表示关掉「执行前等待」
+    'click': {'settle_timeout': 'num:0,360'},
+    'assert': {'timeout': 'poll', 'interval': 'poll', 'reload': 'poll'},
+    'wait': {'timeout': 'poll', 'interval': 'poll', 'reload': 'poll'},
+    'slider': {'attempts': 'num:0,5', 'timeout': 'num:5,90', 'model': 'text'},
+    'captcha': {'charset': 'enum:digits,alnum,any', 'length': 'num:0,12',
+                'attempts': 'num:0,5', 'timeout': 'num:5,90', 'model': 'text'},
+}
+
+
+def _has_placeholder(value):
+    return isinstance(value, str) and _PLACEHOLDER.search(value) is not None
+
+
+def apply_changes(step, changes):
+    """把「编辑动作里的这一步」的改动落到动作定义的副本上。
+
+    只改参数，不碰 target / intent 里的判定条件 / file：那三样都得重新读页面或
+    重新选文件，在这里改出个半成品比不让改更糟。未知字段一律报错，不静默忽略。
+    """
+    if not isinstance(changes, dict) or not changes:
+        raise ActionError('改动格式不对')
+    kind = step.get('type')
+    allowed = _EDITABLE.get(kind) or {}
+    unknown = sorted(set(changes) - set(allowed))
+    if unknown:
+        raise ActionError('%s 这一步不支持改这些字段：%s'
+                          % (_step_name(step), '、'.join(unknown)))
+
+    for key, rule in allowed.items():
+        if key not in changes:
+            continue
+        raw = changes[key]
+        if rule == 'poll':
+            continue  # 三个轮询参数一起交给 intent.apply_poll，规则只维护一份
+        if rule.startswith('enum:'):
+            value = str(raw or '').strip()
+            options = rule[5:].split(',')
+            if value not in options:
+                raise ActionError('%s 只能是 %s' % (key, ' / '.join(options)))
+        elif rule.startswith('num:'):
+            low, high = (float(x) for x in rule[4:].split(','))
+            try:
+                value = float(raw if raw not in (None, '') else 0)
+            except (TypeError, ValueError):
+                raise ActionError('%s 必须是数字' % key)
+            value = max(low, min(value, high))
+            if key in ('attempts', 'length'):
+                value = int(value)
+        elif rule == 'url':
+            value = str(raw or '').strip()
+            parsed = urlparse(value)
+            if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+                raise ActionError('地址必须是 http 或 https')
+        else:
+            value = str(raw if raw is not None else '').strip()[:2000]
+
+        # 参数化的值不能在这里改成常量：`{{key}}` 一被替换掉，动作的对外参数表
+        # 就和步骤对不上了，其它调用点会拿到一个没人用的参数。
+        if rule == 'text' and key in PARAM_FIELDS and _has_placeholder(step.get(key)):
+            raise ActionError('这一步的 %s 来自动作参数 %s，不能在这里改；'
+                              '要改成常量请先把它移出动作'
+                              % (key, _placeholder_left(step.get(key))))
+        if rule == 'text' and key == 'press' and not value:
+            raise ActionError('按键不能为空')
+
+        if kind in ('slider', 'captcha'):
+            cfg = dict(step.get(kind) or {})
+            cfg[key] = value
+            step[kind] = cfg
+        elif kind == 'sleep':
+            step['intent'] = dict(step.get('intent') or {'type': 'sleep'}, seconds=value)
+            step['text'] = '固定等待 %s 秒' % value
+        elif kind == 'click':
+            seconds = float(value)
+            if seconds <= 0:
+                step.pop('settle', None)
+            else:
+                step['settle'] = {'timeout': seconds}
+        else:
+            step[key] = value
+
+    poll = {k: changes[k] for k in ('timeout', 'interval', 'reload') if k in changes}
+    if poll:
+        from app.services.recording import intent as intent_mod
+        try:
+            step['intent'] = intent_mod.apply_poll(step.get('intent') or {}, poll)
+        except intent_mod.IntentError as exc:
+            raise ActionError(str(exc))
+    return step
+
+
 def edit(steps, actions, action_id, call_no, items, flow, dropped=None):
     """按前端草稿重建动作定义和流程：拖进、拖出、删除、重排一次生效。
 
@@ -395,11 +503,15 @@ def edit(steps, actions, action_id, call_no, items, flow, dropped=None):
     picked_action = set()
     picked_flow = set()
     sources = []  # [(src, no, step)]
+    changes_of = {}  # {(src, no): {字段: 新值}} —— 「编辑动作里的这一步」攒下来的改动
     for item in items:
         if not isinstance(item, dict):
             raise ActionError('动作步骤格式不对')
         src = item.get('src')
         no = _int_of(item.get('no'), '动作步骤编号')
+        change = item.get('changes')
+        if change is not None and not isinstance(change, dict):
+            raise ActionError('动作步骤的改动格式不对')
         if src == 'action':
             if no in picked_action:
                 raise ActionError('动作步骤 %s 重复' % no)
@@ -409,6 +521,8 @@ def edit(steps, actions, action_id, call_no, items, flow, dropped=None):
             if sub.get('type') == 'call':
                 raise ActionError('动作里不能嵌套动作调用')
             picked_action.add(no)
+            if change:
+                changes_of[('action', no)] = change
             sources.append(('action', no, sub))
         elif src == 'flow':
             if no in picked_flow:
@@ -424,6 +538,8 @@ def edit(steps, actions, action_id, call_no, items, flow, dropped=None):
             if idx + 1 < len(steps) and steps[idx + 1].get('type') == 'new_page':
                 raise ActionError('这一步后面跟着标签页切换，不能单独拖进动作')
             picked_flow.add(no)
+            if change:
+                changes_of[('flow', no)] = change
             sources.append(('flow', no, step))
         else:
             raise ActionError('动作步骤来源只能是 action 或 flow')
@@ -471,6 +587,10 @@ def edit(steps, actions, action_id, call_no, items, flow, dropped=None):
     for new_no, (src, no, sub) in enumerate(sources, 1):
         clone = clean(sub)
         clone['no'] = new_no
+        # 改动落在副本上：原对象是流程里的那一步（src=flow）或动作里的旧定义，
+        # 后面还要按号引用，先改会连带影响还没走完的校验。
+        if changes_of.get((src, no)):
+            apply_changes(clone, changes_of[(src, no)])
         new_subs.append(clone)
         if src == 'action':
             rel_map[no] = new_no
@@ -497,6 +617,7 @@ def edit(steps, actions, action_id, call_no, items, flow, dropped=None):
     seen_steps = set()
     out_seen = set()
     new_steps = []
+    pending_step_changes = []
     for entry in flow:
         if not isinstance(entry, dict):
             raise ActionError('流程顺序格式不对')
@@ -511,6 +632,14 @@ def edit(steps, actions, action_id, call_no, items, flow, dropped=None):
                     raise ActionError('第 %s 步已经拖进动作，不能再留在流程里' % no)
                 raise ActionError('流程里没有第 %s 步' % no)
             seen_steps.add(no)
+            entry_change = entry.get('changes')
+            if entry_change is not None and not isinstance(entry_change, dict):
+                raise ActionError('流程步骤的改动格式不对')
+            if entry_change:
+                # 流程步骤是原对象（`_frame` 这类录制期引用不能丢），所以先拿副本
+                # 验一遍改动，全部校验通过之后再落到真对象上——不能在校验中途把它改脏。
+                apply_changes(copy.deepcopy(step), entry_change)
+                pending_step_changes.append((step, entry_change))
             # 原对象直接复用：`_frame` 这类录制期引用不能因为一次编辑就丢掉。
             new_steps.append(step)
         elif kind == 'out':
@@ -534,7 +663,18 @@ def edit(steps, actions, action_id, call_no, items, flow, dropped=None):
             if left:
                 raise ActionError('参数 %s 没有实参，不能把这一步移出动作' % left)
             out_seen.add(no)
-            new_steps.append(clean(filled))
+            moved = clean(filled)
+            # 拖出去的这一步如果也在弹窗里改过参数，改动要跟着走：否则「改了再移出」
+            # 会静默丢掉改动，用户看到的还是旧值。改动可能来自 items（还留在动作里时
+            # 改的），也可能直接挂在 flow 的这一条上（先拖出来再改）。
+            if changes_of.get(('action', no)):
+                apply_changes(moved, changes_of[('action', no)])
+            entry_change = entry.get('changes')
+            if entry_change is not None and not isinstance(entry_change, dict):
+                raise ActionError('流程步骤的改动格式不对')
+            if entry_change:
+                apply_changes(moved, entry_change)
+            new_steps.append(moved)
         else:
             raise ActionError('流程步骤来源只能是 step 或 out')
 
@@ -557,6 +697,9 @@ def edit(steps, actions, action_id, call_no, items, flow, dropped=None):
             continue
         if i == 0 or new_steps[i - 1] is not prev:
             raise ActionError('不能在点击和它打开的标签页之间插入步骤')
+
+    for step, change in pending_step_changes:
+        apply_changes(step, change)
 
     for i, step in enumerate(new_steps, 1):
         step['no'] = i

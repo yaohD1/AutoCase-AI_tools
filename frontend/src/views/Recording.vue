@@ -664,18 +664,26 @@
             >
               {{ paused ? '继续' : '暂停' }}
             </el-button>
-            <!-- 停止后浏览器就关了；拾取与验证是否可用看 browser_open（嵌入模式仍开着）。 -->
+            <!-- 就地回放：在同一个录制窗口里跑，失败停在那一步、不关浏览器。
+                 这是和「调试回放」页的根本区别——那边另起浏览器出报告，这边留着现场改。 -->
             <el-button
-              v-if="!panelFloat"
-              :type="picking ? 'warning' : 'default'"
-              :plain="picking"
-              :icon="Aim"
-              :disabled="!canInspect"
-              :title="canInspect ? '点选元素入库，不记为步骤（Esc 退出）' : '浏览器已关闭，无法再拾取元素'"
-              @click="togglePick(!picking)"
+              v-if="isRecording && !panelFloat"
+              :type="replayRunning || replayStopping ? 'warning' : 'default'"
+              :plain="replayRunning || replayStopping"
+              :icon="replayRunning || replayStopping ? VideoPause : CaretRight"
+              :disabled="replayStopping || (!replayRunning && !canReplayHere)"
+              :loading="replayStarting || replayStopping"
+              :title="replayStopping
+                ? '正在等当前这一步结束（最长 10 秒）'
+                : (replayRunning
+                    ? '停下这次回放，浏览器停在当前页面'
+                    : '在当前录制窗口里从第 1 步跑一遍；失败停在原地，可以直接改定位或补一步')"
+              @click="replayRunning ? stopReplay() : replayFresh()"
             >
-              {{ picking ? '退出拾取' : '拾取元素' }}
+              {{ replayStopping ? '正在停止…' : (replayRunning ? '停止回放' : '就地回放') }}
             </el-button>
+            <!-- 拾取元素从这一排拿掉了：换元素走步骤行里的「编辑」，顶部「更多」菜单里
+                 也还留着一个入口。工具栏少一格，按钮正好排成三列。 -->
             <el-button v-if="canCloseBrowser" :icon="Close" :loading="closingBrowser" title="关闭被测浏览器，结束这次录制" @click="closeBrowser">关闭浏览器</el-button>
           </div>
 
@@ -826,7 +834,9 @@
           有 <b>{{ locPendingOnPanel }}</b> 步的定位待确认，确认框在录制面板窗口里
         </div>
 
-        <div v-if="paused" class="pause-hint">
+        <!-- 回放期间也是 paused（不然系统自己的点击会被录成步骤），但这时不该让人去操作浏览器：
+             上面那条「可以自由操作」会正好把人劝反。回放的状态由下面那条单独的条说明。 -->
+        <div v-if="paused && !replayRunning" class="pause-hint">
           已暂停：可以在浏览器里自由操作（关闭弹层、滚动、试填一遍都不算），这些动作不会被记录。
           按 <b>Ctrl+`</b> 或点「继续」接着录。
         </div>
@@ -867,14 +877,47 @@
           <el-button text size="small" class="insert-scope-off" @click="setInsertAnchor(null)">回到末尾</el-button>
         </div>
 
+        <!-- 回放状态条：进度、失败原因、继续入口都在这里。
+             失败那一步可能已经被折叠或滚出视野，所以「从这步再跑」不能只挂在行上。 -->
+        <div v-if="replay" :class="['replay-scope', 'is-' + (replay.status || 'running')]">
+          <span class="replay-scope-dot"></span>
+          <template v-if="replayRunning">
+            <span class="replay-scope-text">
+              回放中 · 第 {{ replay.current || 0 }} 步，共 {{ steps.length }} 步
+            </span>
+            <el-button text size="small" :disabled="replayStopping" @click="stopReplay">
+              {{ replayStopping ? '正在停止…' : '停止' }}
+            </el-button>
+          </template>
+          <template v-else-if="replayFailed">
+            <span class="replay-scope-text" :title="replay.error">
+              第 {{ replayFailedNo }} 步失败：{{ shortError(replay.error) }}
+            </span>
+            <span class="replay-scope-actions">
+              <el-button text size="small" @click="replayFrom(replayFailedNo)">从这步再跑</el-button>
+              <el-button text size="small" @click="replayFresh">从头再跑</el-button>
+            </span>
+          </template>
+          <template v-else-if="replayDone">
+            <span class="replay-scope-text">回放通过<template v-if="replay.seconds"> · 用时 {{ replay.seconds }}s</template></span>
+            <el-button text size="small" @click="replayFresh">再跑一遍</el-button>
+          </template>
+          <template v-else>
+            <span class="replay-scope-text">回放已停止</span>
+            <el-button text size="small" @click="replayFresh">从头再跑</el-button>
+          </template>
+        </div>
+
         <ol v-if="steps.length || draft" ref="timelineEl" :class="['timeline', { 'is-action-editing': actionEdit.open }]">
+          <!-- 落点是「第 1 步之前」时，卡片得长在整个列表上方，不能挂在末尾 -->
+          <li v-if="draft && draft.afterNo === 0" id="draft-slot" class="draft-slot"></li>
           <template v-for="(step, index) in shownFlowSteps" :key="step.no">
           <!-- 段头：这一段的名字就是生成脚本时的函数名，所以改名入口就放在名字上。
                折叠只影响显示，段里的步骤还是原来的步骤，展开后照常改值。 -->
           <li
             v-if="isGroupStart(step)"
             :data-group="step.group"
-            class="group-head"
+            :class="['group-head', { 'is-collapsed': isGroupCollapsed(step) }]"
             @click.stop="toggleGroup(step.group)"
           >
             <el-button
@@ -902,6 +945,7 @@
               'is-tied-step': tiedFlowNos.has(step.no),
               'is-action-editing': actionEdit.open,
               'is-anchor': insertAfterNo === step.no,
+              'is-replay-current': replayRunning && replay.current === step.no,
               'is-in-group': !!step.group,
               'is-group-end': !!step.group && shownFlowSteps[index + 1]?.group !== step.group
             }]"
@@ -990,7 +1034,7 @@
                       ? (actionEdit.open && actionEdit.callNo === step.no
                           ? '收起动作内容（未保存的改动会问一句）'
                           : `展开动作内容（${callAction(step).steps} 步）`)
-                      : '暂停或停止录制后才能编辑动作'"
+                      : (actionEditBlockReason || '当前不能编辑动作')"
                     @click.stop="toggleActionEditor(step)"
                   />
                   <span :class="['kind-tag', 'kind-' + stepTone(step.type)]">
@@ -1013,6 +1057,19 @@
                   <span v-if="!callArgs(step).length" class="call-noarg">无参数</span>
                   <span v-if="callMissing(step)" class="call-missing" title="动作库里找不到这个动作，解封或删除它">动作已删除</span>
                 </div>
+                <!-- 回放失败留在这一步上：系统抓到的原因 + 就地重跑的入口。
+                     和「调试回放」页不同，这里浏览器就停在这一步的页面上，
+                     改完定位点一下就能接着验，不用重新开录制恢复现场。 -->
+                <div v-if="step.replay_error" class="step-replay-error" @click.stop>
+                  <div class="sre-head">
+                    <span class="sre-badge">回放失败</span>
+                    <span class="sre-msg" :title="step.replay_error.message">{{ shortError(step.replay_error.message) }}</span>
+                    <span v-if="step.replay_error.at" class="sre-at">{{ step.replay_error.at }}</span>
+                  </div>
+                  <div class="sre-foot">
+                    <el-button text size="small" @click="replayFrom(step.no)">从这步再跑</el-button>
+                  </div>
+                </div>
                 <div v-if="step.text" class="step-note">{{ step.text }}</div>
                 <!-- 动作编辑：展开后是一份草稿，保存才落到动作和流程上；取消/收起直接丢草稿。 -->
                 <div
@@ -1027,6 +1084,8 @@
                           :title="`这个动作在流程里被调用了 ${actionEdit.calls} 次，保存后所有调用点一起变`">
                       被调用 {{ actionEdit.calls }} 次 · 改动会影响所有调用点
                     </span>
+                    <span v-if="isRecording" class="ae-warn"
+                          title="录制还在继续：编辑期间新录到的步骤不会显示在列表里，保存后按录制顺序接在流程末尾">录制中 · 新步骤保存后接在末尾</span>
                     <span v-if="session && !session.actions_saved" class="ae-warn"
                           title="没有选择工作区，动作库不落盘，改动只在本次录制有效">仅本次会话</span>
                     <span v-if="callAction(step) && callAction(step).used_as === 'teardown'"
@@ -1053,6 +1112,16 @@
                           <span v-if="item.src === 'flow'" class="ae-from" title="从流程拖进来；保存后会从流程移走">来自流程</span>
                           <span v-for="key in item.paramKeys" :key="key" class="ae-param"
                                 :title="`参数 {{${key}}}：调用时按各调用点的实参填充`">{{ key }}</span>
+                          <span v-if="item.changes && Object.keys(item.changes).length"
+                                class="ae-param" title="这一步改过参数，点「保存」才对所有调用点生效">已改</span>
+                          <el-button
+                            v-if="actionStepFields(item.step).length"
+                            class="action-step-edit"
+                            text
+                            :icon="EditPen"
+                            title="改这一步的参数（改的是动作定义，所有调用点一起变）"
+                            @click.stop="openActionStepEdit(idx)"
+                          />
                           <el-button
                             class="action-step-del"
                             text
@@ -1171,6 +1240,32 @@
             <div v-if="!selectMode && !actionEdit.open" class="step-actions">
               <!-- 上移/下移已删掉：排序拖编号就行，省下的宽度留给标题。
                    执行前等待平时只显示「⏱ 5s」；点时钟才展开秒数输入，再点一次收回。 -->
+              <!-- 并入相邻段：只有当这一步在段外、且上下紧挨着某个段时才出现 -->
+              <template v-if="neighborsOf(step).length === 1">
+                <el-button
+                  text
+                  :icon="Connection"
+                  :disabled="!canEdit"
+                  :title="`把第 ${step.no} 步并入「${neighborsOf(step)[0].name}」`"
+                  @click.stop="absorbIntoGroup(step, neighborsOf(step)[0])"
+                />
+              </template>
+              <el-dropdown
+                v-else-if="neighborsOf(step).length > 1"
+                trigger="click"
+                placement="bottom-end"
+                popper-class="ui-buttons"
+                @command="gid => absorbIntoGroup(step, groupById[gid])"
+              >
+                <el-button text :icon="Connection" :disabled="!canEdit" title="把这一步并入相邻的分组" />
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item v-for="g in neighborsOf(step)" :key="g.id" :command="g.id">
+                      并入「{{ g.name }}」
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
               <span v-if="step.type === 'click'" class="settle-ctrl">
                 <el-button
                   text
@@ -1235,6 +1330,10 @@
                     <el-dropdown-item command="sleep">插入固定等待</el-dropdown-item>
                     <el-dropdown-item command="reload" divided>插入刷新页面</el-dropdown-item>
                     <el-dropdown-item command="close">插入关闭浏览器</el-dropdown-item>
+                    <!-- 滑块/验证码原来只能从工具栏加，永远落在末尾——列表行里没有入口，
+                         用户想插到中间只能加完再拖。这里补上，落点就是这一行之后。 -->
+                    <el-dropdown-item command="slider" divided>插入滑块验证</el-dropdown-item>
+                    <el-dropdown-item command="captcha">插入验证码识别</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
@@ -1300,7 +1399,7 @@
           <li v-if="draftSlotNo === step.no" id="draft-slot" class="draft-slot"></li>
           </template>
           <!-- 工具栏「插入」没有锚点：卡片落在列表末尾，和以前一样。 -->
-          <li v-if="draft && !draftSlotNo" id="draft-slot" class="draft-slot"></li>
+          <li v-if="draft && !draftSlotNo && draft.afterNo !== 0" id="draft-slot" class="draft-slot"></li>
         </ol>
 
         <!-- 本次录制落到过哪些页面。页面标签只标在「页面内操作」上，导航步骤一律不标
@@ -1384,6 +1483,7 @@
             <span class="draft-accent" aria-hidden="true"></span>
             <span class="draft-title">{{ draftTitle }}</span>
             <span v-if="draft.afterNo" class="draft-anchor">插在第 {{ draft.afterNo }} 步之后</span>
+            <span v-else-if="draft.afterNo === 0" class="draft-anchor">插在最前面（第 1 步之前）</span>
             <el-button text :icon="Close" @click="requestCloseDraft" />
           </div>
 
@@ -1537,6 +1637,24 @@
             <div class="field-hint">
               单次 20–40 秒 · 重试 2 次，上限约 2 分钟
             </div>
+            <!-- 模型单独放在这一步上：有的模型偶尔不响应，等 20 秒超时才报错，
+                 为了换一次模型去改全局设置太绕。空 = 跟设置里的滑块模型。 -->
+            <div class="slider-field">
+              <span class="poll-label">识别模型</span>
+              <el-select
+                v-model="draft.sliderModel"
+                size="small"
+                clearable
+                filterable
+                placeholder="跟设置里的那个"
+                style="flex:1;min-width:0"
+              >
+                <el-option v-for="m in visionModels" :key="m.id" :label="m.label" :value="m.id" />
+              </el-select>
+            </div>
+            <div class="field-hint">
+              只列能看图的模型。留空就用在「设置」里配的那个；换一个重跑不影响全局。
+            </div>
           </div>
 
           <div v-if="draft.kind === 'captcha'" class="slider-body">
@@ -1628,6 +1746,22 @@
             </div>
             <div class="field-hint">
               位数 0 为不校验；不符则刷新重试 · 单次 6–10 秒 · <b>仅填码，不提交</b>
+            </div>
+            <div class="slider-field">
+              <span class="poll-label">识别模型</span>
+              <el-select
+                v-model="draft.captchaModel"
+                size="small"
+                clearable
+                filterable
+                placeholder="跟设置里的那个"
+                style="flex:1;min-width:0"
+              >
+                <el-option v-for="m in visionModels" :key="m.id" :label="m.label" :value="m.id" />
+              </el-select>
+            </div>
+            <div class="field-hint">
+              只列能看图的模型。留空就用在「设置」里配的那个。
             </div>
           </div>
 
@@ -3282,6 +3416,55 @@
         </template>
       </el-dialog>
 
+      <!-- 改动作里的这一步：只改参数（值 / 超时 / 重试 / 模型），换元素和断言内容不在这里。
+           改动先攒在草稿里，点「保存」才写回动作定义——动作是共享的，一处改动所有调用点一起变。 -->
+      <el-dialog
+        v-model="actionStepEdit.visible"
+        title="编辑动作里的这一步"
+        width="min(460px, calc(100vw - 24px))"
+        append-to-body
+      >
+        <div class="gd-body">
+          <div class="gd-section"><span>{{ actionStepEdit.title }}</span></div>
+          <div v-if="!actionStepEdit.fields.length" class="gd-empty">这一步没有可在这里改的参数。</div>
+          <div v-for="field in actionStepEdit.fields" :key="field.key" class="gd-field">
+            <span class="gd-label">{{ field.label }}</span>
+            <el-switch v-if="field.kind === 'switch'" v-model="actionStepEdit.values[field.key]" size="small" />
+            <el-select
+              v-else-if="field.kind === 'select'"
+              v-model="actionStepEdit.values[field.key]"
+              size="small"
+              :disabled="!!actionStepEdit.hints[field.key]"
+            >
+              <el-option v-for="opt in field.options" :key="opt" :label="field.optionLabels?.[opt] || opt" :value="opt" />
+            </el-select>
+            <el-select
+              v-else-if="field.kind === 'model'"
+              v-model="actionStepEdit.values[field.key]"
+              size="small"
+              clearable
+              placeholder="跟设置里的模型"
+              :disabled="!!actionStepEdit.hints[field.key]"
+            >
+              <el-option v-for="m in visionModels" :key="m.id" :label="m.label" :value="m.id" />
+            </el-select>
+            <el-input
+              v-else
+              v-model="actionStepEdit.values[field.key]"
+              size="small"
+              :placeholder="field.placeholder || ''"
+              :disabled="!!actionStepEdit.hints[field.key]"
+            />
+            <div v-if="actionStepEdit.hints[field.key]" class="field-hint">{{ actionStepEdit.hints[field.key] }}</div>
+            <div v-else-if="field.hint" class="field-hint">{{ field.hint }}</div>
+          </div>
+        </div>
+        <template #footer>
+          <el-button size="small" @click="actionStepEdit.visible = false">取消</el-button>
+          <el-button size="small" type="primary" @click="submitActionStepEdit">确定</el-button>
+        </template>
+      </el-dialog>
+
       <PathPickerDialog
         v-model="picker.visible"
         :mode="picker.mode"
@@ -3341,7 +3524,7 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Aim, ArrowDown, ArrowRight, ArrowUp, Box, CircleCheck, Clock, Close, Connection, Delete, Document, EditPen, Files, FolderOpened, Loading, MoreFilled, Plus, Pointer, Refresh, Search, Setting, Tickets, Timer, Unlock, VideoCamera, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { Aim, ArrowDown, ArrowRight, ArrowUp, Box, CaretRight, CircleCheck, Clock, Close, Connection, Delete, Document, EditPen, Files, FolderOpened, Loading, MoreFilled, Plus, Pointer, Refresh, Search, Setting, Tickets, Timer, Unlock, VideoCamera, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import Sortable from 'sortablejs'
 import api from '../api'
 import PathPickerDialog from '../components/PathPickerDialog.vue'
@@ -4080,6 +4263,84 @@ const showTargetPicker = computed(() => {
 const picking = computed(() => !!session.value?.pick)
 const paused = computed(() => !!session.value?.paused)
 const pausing = ref(false)
+
+// ---- 就地回放：在录制用的这个浏览器里跑，失败停在原地 ----
+// 和后端 session.replay_snapshot() 一一对应；null 表示这次录制还没跑过回放。
+const replay = computed(() => session.value?.replay || null)
+const replayRunning = computed(() => !!replay.value?.running)
+const replayFailed = computed(() => replay.value?.status === 'failed')
+const replayDone = computed(() => replay.value?.status === 'done')
+const replayFailedNo = computed(() => (replay.value?.failed_no ?? null))
+const replayStarting = ref(false)
+// 点了停止到真正停下之间：同步调用没法中断，只能等当前这一步跑完（最长 10s）。
+// 这段时间按钮必须给反馈，否则看起来就是「点了没反应」。
+const replayStopping = ref(false)
+let replayStopTimer = null
+// 就地回放要复用现场，浏览器关了就无从谈起；停止录制后浏览器会关，所以只认录制态。
+// 注意和下面那个 canReplay（打开独立回放窗口）不是一回事：那个是新开一个窗口，
+// 这个是在**当前这个窗口**里跑步骤。
+const canReplayHere = computed(() => isRecording.value && browserOpen.value)
+
+function shortError(text) {
+  const line = String(text || '').split('\n')[0].trim()
+  return line.length > 120 ? line.slice(0, 120) + '…' : line
+}
+
+async function startReplay(options = {}) {
+  if (replayStarting.value) return
+  replayStarting.value = true
+  try {
+    const { data } = await api.startRecordingReplay(options)
+    if (data) applySession(data)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    replayStarting.value = false
+  }
+}
+
+// 从某一步接着跑：改完定位/插完步骤，验的就是这一步。
+function replayFrom(no) {
+  return startReplay({ from_no: Number(no) })
+}
+
+function replayFresh() {
+  return startReplay({ fresh: true })
+}
+
+// 轮询看到 running=false，说明后端真停了，把「正在停止…」收掉。
+watch(() => replay.value?.running, (running) => {
+  if (!running && replayStopping.value) {
+    replayStopping.value = false
+    clearTimeout(replayStopTimer)
+  }
+})
+
+// 回放跑到哪一步，就把它从折叠的段里放出来，并滚进视野。
+// 只动「当前步所在的段」，别的段保持用户自己的收起状态。
+watch(() => replay.value?.current, (no) => {
+  if (!no) return
+  const current = steps.value.find((s) => s.no === no)
+  if (current?.group && collapsedGroups.value.has(current.group)) {
+    collapsedGroups.value.delete(current.group)
+  }
+  nextTick(() => {
+    const el = timelineEl.value?.querySelector(`[data-step-no="${no}"]`)
+    if (el) el.scrollIntoView({ block: 'nearest' })
+  })
+})
+
+// 不 await：回放正在执行的这一步要跑完才会轮到这条命令（最长 10s）。
+// 后端已经先把标志位落下，滑块/验证码/断言轮询这些循环会在 1 秒内自己退出；
+// 只剩普通点击/输入要等它超时。这段时间按钮显示「正在停止…」。
+function stopReplay() {
+  if (replayStopping.value) return
+  replayStopping.value = true
+  // 兜底：命令最多等一个单步超时，15s 还没回来就别一直转圈了。
+  clearTimeout(replayStopTimer)
+  replayStopTimer = setTimeout(() => { replayStopping.value = false }, 15000)
+  return api.stopRecordingReplay().catch(() => {})
+}
 const stateLabel = computed(() => {
   if (paused.value && isRecording.value) return '已暂停'
   return STATE_LABELS[session.value?.status || 'idle'] || '未知'
@@ -4557,6 +4818,9 @@ function sessionSignatureOf(data) {
   try { return JSON.stringify(data) } catch (e) { return '' }
 }
 
+// 上一次已经自动展开过的失败步：同一个失败反复轮询到时不重复展开。
+let seenReplayFailed = null
+
 function applySession(data) {
   // 换了一个录制会话：事件游标必须从头开始，否则新会话的 seq 都小于旧游标，
   // 增量接口永远返回空，弹窗就再也不弹了。
@@ -4572,6 +4836,15 @@ function applySession(data) {
   // 新步骤落地的那一轮就检查定位：录得快时，等回到列表再点准星，页面早不是当时的样子了。
   const fresh = freshSteps(data.steps)
   session.value = data
+  // 回放失败：把失败那一步所在的段展开。段默认是收起的（见上面的设置），
+  // 不展开的话用户只看到一条红条，真正要看的那一步还藏在折叠里。
+  // 只在新出现一个失败编号时做一次，否则用户手动收起后会被反复撑开。
+  const rep = data.replay
+  if (rep && rep.status === 'failed' && rep.failed_no && seenReplayFailed !== rep.failed_no) {
+    seenReplayFailed = rep.failed_no
+    const failedStep = (data.steps || []).find((s) => s.no === rep.failed_no)
+    if (failedStep && failedStep.group) collapsedGroups.value.delete(failedStep.group)
+  }
   // 删除 / 拖拽 / 中间插入都会重编号，编辑中的那一步可能已经不是原来的那一步了。
   // 继续往旧编号上写会改错一步，比直接收掉表单糟得多。
   if (draft.value && draft.value.editNo && !editedStepAlive()) {
@@ -5500,6 +5773,13 @@ function syncPolling() {
     stopEventStream()
     return
   }
+  // 回放时把轮询提到 300ms：每步只隔几十毫秒，1 秒一拉会「一步没亮就跳了三步」，
+  // 用户根本看不出停在哪。回放一停，下一次 syncPolling 会自动回到正常频率。
+  if (replayRunning.value) {
+    stopEventStream()
+    startPolling(300)
+    return
+  }
   // starting 也要轮询：并排面板窗口是在录制启动过程中打开的，抓不到主页面那次状态跳变。
   const live = status === 'recording' || status === 'starting'
   // 录制中换成事件流：只拉几十字节的增量游标，有新事件才去取完整快照。
@@ -5739,6 +6019,9 @@ function stopConfirmText() {
 
 function stopRecording() {
   if (stopping.value || stopDialog.visible) return
+  // 回放中还开着浏览器，直接停录制会和回放抢同一个页面（后端那条 stop 也会先收掉回放，
+  // 这里先发一次让 UI 立刻有反应，不用等确认弹窗走完）。
+  if (replayRunning.value) stopReplay()
   const ask = stopConfirmText()
   stopDialog.title = ask.title
   stopDialog.message = ask.message
@@ -5885,6 +6168,49 @@ const aiGroup = reactive({ visible: false, loading: false, busy: false, groups: 
 // gid 是 g1/g2 这种按会话重排的编号，存下来会把「上一份录制里 g1 是收起的」
 // 带到下一份录制上，看起来像随机展开。新会话进来默认全收（见 applySession）。
 const collapsedGroups = ref(new Set())
+
+// 段外步骤紧邻某个段时，给它一个「并入这一段」的入口。
+// 为什么需要这个：拖拽只在「左右邻居同属一段」时才认归属（见 move_step_to），
+// 所以段中间能拖进去，段首/段尾拖进去会被当成拖出；1 步的段更是没有中间可落。
+// 端点这条路由按钮补：范围取「段范围 + 这一步」，名字沿用原段名，后端 mark_group 已经支持。
+const groupNeighbors = computed(() => {
+  const map = {}
+  const list = steps.value
+  for (let i = 0; i < list.length; i += 1) {
+    const step = list[i]
+    // 已经属于某段的、以及标签页切换（必须跟着前一步）不提供
+    if (step.group || step.type === 'new_page') continue
+    const found = []
+    for (const j of [i - 1, i + 1]) {
+      const gid = list[j] && list[j].group
+      const g = gid ? groupById.value[gid] : null
+      if (g && !found.some((x) => x.id === g.id)) found.push(g)
+    }
+    if (found.length) map[step.no] = found
+  }
+  return map
+})
+
+function neighborsOf(step) {
+  return groupNeighbors.value[step.no] || []
+}
+
+// 并入：把「段范围」和「这一步」合成一段，名字/说明沿用原来的。
+// 后端会重新分配一个 gid（不是原地改），所以并完这一段会重新展开——刚加进来的那步要看得见。
+async function absorbIntoGroup(step, group) {
+  if (!canEdit.value || !group) return
+  const from = Math.min(group.from, step.no)
+  const to = Math.max(group.to, step.no)
+  const nos = []
+  for (let no = from; no <= to; no += 1) nos.push(no)
+  try {
+    const { data } = await api.markRecordingGroup(nos, group.name, group.desc || '')
+    applySession(data)
+    ElMessage.success(`第 ${step.no} 步已并入「${group.name}」`)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
 
 // 已经挂过「+」下拉的步骤号。一次只点得开一个，没必要首屏全建。
 const warmMenus = ref(new Set())
@@ -6110,9 +6436,23 @@ let draftOutSeq = 0
 // 主列表的 Sortable 在编辑态要带上跨列表 group；记住上次的模式，换模式时重建。
 let sortableDraft = false
 
-// 录制中不允许编辑：录制线程还在追加步骤，草稿会漏步、列表跳动也容易拖错。
+// 录制中也能展开/编辑动作，不再要求先暂停。
+// 保留的三条拦截都是在拦「真的会改错」的情况，不是拦「现在在录」：
+// 1) 就地续录锚点：新步骤会插到列表中间，编号一漂移，草稿里的步骤号就指到别的步；
+// 2) 回放进行中：页面在动、步骤在自增，拖拽落点不可信；
+// 3) 多选态 / 正在生成 / 正在保存：各自有互斥的界面状态。
+// 至于「编辑期间新录到的步骤」——它们只会追加在末尾（锚点那条已经挡掉了），
+// 保存时由 saveActionEdit 补进流程，不会丢。
+const actionEditBlockReason = computed(() => {
+  if (actionEdit.saving) return ''
+  if (replayRunning.value) return '回放进行中，先停下回放再编辑动作'
+  if (isRecording.value && insertAfterNo.value !== null) {
+    return '正在「从某一步之后继续录制」，先在列表里点「回到末尾」再编辑动作'
+  }
+  return ''
+})
 const canEditAction = computed(() =>
-  (paused.value || isStopped.value) && !selectMode.value && !generating.value && !actionEdit.saving
+  !selectMode.value && !generating.value && !actionEdit.saving && !actionEditBlockReason.value
 )
 // 编辑态下列表按草稿渲染；未编辑时还是原来的 steps，模板里的逻辑不用分叉。
 const shownFlowSteps = computed(() => (actionEdit.open
@@ -6554,6 +6894,137 @@ async function submitArgs() {
   }
 }
 
+// ---- 动作内单步编辑：只改参数 ----
+// 动作里的行是草稿（不是流程步骤），所以没有 PATCH /steps 那条路。这里能改的
+// 只有「参数级」字段：值、超时、重试、模型。换元素要重新拾取、断言内容要重新读
+// 页面，都走另一条路——在这里半改会让动作定义处在改了一半的状态。
+const ACTION_POLL_FIELDS = [
+  { key: 'timeout', label: '最长等待（秒，留空=框架默认）', kind: 'number', allowEmpty: true },
+  { key: 'interval', label: '刷新间隔（秒）', kind: 'number', allowEmpty: true },
+  { key: 'reload', label: '每次重试前刷新页面', kind: 'switch' }
+]
+const ACTION_STEP_FIELDS = {
+  fill: [{ key: 'value', label: '输入值' }],
+  select: [{ key: 'value', label: '选项值' }, { key: 'label', label: '选项文本（可选）' }],
+  press: [{ key: 'value', label: '键名' }],
+  dialog: [{ key: 'value', label: '处理方式', kind: 'select', options: ['accept', 'dismiss'],
+    optionLabels: { accept: '确定', dismiss: '取消' } }],
+  goto: [{ key: 'url', label: '地址' }],
+  sleep: [{ key: 'seconds', label: '秒数', kind: 'number' }],
+  click: [{ key: 'settle_timeout', label: '执行前等待（秒）', kind: 'number',
+    hint: '0 = 关掉：不先等元素出现再点' }],
+  assert: ACTION_POLL_FIELDS,
+  wait: ACTION_POLL_FIELDS,
+  slider: [
+    { key: 'attempts', label: '失败重试次数', kind: 'number' },
+    { key: 'timeout', label: '单次超时（秒）', kind: 'number' },
+    { key: 'model', label: '识别模型', kind: 'model' }
+  ],
+  captcha: [
+    { key: 'charset', label: '字符集', kind: 'select', options: ['digits', 'alnum', 'any'],
+      optionLabels: { digits: '纯数字', alnum: '数字+字母', any: '任意字符' } },
+    { key: 'length', label: '位数（0 = 不校验）', kind: 'number' },
+    { key: 'attempts', label: '失败重试次数', kind: 'number' },
+    { key: 'timeout', label: '单次超时（秒）', kind: 'number' },
+    { key: 'model', label: '识别模型', kind: 'model' }
+  ]
+}
+const actionStepEdit = reactive({
+  visible: false, index: -1, fields: [], values: {}, hints: {}, title: ''
+})
+
+function actionStepFields(step) {
+  return ACTION_STEP_FIELDS[(step && step.type) || ''] || []
+}
+
+// 动作步骤的字段存得散：click 的等待在 settle、sleep 的秒数在 intent、
+// 断言的两个轮询参数也在 intent、滑块验证码在自己的 cfg 里。
+function actionStepValue(step, key) {
+  const type = step && step.type
+  if (type === 'click' && key === 'settle_timeout') {
+    return step.settle && step.settle.timeout != null ? step.settle.timeout : 0
+  }
+  if (type === 'sleep' && key === 'seconds') {
+    return step.intent && step.intent.seconds != null ? step.intent.seconds : 1
+  }
+  if ((type === 'assert' || type === 'wait') && key !== 'value') {
+    const value = (step.intent || {})[key]
+    return value == null ? '' : value
+  }
+  if (type === 'slider' || type === 'captcha') {
+    const value = (step[type] || {})[key]
+    return value == null ? '' : value
+  }
+  const value = step[key]
+  return value == null ? '' : value
+}
+
+function openActionStepEdit(index) {
+  const item = actionEdit.items[index]
+  if (!item) return
+  const fields = actionStepFields(item.step)
+  if (!fields.length) return
+  if (fields.some((field) => field.kind === 'model') && !visionModels.value.length) loadVisionModels()
+  const values = {}
+  const hints = {}
+  for (const field of fields) {
+    const value = actionStepValue(item.step, field.key)
+    values[field.key] = field.kind === 'switch' ? !!value : value
+    // 参数化的值只读：`{{input_v_1}}` 被改成常量后，动作的对外参数表就和步骤对不上，
+    // 其它调用点会拿到一个没人用的参数。后端也会拒，这里先拦住让用户看得见原因。
+    if (['value', 'label'].includes(field.key) && /\{\{[^}]+\}\}/.test(String(value == null ? '' : value))) {
+      hints[field.key] = '这一步的值来自动作参数，不能在这里改；要改成常量请先把它移出动作'
+    }
+  }
+  Object.assign(actionStepEdit, {
+    visible: true, index, fields, values, hints, title: stepDescription(item.step)
+  })
+}
+
+function submitActionStepEdit() {
+  const item = actionEdit.items[actionStepEdit.index]
+  if (!item) {
+    actionStepEdit.visible = false
+    return
+  }
+  const changes = {}
+  for (const field of actionStepEdit.fields) {
+    if (actionStepEdit.hints[field.key]) continue
+    const now = actionStepValue(item.step, field.key)
+    const next = actionStepEdit.values[field.key]
+    if (field.kind === 'switch') {
+      if (!!next !== !!now) changes[field.key] = !!next
+      continue
+    }
+    if (field.kind === 'number') {
+      const raw = String(next == null ? '' : next).trim()
+      if (!raw) {
+        // 留空有两种意思：轮询超时留空 = 用框架默认（传 null）；其它数字字段留空 = 0
+        if (field.allowEmpty) {
+          if (now !== '' && now != null) changes[field.key] = null
+        } else if (Number(now) !== 0) {
+          changes[field.key] = 0
+        }
+        continue
+      }
+      const num = Number(raw)
+      if (!Number.isFinite(num)) {
+        ElMessage.warning(field.label + ' 必须是数字')
+        return
+      }
+      if (num !== Number(now)) changes[field.key] = num
+      continue
+    }
+    const text = String(next == null ? '' : next).trim()
+    if (text !== String(now == null ? '' : now).trim()) changes[field.key] = text
+  }
+  actionStepEdit.visible = false
+  if (!Object.keys(changes).length) return
+  // 攒在草稿上：点「取消」就一起丢，点「保存」才写回动作定义。
+  item.changes = { ...(item.changes || {}), ...changes }
+  actionEdit.dirty = true
+}
+
 // ---- 动作展开编辑：草稿 / 拖拽 / 保存 ----
 
 function actionEditBlocked() {
@@ -6636,7 +7107,7 @@ async function toggleActionEditor(step) {
     return
   }
   if (!canEditAction.value) {
-    ElMessage.info('暂停或停止录制后才能编辑动作')
+    ElMessage.info(actionEditBlockReason.value || '当前不能编辑动作')
     return
   }
   if (actionEdit.open && !(await requestCloseActionEditor())) return
@@ -6711,10 +7182,26 @@ async function saveActionEdit() {
   }
   actionEdit.saving = true
   try {
-    const items = actionEdit.items.map((it) => ({ src: it.src, no: it.no }))
-    const flow = actionEdit.flow.map((entry) => (entry.kind === 'out'
-      ? { kind: 'out', no: entry.srcNo }
-      : { kind: 'step', no: entry.no }))
+    // changes：这一步在弹窗里改过的参数。不带上的话后端只看到顺序，改动就默默丢了。
+    const items = actionEdit.items.map((it) => ({
+      src: it.src,
+      no: it.no,
+      ...(it.changes && Object.keys(it.changes).length ? { changes: it.changes } : {})
+    }))
+    // 录制中编辑：编辑器打开期间新录到的步骤不在草稿里（列表按草稿渲染，看不见）。
+    // 直接提交会被后端判成「流程步骤对不上（第 N 步既没保留也没移进动作）」。
+    // 它们只可能追加在末尾——锚点场景在 canEditAction 里已经挡掉了——所以按录制
+    // 顺序接到草稿末尾，顺序和真录的一致；拖进动作的那几步不算，它们本来就要离开流程。
+    const inFlow = new Set(actionEdit.flow.filter((entry) => entry.kind === 'step').map((entry) => entry.no))
+    const inItems = new Set(actionEdit.items.filter((it) => it.src === 'flow').map((it) => it.no))
+    const late = steps.value.filter((item) => !inFlow.has(item.no) && !inItems.has(item.no))
+    const flow = actionEdit.flow.map((entry) => {
+      const row = entry.kind === 'out'
+        ? { kind: 'out', no: entry.srcNo }
+        : { kind: 'step', no: entry.no }
+      if (entry.changes && Object.keys(entry.changes).length) row.changes = entry.changes
+      return row
+    }).concat(late.map((item) => ({ kind: 'step', no: item.no })))
     const { data } = await api.editRecordingAction(actionEdit.actionId, {
       call_no: actionEdit.callNo,
       items,
@@ -6835,15 +7322,19 @@ function onDraftActionEnd(evt) {
     actionEdit.dropped = actionEdit.dropped.filter((no) => no !== moved.no)
   }
   const outNo = nextDraftOutNo()
+  // 弹窗里改过的参数要跟着这一步走：不管它是拖出动作（out）还是拖回流程（flow 来的），
+  // 不带上的话「改了再挪位置」会静默丢掉改动。
+  const carried = moved.changes && Object.keys(moved.changes).length ? { changes: moved.changes } : {}
   const entry = moved.src === 'flow'
-    ? { sid: 's' + moved.no, kind: 'step', no: moved.no, step: moved.step }
+    ? { sid: 's' + moved.no, kind: 'step', no: moved.no, step: moved.step, ...carried }
     : {
         sid: 'o' + (-outNo),
         kind: 'out',
         no: outNo,
         srcNo: moved.no,
         step: { ...moved.step, no: outNo },
-        paramKeys: moved.paramKeys
+        paramKeys: moved.paramKeys,
+        ...carried
       }
   actionEdit.flow.splice(newIndex, 0, entry)
   actionEdit.dirty = true
@@ -7271,9 +7762,9 @@ function draftSignature(d) {
   if (!d) return ''
   return JSON.stringify([
     d.kind, d.editNo, d.intentType, d.target, d.value, d.seconds, d.state, d.readyTimeout,
-    d.sliderSelector, d.sliderAttempts, d.sliderTimeout,
+    d.sliderSelector, d.sliderAttempts, d.sliderTimeout, d.sliderModel,
     d.captchaSelector, d.captchaInputSelector, d.captchaCharset, d.captchaLength,
-    d.captchaAttempts, d.captchaTimeout,
+    d.captchaAttempts, d.captchaTimeout, d.captchaModel,
     d.uploadAsset && d.uploadAsset.path,
     d.downloadName, d.downloadMinKb, d.downloadParse, d.downloadRows, d.downloadTimeout,
     d.downloadRowsUseVar, d.downloadRowsVar,
@@ -7313,13 +7804,46 @@ function switchVerifyKind(kind) {
   d.intentType = draftKindTypes(kind)[0]
 }
 
+// 滑块 / 验证码表单里的模型下拉：只列能看图的模型。
+// 懒加载一次就够——这列表平时不会变，每次开表单都打一遍接口没必要。
+const visionModels = ref([])
+let visionLoaded = false
+
+async function loadVisionModels() {
+  if (visionLoaded) return
+  visionLoaded = true
+  try {
+    const { data } = await api.getModels()
+    visionModels.value = (data.models || [])
+      .filter((m) => m.vision)
+      .map((m) => ({ id: m.id, label: `${m.label || m.model} · ${m.provider}` }))
+  } catch (error) {
+    // 拉不到就让下拉空着：不选也能插入，回放会用设置里的那个
+    visionLoaded = false
+    visionModels.value = []
+  }
+}
+
+// 新建步骤的默认落点：工具栏那几个按钮不带锚点，但「刚失败的那一步前面」
+// 和「点了从这一步继续录制」都是明确的意图，不该傻乎乎地跑到列表末尾。
+// 返回 0 表示插到第 1 步之前（回放第 1 步就挂了时会用到）。
+function defaultInsertAfter() {
+  if (replayFailed.value && replayFailedNo.value) return Math.max(0, replayFailedNo.value - 1)
+  if (insertAfterNo.value) return insertAfterNo.value
+  return null
+}
+
 function openDraft(kind, afterNo = null, editNo = null) {
   if (actionEditBlocked()) return
+  if (kind === 'slider' || kind === 'captcha') loadVisionModels()
   const first = draftKindTypes(kind)[0]
+  const anchor = (afterNo === null || afterNo === undefined) && !editNo
+    ? defaultInsertAfter()
+    : afterNo
   draft.value = {
     kind,
-    // 从某一步的「+」进来时记住锚点；工具栏那三个按钮不传，就是追加到末尾。
-    afterNo: afterNo || null,
+    // 从某一步的「+」进来时记住锚点；工具栏那几个按钮按上面的默认落点算。
+    afterNo: anchor === null || anchor === undefined ? null : anchor,
     // 非空 = 编辑已有步骤：提交走 PATCH，表单浮在右下角，标题和按钮文案都跟着变。
     editNo: editNo || null,
     // 打开那一刻的表单快照，关之前拿来比「有没有改过」。
@@ -7347,6 +7871,8 @@ function openDraft(kind, afterNo = null, editNo = null) {
     sliderSelector: '',
     sliderAttempts: 2,
     sliderTimeout: 20,
+    // 空 = 跟设置里的滑块模型；非空是这一步专用的（解决「那个模型今天不响应」）
+    sliderModel: '',
     sliderPicked: '',
     // 验证码：两个位置都靠拾取，输入框留空时回放会从验证码附近往上找。
     // 位数默认 0（不校验），因为字母码和算术题的位数不固定，写死会误判成识别失败。
@@ -7356,6 +7882,8 @@ function openDraft(kind, afterNo = null, editNo = null) {
     captchaLength: 0,
     captchaAttempts: 2,
     captchaTimeout: 20,
+    // 空 = 跟设置里的滑块模型（验证码和滑块共用同一个视觉模型配置）
+    captchaModel: '',
     captchaPicked: '',
     // 导入文件：uploadAsset 是后端存好之后返回的资产描述（相对路径 + 体积 + 哈希）。
     // 没选文件就插入会被拒绝，所以前端也先拦一道。
@@ -7461,6 +7989,7 @@ function openDraftForStep(step) {
     d.sliderSelector = cfg.selector || ''
     d.sliderAttempts = cfg.attempts == null ? 2 : Number(cfg.attempts)
     d.sliderTimeout = cfg.timeout == null ? 20 : Number(cfg.timeout)
+    d.sliderModel = cfg.model || ''
   } else if (kind === 'captcha') {
     const cfg = step.captcha || {}
     d.captchaSelector = cfg.selector || ''
@@ -7469,6 +7998,7 @@ function openDraftForStep(step) {
     d.captchaLength = cfg.length == null ? 0 : Number(cfg.length)
     d.captchaAttempts = cfg.attempts == null ? 2 : Number(cfg.attempts)
     d.captchaTimeout = cfg.timeout == null ? 20 : Number(cfg.timeout)
+    d.captchaModel = cfg.model || ''
   } else if (kind === 'upload') {
     const file = step.file || {}
     d.target = (step.target && step.target.alias) || ''
@@ -7564,7 +8094,8 @@ function editedStepAlive() {
 function buildDraftEditPayload(current) {
   if (current.kind === 'slider') {
     return { selector: (current.sliderSelector || '').trim(),
-      attempts: current.sliderAttempts, timeout: current.sliderTimeout }
+      attempts: current.sliderAttempts, timeout: current.sliderTimeout,
+      model: (current.sliderModel || '').trim() }
   }
   if (current.kind === 'captcha') {
     const selector = (current.captchaSelector || '').trim()
@@ -7572,7 +8103,8 @@ function buildDraftEditPayload(current) {
     return { selector,
       input_selector: (current.captchaInputSelector || '').trim(),
       charset: current.captchaCharset, length: current.captchaLength,
-      attempts: current.captchaAttempts, timeout: current.captchaTimeout }
+      attempts: current.captchaAttempts, timeout: current.captchaTimeout,
+      model: (current.captchaModel || '').trim() }
   }
   if (current.kind === 'upload') {
     if (!current.target) throw new Error('请先拾取「选择文件」按钮所在的区域')
@@ -7890,7 +8422,8 @@ async function insertIntent(intent, text) {
   try {
     const afterNo = draft.value.afterNo
     const payload = { intent, text: (text || '').trim() || null }
-    if (afterNo) payload.after_no = afterNo
+    // 0 是「插到第 1 步之前」，不能被真假值判断吞掉
+    if (afterNo !== null && afterNo !== undefined) payload.after_no = afterNo
     const { data } = await api.addRecordingStep(payload)
     draft.value = null
     applySession(data)
@@ -7910,7 +8443,10 @@ function revealInserted(afterNo) {
   const list = steps.value
   if (!list.length) return
   let pos = list.length - 1
-  if (afterNo) {
+  if (afterNo === 0) {
+    // 插到最前面：新步骤就是第 1 条
+    pos = 0
+  } else if (afterNo !== null && afterNo !== undefined) {
     const idx = list.findIndex(s => s.no === afterNo)
     if (idx >= 0) pos = list[idx + 1] && list[idx + 1].type === 'new_page' ? idx + 2 : idx + 1
   }
@@ -8186,7 +8722,7 @@ async function insertActionStep() {
     const { data } = await api.addRecordingAction({
       // kind 直接就是步骤类型：click / fill，和录制得到的是同一种步骤。
       type: current.kind,
-      after_no: current.afterNo || null,
+      after_no: current.afterNo ?? null,
       target_alias: alias,
       // 只有输入需要内容；留空是合法的（回放时把输入框清空）。
       value: current.kind === 'fill' ? (current.actionValue ?? '') : null,
@@ -8222,7 +8758,7 @@ async function insertCompareSteps() {
   current.inserting = true
   try {
     const { data } = await api.addRecordingCompare({
-      after_no: current.afterNo || null,
+      after_no: current.afterNo ?? null,
       op: intent.op,
       compare: intent.compare,
       left,
@@ -8244,14 +8780,17 @@ async function insertSliderStep() {
   const current = draft.value
   current.inserting = true
   try {
+    const afterNo = current.afterNo
     const { data } = await api.addRecordingSlider({
-      after_no: current.afterNo,
+      after_no: afterNo,
       selector: (current.sliderSelector || '').trim(),
       attempts: current.sliderAttempts,
       timeout: current.sliderTimeout,
+      model: (current.sliderModel || '').trim(),
     })
     applySession(data)
     closeDraft()
+    revealInserted(afterNo)
     ElMessage.success('已插入滑块验证步骤')
   } catch (error) {
     ElMessage.warning(errorText(error))
@@ -8270,17 +8809,20 @@ async function insertCaptchaStep() {
   }
   current.inserting = true
   try {
+    const afterNo = current.afterNo
     const { data } = await api.addRecordingCaptcha({
-      after_no: current.afterNo,
+      after_no: afterNo,
       selector,
       input_selector: (current.captchaInputSelector || '').trim(),
       charset: current.captchaCharset,
       length: current.captchaLength,
       attempts: current.captchaAttempts,
       timeout: current.captchaTimeout,
+      model: (current.captchaModel || '').trim(),
     })
     applySession(data)
     closeDraft()
+    revealInserted(afterNo)
     ElMessage.success('已插入验证码识别步骤')
   } catch (error) {
     ElMessage.warning(errorText(error))
@@ -8383,13 +8925,15 @@ async function insertUploadStep() {
   }
   current.inserting = true
   try {
+    const afterNo = current.afterNo
     const { data } = await api.addRecordingUpload({
-      after_no: current.afterNo,
+      after_no: afterNo,
       target: current.target,
       file: current.uploadAsset,
     })
     applySession(data)
     closeDraft()
+    revealInserted(afterNo)
     ElMessage.success('已插入文件步骤 · 导入')
   } catch (error) {
     ElMessage.warning(errorText(error))
@@ -8413,13 +8957,15 @@ async function insertDownloadStep() {
   }
   current.inserting = true
   try {
+    const afterNo = current.afterNo
     const { data } = await api.addRecordingDownload({
-      after_no: current.afterNo,
+      after_no: afterNo,
       target: current.target,
       expect,
     })
     applySession(data)
     closeDraft()
+    revealInserted(afterNo)
     ElMessage.success('已插入文件步骤 · 校验下载')
   } catch (error) {
     ElMessage.warning(errorText(error))
@@ -10170,7 +10716,9 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
    竖线的横坐标不从行推导，而是由 --rail-x 直接给出圆心：面板行有 10px 左内边距，
    以前线写死 left:12px、圆心却在 22.5px，整条轴歪 10px 就是这个原因。 */
 .step { --rail-x:12.5px; display:flex; gap:11px; align-items:flex-start; padding:7px 8px 7px 0; position:relative;
-  border:0; border-radius:9px; background:transparent;
+  /* 左侧 3px 透明边：段内要用同宽的品牌色条，只有所有行都占住这 3px，
+     段内段外的序号圈才会落在同一条竖线上（否则每进出一个段，整列就跳 3px）。 */
+  border:0; border-left:3px solid transparent; border-radius:9px; background:transparent;
   transition:background .15s ease, box-shadow .18s ease; }
 .step::before { content:''; position:absolute; left:calc(var(--rail-x) - .5px); top:0; bottom:0;
   width:1px; background:color-mix(in srgb, var(--ink) 10%, transparent); }
@@ -10179,25 +10727,26 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .step:hover { background:var(--bg-hover); }
 .step:hover { border-color:var(--accent-line); box-shadow:0 4px 14px rgba(16,24,40,.06); }
 
-/* ---- 分组：虚线框 = 只是折叠，和动作调用的实心卡区分开 ---- */
-.group-head { display:flex; align-items:center; gap:7px; margin:10px 6px 2px 0; padding:4px 10px 4px 4px;
-  border:1px dashed var(--accent-line); border-radius:9px; cursor:pointer;
-  background:color-mix(in srgb, var(--accent) 4%, transparent); }
-.group-head:hover { background:var(--bg-hover); }
-.group-head .group-caret { padding:0; height:20px; width:20px; min-height:0; }
-.group-name { font-size:13px; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.group-count { font-size:12px; color:var(--muted); }
+/* ---- 分组：分隔线 + 字重，不做卡片 ---- */
+/* 13 个段各来一个圆角块（再配一条蓝脊）会把列表压得很重，蓝脊还容易被当成进度条。
+   现在用「段头一条线、段尾一条线」把内容夹住：线负责边界，字重负责层级，一概不上色。
+   段内步骤保持原样，不缩进也不换底色——时间轴因此能一路对齐，进出段时不会跳一下。 */
+.group-head { display:flex; align-items:center; gap:8px; margin:10px 0 0;
+  padding:0 8px 0 4px; min-height:34px;
+  border-bottom:1px solid var(--line-soft); border-radius:6px 6px 0 0; cursor:pointer; }
+.group-head.is-collapsed { border-radius:6px; }
+.group-head:hover { background:color-mix(in srgb, var(--ink) 4%, transparent); }
+.group-head .group-caret { padding:0; height:20px; width:20px; min-height:0; color:var(--muted); }
+.group-head:hover .group-caret { color:var(--ink-2); }
+.group-head .group-caret :deep(.el-icon) { font-size:13px; }
+.group-name { font-size:13px; font-weight:500; color:var(--ink);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.group-count { font-size:11.5px; color:var(--muted); }
 .group-actions { margin-left:auto; display:flex; gap:2px; opacity:0; transition:opacity .15s ease; }
 .group-head:hover .group-actions, .group-head:focus-within .group-actions { opacity:1; }
-/* 段内步骤：不另画左边框，直接把这几个步骤的时间轴线换成虚线强调色。
-   以前这里是 margin-left:10 + padding-left:2 + border-left，结果三条线的 x 各不相同：
-   时间轴按 --rail-x（面板 22.5）画，圆心被 padding 顶到 25.5，左边框落在 10。
-   用户看到的就是「图标和线对不齐」。任何改 padding/margin 的做法都会再错一次——
-   --rail-x 就是按现有左内边距算出来的圆心，只能让线去贴圆，不能让圆去贴线。 */
-.step.is-in-group::before { width:0; background:none; border-left:1px dashed var(--accent-line); }
-/* 段最后一步：虚线收在圆心就停，别往下拖到段外面（圆心上沿 = 上内边距 + 半径） */
-.step.is-in-group.is-group-end::before { bottom:auto; height:19.5px; }
-.is-panel .step.is-in-group.is-group-end::before { height:20.5px; }
+/* 段尾一条线收口：不然展开后看不出这一段到哪儿结束。
+   margin 保持 0，间距交给下一个段头的 margin-top，两条线不会挤在一起。 */
+.step.is-in-group.is-group-end { border-bottom:1px solid var(--line-soft); }
 /* 不唯一现在是「可降级生成」，用琥珀色提示而不是红色阻断 */
 .step.is-blocked { background:color-mix(in srgb, var(--warn) 7%, transparent); }
 /* border-box：25px 是含 1.5px 描边的实际外径，圆心才固定在 12.5px。
@@ -10240,6 +10789,35 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
   animation:anchorPulse 1.6s ease-in-out infinite; }
 .insert-scope-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .insert-scope-off { height:auto !important; padding:0 2px !important; color:var(--accent) !important; }
+/* 回放状态条：跑着时是进度，失败时是错误 + 两个重跑入口。
+   位置和高度不变，只换颜色，避免状态跳变时整个列表跟着弹一下。 */
+.replay-scope { display:flex; align-items:center; gap:6px; margin:0 0 6px;
+  padding:5px 8px; border-radius:8px; border:1px solid var(--accent-line);
+  background:var(--accent-soft); font-size:11.5px; color:var(--accent-ink); }
+.replay-scope.is-failed { border-color:var(--danger-line); background:var(--danger-soft); color:var(--danger); }
+.replay-scope.is-done { border-color:var(--ok-line); background:var(--ok-soft); color:var(--ok); }
+.replay-scope.is-stopped { border-color:var(--line-soft); background:var(--chip-bg); color:var(--muted); }
+.replay-scope-dot { flex:none; width:6px; height:6px; border-radius:50%; background:currentColor; }
+.replay-scope.is-running .replay-scope-dot { animation:anchorPulse 1.2s ease-in-out infinite; }
+.replay-scope-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.replay-scope-actions { flex:none; display:flex; align-items:center; gap:2px; }
+.replay-scope :deep(.el-button.is-text) { height:auto; padding:0 2px; color:inherit; }
+/* 失败行贴着那一步，但不抢正文的视觉重量：淡底 + 细边，只有字是红的。 */
+.step-replay-error { margin-top:6px; padding:6px 8px; border-radius:7px;
+  border:1px solid var(--danger-line); background:var(--danger-soft); }
+.sre-head { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.sre-badge { flex:none; font-size:10.5px; font-weight:600; color:#fff; background:var(--danger);
+  padding:1px 5px; border-radius:4px; }
+.sre-msg { flex:1; min-width:0; font-size:12px; color:var(--danger); word-break:break-word; }
+.sre-at { flex:none; font-size:10.5px; color:var(--muted); }
+.sre-foot { display:flex; align-items:center; gap:2px; margin-top:2px; }
+.sre-foot :deep(.el-button.is-text) { height:auto; padding:0 4px; color:var(--danger); font-size:11.5px; }
+/* 回放正跑到的这一行：左边框染色 + 淡底。左边那 3px 是所有行都占住的透明边，
+   改颜色不会让序号列跳动，比整行加粗更省地方。 */
+.step.is-replay-current {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-left-color: var(--accent);
+}
 .step-main { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
 .step-text { color:var(--ink); font-size:14px; line-height:1.5; word-break:break-word; }
 .step-note { margin-top:4px; color:var(--muted); font-size:12.5px; }
@@ -11351,7 +11929,9 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 /* 多选态：编号位置换成勾选圈，行内按钮整组隐藏，点整行即可勾选 */
 .step.is-selecting { cursor:pointer; }
 .step.is-selecting:hover { border-color:var(--line-ctl-hover); }
-.step.is-picked { border-color:color-mix(in srgb, var(--accent) 48%, transparent); background:var(--accent-soft); }
+/* 选中态只换底色：左边那条 3px 现在归分组的脊用，这里不再改边框色，
+   否则选中的段内步骤会把脊截断一段。 */
+.step.is-picked { background:var(--accent-soft); }
 /* margin-left 2.5：勾选圈比编号圈窄 5px（20 vs 25），不补的话圆心比时间轴偏左 2.5px，
    多选态下整列圈看起来像被线穿偏了一边。补的是 (25-20)/2，两种模式都成立。 */
 .step-check { flex:none; width:20px; height:20px; margin-top:2px; margin-left:2.5px; border-radius:50%; border:1.5px solid var(--line-ctl); display:flex; align-items:center; justify-content:center; transition:background .15s ease, border-color .15s ease; }
@@ -11459,6 +12039,8 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .ae-param { color:var(--call); background:var(--call-soft); font-family:var(--mono); }
 .action-step-del { flex:none; width:20px; height:20px; padding:2px; color:var(--faint); }
 .action-step-del:hover { color:var(--danger); }
+.action-step-edit { flex:none; width:20px; height:20px; padding:2px; color:var(--faint); }
+.action-step-edit:hover { color:var(--accent); }
 .action-empty-drop {
   padding:10px 6px; border:1px dashed var(--line-soft); border-radius:7px;
   text-align:center; font-size:11.5px; color:var(--muted);

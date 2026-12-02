@@ -356,6 +356,14 @@ batchDeleteTestcases(ids) {
   moveRecordingStep(no, direction) {
     return api.post(`/automation/recording/steps/${no}/move`, { direction })
   },
+  // 就地回放：在录制用的浏览器里跑，不新开窗口。from_no 给了就是从这步接着跑。
+  // 请求本身只负责「开始」，跑的过程靠轮询 snapshot.replay 看进度。
+  startRecordingReplay({ from_no = null, fresh = false } = {}) {
+    return api.post('/automation/recording/replay/start', { from_no, fresh })
+  },
+  stopRecordingReplay() {
+    return api.post('/automation/recording/replay/stop')
+  },
   // 封装：把连续的几步换成一个具名动作，原位置变成一次调用。
   // params 每项 {step, key, label, field}，不传就是不参数化。
   // intoLibrary=false 表示只收拢步骤：动作只在本次会话里，不写动作库。

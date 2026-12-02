@@ -9,6 +9,11 @@
 框架只告诉我们「第几个关键字、成功还是失败」。所以这里显示的是**代码行**，
 行号靠解析源码 + 按顺序对齐得来。
 
+停下来的位置仍只到**顶层步骤**，但用户需要知道「这一步里面跑到哪一行」——比如
+`查询终端导入日志` 卡在某个 `Wait Until` 上。所以 listener 会额外上报当前调用栈，
+父进程把栈里的关键字名映射到 `*** Keywords ***` 的正文行，前端在下半栏跟着高亮。
+单步和断点仍停在顶层：进入每一行会让「单步」变成几十次点击，成本远高于收益。
+
 为什么不是通用调试器（pdb / debugpy / DAP）：
 生成物里一行就是一个关键字，`点击按钮` 这一行内部是 Selenium 的几十行。停在这几十行
 中间对人没有意义——真正要看的是「点完这一下，页面变成什么样了」。停在关键字边界
@@ -34,6 +39,10 @@ SETTING_RE = re.compile(r'^\[\s*(documentation|tags|setup|teardown|timeout|templ
 # `${x}=    Evaluate    ...` 的第一个单元格是赋值目标，不是关键字名。
 # 不剥掉的话步骤列表里全是 `${options}=`、`${file}=`，用户根本看不出这步在干什么。
 ASSIGN_RE = re.compile(r'^[$@&]\{[^}]*\}=?$')
+# 关键字正文里的控制结构。它们不是「调用」，listener 也不会以 type=Keyword 报上来，
+# 混进 calls 会让行号匹配错位。
+KEYWORD_STRUCTURE = {'for', 'end', 'if', 'else', 'else if', 'while', 'try', 'except',
+                     'finally', 'return', 'break', 'continue', 'var'}
 
 
 class DebugError(Exception):
@@ -107,6 +116,63 @@ def parse_robot_steps(path, test_name=None):
     return steps, matched
 
 
+def parse_robot_keywords(path):
+    """把 `*** Keywords ***` 里每个用户关键字的正文解析出来。
+
+    为什么需要它：调试一旦停在某个步骤上，用户要看的是「这个关键字跑到第几行」。
+    Robot 3.1.2 的 listener 只给名字，行号得自己从源码里数，所以先把每个关键字的
+    正文行和「可执行的调用行」都记下来，listener 进到下一层时按名字对号入座。
+
+    `lines` 是给界面显示的完整正文（含 `[Arguments]`、续行），`calls` 只放真正会触发
+    listener 事件的调用行。两者分开：前者要完整，后者要干净，混在一起匹配就会错位。
+
+    同名关键字以最后一次定义为准（和 Robot 自己的解析结果一致）。
+    """
+    try:
+        lines = Path(path).read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError as exc:
+        raise DebugError('读不到源码文件：%s' % exc)
+
+    in_keywords = False
+    current = None
+    defs = {}
+    for lineno, raw in enumerate(lines, 1):
+        head = SECTION_RE.match(raw)
+        if head:
+            in_keywords = head.group(1).strip().lower() in ('keywords', 'keyword')
+            current = None
+            continue
+        if not in_keywords:
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        # 关键字名不缩进；缩进的都是正文。用例正文里的空行不影响归属。
+        if raw[:1] not in (' ', '\t'):
+            current = {'name': stripped, 'lineno': lineno, 'end': lineno,
+                       'lines': [], 'calls': []}
+            defs[_norm(stripped)] = current
+            continue
+        if current is None:
+            continue
+        current['lines'].append({'lineno': lineno, 'text': raw.rstrip()})
+        current['end'] = lineno
+        if stripped.startswith('...'):
+            continue
+        cells = [cell for cell in CELL_RE.split(stripped) if cell]
+        while len(cells) > 1 and ASSIGN_RE.match(cells[0]):
+            cells = cells[1:]
+        if not cells:
+            continue
+        # `[Arguments]` / `[Teardown]` 是关键字自己的设置项，不是调用。
+        if cells[0].startswith('['):
+            continue
+        if _norm(cells[0]) in KEYWORD_STRUCTURE:
+            continue
+        current['calls'].append({'lineno': lineno, 'name': cells[0]})
+    return defs
+
+
 def _atomic_write(path, data):
     tmp = str(path) + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as fh:
@@ -140,6 +206,10 @@ class DebugRun:
         if source is None or not source.is_file():
             raise DebugError('找不到用例文件：%s' % (file or '（空）'))
         self.steps, self.matched = parse_robot_steps(source, self.case.get('title'))
+        # 关键字体单独落一个文件给 listener 读：塞进 state.json 会让前端每 300ms
+        # 轮询都拖着几十行源码，而且 listener 的 _save 每次都要把它整份重写一遍。
+        self.keywords = parse_robot_keywords(source)
+        _atomic_write(self.dir / 'keywords.json', self.keywords)
         self.mode = 'run' if mode == 'run' else 'pause'
         _atomic_write(self.dir / 'state.json', {
             'status': 'starting',
@@ -215,6 +285,9 @@ class DebugRun:
             'drift': drift,
             'browser': raw.get('browser'),
             'breaks': sorted(self.breaks),
+            # 关键字体内部的执行位置。null = 当前停在顶层步骤边界，没有更深的行。
+            # 结构见 RfDebugListener._frame_of：path / lineno / kw / kw_start / kw_end。
+            'frame': raw.get('frame'),
         }
 
     # ---------- 断点 ----------

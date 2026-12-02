@@ -12,7 +12,8 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-from app.services.recording import assets, captcha, files, slider, values
+from app.services.recording import (assets, captcha, files, slider, table_probe, values,
+                                    yieldpoint)
 # 重新导出：取值规则是 values.py 定的，但回放调用点（含测试）一直按 replay 的名字用。
 from app.services.recording.values import extract_numbers, to_number
 from app.services.recording.ir import PAGE_READY
@@ -30,6 +31,14 @@ class ReplayError(Exception):
         super().__init__(message)
         self.step_no = step_no
         self.step_type = step_type
+
+
+class ReplayStopped(Exception):
+    """用户在回放中途点了停止。
+
+    和 ReplayError 分开：这不是「这一步失败」，不该往步骤上写红标，
+    也不该让调用方以为定位失效。它只是「人不看了」。
+    """
 
 
 def _page_for(context, step):
@@ -114,7 +123,8 @@ def _locator(page, target, framework=PW_FRAMEWORK):
     return locator, chosen
 
 
-def _assert(intent, target, page, framework=PW_FRAMEWORK, variables=None):
+def _assert(intent, target, page, framework=PW_FRAMEWORK, variables=None, should_stop=None,
+            pump=None):
     """执行一条断言/等待，返回 (选中的候选, 轮询信息或 None)。
 
     分两种口径：
@@ -123,13 +133,66 @@ def _assert(intent, target, page, framework=PW_FRAMEWORK, variables=None):
       单次判断只给 1 秒窗口，失败就刷新再来，周期约等于 interval，不会因为
       单次判断吃掉整个超时。
     """
+    if intent.get('type') == 'row_match':
+        # 表格行断言的「目标」是表格本身，步骤上根本没有 target。
+        # 以前这里走到 _locator 就报「这一步没有目标元素」——录制时能加、回放必挂。
+        return _poll_row_match(intent, page, should_stop, pump)
     if intent.get('reload'):
-        return _poll_with_reload(intent, target, page, framework, variables)
+        return _poll_with_reload(intent, target, page, framework, variables, should_stop, pump)
     timeout_ms = int(float(intent['timeout']) * 1000) if intent.get('timeout') else ASSERT_TIMEOUT_MS
     return _assert_once(intent, target, page, framework, timeout_ms, variables), None
 
 
-def _poll_with_reload(intent, target, page, framework, variables=None):
+def _poll_row_match(intent, page, should_stop=None, pump=None):
+    """表格行断言：轮询到「表里出现这么一行」为止。
+
+    没有目标元素可解析，所以不走 _locator，直接让 table_probe 在当前页面上查一次；
+    不成立就等 500ms 再来，和用户设的 timeout 对齐。
+    """
+    timeout = float(intent.get('timeout') or 20)
+    started = time.monotonic()
+    last = None
+    while True:
+        if should_stop:
+            should_stop()
+        if pump:
+            pump()
+        try:
+            result = table_probe.check(page.main_frame, intent)
+        except table_probe.TableProbeError as exc:
+            raise ReplayError(str(exc)) from exc
+        if result.get('ok'):
+            return None, {'row_match': result.get('detail') or ''}
+        last = result
+        if time.monotonic() - started >= timeout:
+            raise ReplayError(
+                '表格行断言等了 %g 秒仍不成立（%s）：要求 %s，实际 %s'
+                % (timeout, (last or {}).get('detail') or '没找到匹配行',
+                   (last or {}).get('expected') or '?', (last or {}).get('actual') or '?'))
+        if intent.get('reload'):
+            page.reload(wait_until='domcontentloaded')
+        yieldpoint.sleep(page, 500, stop=should_stop, pump=pump)
+
+
+def _wait_briefly(page, ms, should_stop=None, pump=None):
+    """分段等待：每 250ms 给一次停止检查。
+
+    一次等 5 秒的轮询间隔如果整段睡过去，用户点停止后最多要等 5 秒才有反应；
+    拆开之后最坏 250ms。
+    """
+    left = float(ms)
+    while left > 0:
+        if should_stop:
+            should_stop()
+        if pump:
+            pump()
+        chunk = min(250.0, left)
+        page.wait_for_timeout(chunk)
+        left -= chunk
+
+
+def _poll_with_reload(intent, target, page, framework, variables=None, should_stop=None,
+                      pump=None):
     timeout = float(intent['timeout'])
     interval = float(intent.get('interval') or 5)
     started = time.monotonic()
@@ -138,12 +201,19 @@ def _poll_with_reload(intent, target, page, framework, variables=None):
     last = None
     while True:
         attempts += 1
+        if should_stop:
+            should_stop()
+        if pump:
+            pump()
         try:
             # reload 之后 DOM 已经就绪，这里只是给渲染留一点余量，不能给太长，
             # 否则「1 秒判断 + 间隔」会让实际周期明显大于用户设的间隔。
             chosen = _assert_once(intent, target, page, framework, POLL_CHECK_MS, variables)
             return chosen, {'attempts': attempts, 'reload': True,
                             'interval': interval, 'elapsed': round(time.monotonic() - started, 1)}
+        except ReplayStopped:
+            # 停止不是「这次判断没通过」，不能被下面那个宽 catch 当成失败吞掉
+            raise
         except Exception as exc:  # noqa: BLE001 - 判断失败就是还没好，继续下一轮
             last = exc
         if time.monotonic() >= deadline:
@@ -151,7 +221,7 @@ def _poll_with_reload(intent, target, page, framework, variables=None):
                 '轮询等待 %g 秒仍未成立（每 %g 秒刷新一次，共尝试 %d 次）：%s'
                 % (timeout, interval, attempts, last))
         page.reload(wait_until='domcontentloaded')
-        page.wait_for_timeout(interval * 1000)
+        _wait_briefly(page, interval * 1000, should_stop, pump)
 
 
 def _do_capture(step, page, framework, variables):
@@ -468,7 +538,8 @@ def _do_download(step, page, framework, run_dir, variables=None):
     return chosen, {'file': result}
 
 
-def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None, variables=None):
+def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None, variables=None,
+              should_stop=None, pump=None):
     """执行一步，返回 (这一步实际用到的定位候选, 附加信息)。
 
     附加信息目前只有轮询等待用得上（试了几次、刷了几轮），没有的话是 None。
@@ -477,7 +548,17 @@ def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None, 
     if kind == 'capture':
         return _do_capture(step, page, framework, variables)
     if kind == 'goto':
-        page.goto(step['url'], wait_until='domcontentloaded')
+        url = step['url']
+        # 同源同路径、只有 hash 不同时，goto 只是一次同文档跳转，页面**不会重新加载**：
+        # 上一轮留下的弹层、半填的输入框全都在。实测「从头回放」接着上一次失败的页面跑，
+        # 第一步 fill 就被滑块弹层的遮罩挡住，10 秒后报「元素找不到」。
+        # 先清成空白页，保证「从头」真的是从头。
+        try:
+            if page.url.split('#')[0] == url.split('#')[0]:
+                page.goto('about:blank')
+        except Exception:  # noqa: BLE001 - 读不到当前地址就按原样导航
+            pass
+        page.goto(url, wait_until='domcontentloaded')
         return None, None
     if kind == 'reload':
         # 和 goto 不等价：这里要的正是「重新加载当前文档」，而不是重新请求一个地址。
@@ -510,13 +591,16 @@ def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None, 
         page.wait_for_timeout(200)
         return None, None
     if kind == 'sleep':
-        page.wait_for_timeout(float(step['intent']['seconds']) * 1000)
+        # 分段睡：一次「固定等待 30 秒」会把命令队列锁 30 秒（收起面板、停止都没反应）。
+        yieldpoint.sleep(page, float(step['intent']['seconds']) * 1000,
+                         stop=should_stop, pump=pump)
         return None, None
     if kind == 'slider':
         # 这一条不是「点一个元素」，而是一段固定流程（找容器 → 问视觉模型 → 拖动）。
         # 失败要抛出去：滑块没过就继续往下走，后面的断言会在错误页面上跑，失败信息更远。
         try:
-            outcome = slider.solve(page, step.get('slider') or {})
+            outcome = slider.solve(page, step.get('slider') or {}, should_stop=should_stop,
+                                   pump=pump)
         except slider.SliderError as exc:
             raise ReplayError(str(exc)) from exc
         if not outcome.get('ok'):
@@ -526,7 +610,8 @@ def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None, 
         # 和滑块一样是「一段固定流程」，但它不判成败：码填进去了就算这一步成功，
         # 码对不对由后面的提交 + 断言决定。所以这里没有 ok 字段要检查。
         try:
-            outcome = captcha.solve(page, step.get('captcha') or {})
+            outcome = captcha.solve(page, step.get('captcha') or {}, should_stop=should_stop,
+                                    pump=pump)
         except captcha.CaptchaError as exc:
             raise ReplayError(str(exc)) from exc
         return None, {'captcha': outcome}
@@ -535,7 +620,8 @@ def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None, 
     if kind == 'download':
         return _do_download(step, page, framework, run_dir, variables)
     if kind in ('assert', 'wait'):
-        return _assert(step['intent'], step.get('target'), page, framework, variables)
+        return _assert(step['intent'], step.get('target'), page, framework, variables,
+                       should_stop=should_stop, pump=pump)
     raise ReplayError('回放不支持的步骤：%s' % kind)
 
 

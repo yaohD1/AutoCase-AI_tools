@@ -4,6 +4,7 @@
 共同点是都要真的起进程，所以慢一点是正常的。
 """
 import json
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -31,6 +32,24 @@ Library    String
 
 另一个用例
     Log    不该被选中
+"""
+
+# 关键字体用用例：行号是手数的，测试里按真实行号断言（改这段要跟着改断言）。
+KEYWORD_CASE = """*** Test Cases ***
+目标用例
+    查询终端导入日志    admin
+
+*** Keywords ***
+查询终端导入日志
+    [Arguments]    ${name}
+    Wait Until Element Is Visible    ${搜索框}    5s
+    Click Element    ${搜索框}
+    Input Text    ${搜索框}    ${name}
+    Click Element    ${查询按钮}
+
+导出资产
+    ${file}=    Download File    ${导出按钮}
+    Sleep    3
 """
 
 
@@ -209,6 +228,129 @@ class FileProtocolTest(unittest.TestCase):
         self.assertEqual(dbg.state()['breaks'], [2, 4])
 
 
+class ParseRobotKeywordsTest(unittest.TestCase):
+    """关键字体解析：调试时「进到第几行」全靠这张表，行号错一步高亮就偏。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-kw-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _write(self, text, name='case.robot'):
+        path = self.dir / name
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def test_body_and_call_lines(self):
+        path = self._write(KEYWORD_CASE)
+        defs = rundebug.parse_robot_keywords(path)
+        item = defs['查询终端导入日志']
+        self.assertEqual(item['lineno'], 6)
+        self.assertEqual(item['end'], 11)
+        # [Arguments] 是设置项，不是调用；续行也不算。
+        self.assertEqual([call['lineno'] for call in item['calls']], [8, 9, 10, 11])
+        self.assertEqual(item['calls'][0]['name'], 'Wait Until Element Is Visible')
+        # 显示用的正文要完整，含 [Arguments]。
+        self.assertEqual(item['lines'][0]['lineno'], 7)
+
+    def test_assignment_cell_stripped(self):
+        path = self._write(KEYWORD_CASE)
+        defs = rundebug.parse_robot_keywords(path)
+        self.assertEqual(defs['导出资产']['calls'][0]['name'], 'Download File')
+
+    def test_missing_section_is_empty(self):
+        """没有 *** Keywords *** 时返回空表，不能抛错——库关键字用例本来就没有。"""
+        path = self._write(ROBOT_CASE)
+        self.assertEqual(rundebug.parse_robot_keywords(path), {})
+
+    def test_drift_between_step_and_keyword_names_is_visible(self):
+        """用例正文调用名和定义名对不上（拼错、改名）时，那张表里就没有它。"""
+        path = self._write(KEYWORD_CASE)
+        defs = rundebug.parse_robot_keywords(path)
+        self.assertNotIn('queryterminal', defs)
+
+
+class ListenerFrameTest(unittest.TestCase):
+    """listener 的调用栈上报：不真跑 robot，直接喂回调，验证行号落到哪一行。
+
+    这块最容易错的地方不是「找不到」，而是「找错了还给一个看着精确的行号」，
+    所以每一档回落都要单独断言。
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-frame-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = self.dir / 'case.robot'
+        self.path.write_text(KEYWORD_CASE, encoding='utf-8')
+        (self.dir / 'keywords.json').write_text(
+            json.dumps(rundebug.parse_robot_keywords(self.path), ensure_ascii=False),
+            encoding='utf-8')
+        (self.dir / 'state.json').write_text(json.dumps({
+            'status': 'running', 'index': 0, 'total': 1, 'current': None,
+            'steps': [{'no': 1, 'name': '查询终端导入日志', 'lineno': 3,
+                       'status': 'pending', 'ms': None, 'error': None}],
+            'error': None,
+        }, ensure_ascii=False), encoding='utf-8')
+        # rev 比 listener 的 seen_rev(0) 大 + mode=run：闸门第一次就读到放行，不会阻塞。
+        (self.dir / 'control.json').write_text(
+            json.dumps({'mode': 'run', 'rev': 5, 'stop': False, 'breaks': []}),
+            encoding='utf-8')
+        os.environ['AUTOCASE_DEBUG_DIR'] = str(self.dir)
+        self.addCleanup(os.environ.pop, 'AUTOCASE_DEBUG_DIR', None)
+
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_test', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.listener = module.RfDebugListener()
+
+    def _frame(self):
+        with open(self.dir / 'state.json', encoding='utf-8') as fh:
+            return json.load(fh).get('frame')
+
+    def test_inner_call_maps_to_keyword_body_line(self):
+        self.listener.start_keyword('查询终端导入日志', {'type': 'Keyword'})
+        self.listener.start_keyword('Click Element', {'type': 'Keyword'})
+        frame = self._frame()
+        self.assertEqual(frame['lineno'], 9, '该落在关键字体里的 Click Element 那一行')
+        self.assertEqual(frame['kw'], '查询终端导入日志')
+        self.assertEqual((frame['kw_start'], frame['kw_end']), (6, 11))
+        self.assertEqual(frame['path'], ['查询终端导入日志', 'Click Element'])
+
+    def test_cursor_moves_forward_between_calls(self):
+        self.listener.start_keyword('查询终端导入日志', {'type': 'Keyword'})
+        self.listener.start_keyword('Click Element', {'type': 'Keyword'})
+        self.listener.end_keyword('Click Element', {'type': 'Keyword', 'status': 'PASS'})
+        self.listener.start_keyword('Input Text', {'type': 'Keyword'})
+        self.assertEqual(self._frame()['lineno'], 10)
+
+    def test_library_keyword_inside_keeps_call_line(self):
+        """库关键字内部没有源码：高亮停在「调用它的那一行」，不能瞎猜。"""
+        self.listener.start_keyword('查询终端导入日志', {'type': 'Keyword'})
+        self.listener.start_keyword('Wait Until Element Is Visible', {'type': 'Keyword'})
+        self.assertEqual(self._frame()['lineno'], 8)
+        self.listener.start_keyword('Assert Table Row', {'type': 'Keyword'})
+        frame = self._frame()
+        self.assertEqual(frame['lineno'], 8, '父层是库关键字时沿用父层那一行')
+        self.assertEqual(frame['path'][-1], 'Assert Table Row')
+
+    def test_successful_step_clears_frame(self):
+        """一步成功结束要清掉 frame：留着会让界面停在上一行，看着像还没跑完。"""
+        self.listener.start_keyword('查询终端导入日志', {'type': 'Keyword'})
+        self.listener.start_keyword('Click Element', {'type': 'Keyword'})
+        self.listener.end_keyword('Click Element', {'type': 'Keyword', 'status': 'PASS'})
+        self.listener.end_keyword('查询终端导入日志',
+                                  {'type': 'Keyword', 'status': 'PASS', 'elapsedtime': 120})
+        self.assertIsNone(self._frame())
+
+    def test_structure_keyword_does_not_update_frame(self):
+        """FOR / IF 只占栈位，不参与高亮——它们不是调用行。"""
+        self.listener.start_keyword('查询终端导入日志', {'type': 'Keyword'})
+        self.listener.start_keyword('FOR', {'type': 'FOR'})
+        self.listener.start_keyword('Click Element', {'type': 'Keyword'})
+        self.assertEqual(self._frame()['lineno'], 9, '循环体里的调用仍然要对到真实行')
+        self.assertEqual(self._frame()['path'][-1], 'Click Element')
+
+
 @unittest.skipUnless(RF_PYTHON, '没有可用的 robot 解释器，跳过真跑用例')
 class LiveRunTest(unittest.TestCase):
     """真起 robot 子进程：验证「启动即暂停 / 单步 / 失败停住」这三件核心行为。"""
@@ -332,5 +474,72 @@ class LiveRunTest(unittest.TestCase):
                          '运行中设的断点没生效：listener 把 breaks 缓存住了')
 
 
+KEYWORD_LIVE_CASE = """*** Settings ***
+Library    BuiltIn
+
+*** Test Cases ***
+进入关键字
+    两步走
+
+*** Keywords ***
+两步走
+    Log    甲
+    Sleep    500ms
+    Log    乙
+"""
+
+
+@unittest.skipUnless(RF_PYTHON, '没有可用的 robot 解释器，跳过真跑用例')
+class LiveKeywordFrameTest(unittest.TestCase):
+    """真跑一遍带用户关键字的用例：验证 listener 确实能收到内层事件并落到行号。
+
+    这条不能只靠单元测试——`attrs['type']` 的真实取值、内层事件到底会不会上报，
+    都是 Robot 版本相关的行为，喂假 attrs 验不出来。
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-live-kw-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'case.robot').write_text(KEYWORD_LIVE_CASE, encoding='utf-8')
+        self.dbg = rundebug.DebugRun('t-live-kw', self.dir,
+                                     {'file': 'case.robot', 'title': '进入关键字'},
+                                     self.dir / 'run').prepare(mode='pause')
+        env = dict(os.environ)
+        env.update(self.dbg.env())
+        self.proc = subprocess.Popen(
+            [RF_PYTHON, '-m', 'robot', '--listener', self.dbg.listener_path(),
+             '--outputdir', str(self.dir / 'out'), '--output', 'output.xml',
+             '--log', 'NONE', '--report', 'NONE',
+             '--test', '进入关键字', str(self.dir / 'case.robot')],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self._kill)
+
+    def _kill(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(10)
+
+    def test_frame_tracks_inner_line(self):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and self.dbg.state()['status'] != 'paused':
+            time.sleep(0.05)
+        self.dbg.control('continue')
+        seen = []
+        while time.monotonic() < deadline:
+            state = self.dbg.state()
+            if state['frame']:
+                seen.append(state['frame'])
+            if state['status'] in ('done', 'stopped'):
+                break
+            time.sleep(0.03)
+        self.assertTrue(seen, '一次内层 frame 都没上报：listener 没收到关键字体内部的事件')
+        # `Sleep` 在关键字体第 11 行，执行到它时下半栏必须指到这一行。
+        self.assertIn(11, {item['lineno'] for item in seen}, seen)
+        self.assertEqual('两步走', seen[0]['kw'])
+        self.assertIn('Sleep', seen[0]['path'])
+        self.assertIsNotNone(self.proc.wait(20), '用例跑完进程应该正常退出')
+
+
 if __name__ == '__main__':
     unittest.main()
+

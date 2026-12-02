@@ -95,6 +95,26 @@
           </div>
           <div v-if="codeError" class="rd-code-error">{{ codeError }}</div>
         </div>
+
+        <!-- 当前关键字：上半栏是用例正文，位置不动；这里单独显示「正在执行的关键字体」。
+             上下分栏而不是整份源码来回滚，是因为关键字定义通常在文件后半段，
+             跳过去再跳回来会让人丢掉「现在在流程的哪一步」。 -->
+        <section v-if="frameLines.length" class="rd-kw">
+          <div class="rd-kw-head">
+            <span class="rd-kw-badge">关键字内</span>
+            <span class="rd-kw-path" :title="framePath">{{ framePath }}</span>
+            <span class="rd-kw-pos">{{ frame && frame.lineno ? `第 ${frame.lineno} 行` : '行号未定位' }}</span>
+          </div>
+          <div ref="kwEl" class="rd-kw-body">
+            <div v-for="line in frameLines" :key="line.no"
+                 :class="['rd-line', { current: frame && frame.lineno === line.no }]"
+                 :data-kw-line="line.no">
+              <span class="rd-gutter is-blank"></span>
+              <span class="rd-ln">{{ line.no }}</span>
+              <span class="rd-src">{{ line.text }}</span>
+            </div>
+          </div>
+        </section>
       </section>
     </div>
   </div>
@@ -111,13 +131,14 @@ const router = useRouter()
 
 const EMPTY = { status: 'starting', steps: [], index: 0, total: 0, current: null,
                 error: null, drift: [], browser: null, file: '', test: '', mode: 'pause',
-                breaks: [] }
+                breaks: [], frame: null }
 const state = ref({ ...EMPTY })
 const codeLines = ref([])
 const codeError = ref('')
 const restarting = ref(false)
 const listEl = ref(null)
 const codeEl = ref(null)
+const kwEl = ref(null)
 // 断点：步骤号集合。前端是唯一真相，每次增删都把完整列表推给后端，
 // 不做增量——连点两下时增量容易丢事件，而断点是用户能直接看见的东西。
 const breaks = ref(new Set())
@@ -150,6 +171,17 @@ const currentStep = computed(() => {
   const no = state.value.current
   if (!no) return null
   return (state.value.steps || []).find(item => item.no === no) || null
+})
+
+// 关键字体内部的执行位置。后端给的是「哪一行 + 这个关键字在源码里的起止行」，
+// 正文直接从这个已经加载好的 codeLines 里切，不用再发一份源码上来。
+const frame = computed(() => state.value.frame || null)
+const framePath = computed(() => (frame.value?.path || []).join(' › '))
+const frameLines = computed(() => {
+  const info = frame.value
+  if (!info || !info.kw_start) return []
+  // kw_end 是闭区间的行号，slice 的结束下标正好等于它。
+  return codeLines.value.slice(info.kw_start - 1, info.kw_end)
 })
 
 // 一步一行，所以行号能直接反查步骤。源码解析失败时这个表是空的，
@@ -344,7 +376,18 @@ function scrollToCurrent() {
   })
 }
 
+function scrollToFrame() {
+  const info = frame.value
+  if (!info || !info.lineno) return
+  nextTick(() => {
+    const line = kwEl.value?.querySelector(`[data-kw-line="${info.lineno}"]`)
+    if (line && line.scrollIntoView) line.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  })
+}
+
 watch(() => state.value.current, scrollToCurrent)
+// 关键字切了要重画下半栏（内容整体换了），同一关键字内只是行号变化时滚动跟随。
+watch(() => frame.value && `${frame.value.kw}:${frame.value.lineno}`, scrollToFrame)
 watch(() => state.value.file, () => loadCode())
 
 onMounted(async () => {
@@ -521,6 +564,52 @@ onBeforeUnmount(() => {
 .rd-code-pos { margin-left: auto; flex: none; font-variant-numeric: tabular-nums; }
 
 .rd-code-body { flex: 1; overflow: auto; padding: 6px 0 40px; background: var(--bg-page); }
+
+/* 下半栏：当前关键字的正文。和上面共用同一套 .rd-line 样式，
+   只是因为换了容器，行号、缩进、高亮色都能直接对齐。 */
+.rd-kw {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 96px;
+  max-height: 46%;
+  border-top: 1px solid var(--line-soft);
+  background: var(--bg-card);
+}
+.rd-kw-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 30px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12px;
+  color: var(--muted);
+}
+.rd-kw-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.rd-kw-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+.rd-kw-pos { flex: none; font-variant-numeric: tabular-nums; }
+.rd-kw-body { flex: 1; overflow: auto; padding: 4px 0 8px; background: var(--bg-page); }
+/* 关键字体里的「当前行」比顶层那行更亮一档：它是唯一的执行位置，
+   而上面那行只是「调用了这个关键字」，两者要能一眼分开。 */
+.rd-kw-body .rd-line.current { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+.rd-kw-body .rd-line.current .rd-src { color: var(--ink); font-weight: 500; }
 
 .rd-line {
   display: flex;

@@ -89,10 +89,14 @@ def start_recording():
     # 不能用前端那份——public_step 把 spec 剥掉了，灌回来回放和生成都会缺定位。
     # 前端在「已经有步骤」时会先问一句：继续就带 keep_steps，覆盖重来就不带。
     restore = None
+    restore_groups = None
     if body.get('keep_steps'):
         current = RecordingSession.current()
         if current is not None and current.status not in ('starting', 'recording'):
             restore = current.ir()
+            # 组名单独存在会话的 _groups 里，步骤上只有一个 gid。
+            # 不一起带过去的话，续录进来每一段都查不到名字，一律显示成「分组」。
+            restore_groups = current.groups_snapshot()
     # 统一并排：iframe 嵌入已下线，不再探测目标站能不能嵌。
     # 「能嵌的站」和「不能嵌的站」不该有两种录法；被测页面永远是独立顶层窗口，
     # 可以最大化、拖到副屏，DevTools / 弹窗 / 上传也都按正常页面走。
@@ -120,6 +124,7 @@ def start_recording():
             # 主窗口当前的深浅色：录制窗口是独立 profile，只能按地址带过去。
             theme=(body.get('theme') or '').strip().lower() or None,
             restore_steps=restore,
+            restore_groups=restore_groups,
         )
     except RecordingBusy as exc:
         return _error(str(exc), 409)
@@ -887,6 +892,8 @@ def add_recording_slider():
             'selector': body.get('selector'),
             'attempts': body.get('attempts'),
             'timeout': body.get('timeout'),
+            # 这一步专用的视觉模型。漏传的话前端选了也存不进去，等于白选。
+            'model': body.get('model'),
         }, after_no=after_no)), 200
     except (RecordingError, TypeError, ValueError) as exc:
         return _error(str(exc), 400)
@@ -914,6 +921,7 @@ def add_recording_captcha():
             'length': body.get('length'),
             'attempts': body.get('attempts'),
             'timeout': body.get('timeout'),
+            'model': body.get('model'),
         }, after_no=after_no)), 200
     except (RecordingError, TypeError, ValueError) as exc:
         return _error(str(exc), 400)
@@ -1854,3 +1862,27 @@ def move_recording_step(no):
     if direction not in ('up', 'down'):
         return _error('direction 只能是 up 或 down', 400)
     return _mutate(lambda session: session.move_step(no, direction))
+
+
+@recording_bp.route('/automation/recording/replay/start', methods=['POST'])
+def start_recording_replay():
+    """就地回放：在**录制用的这个浏览器**里把步骤跑一遍，失败停在原地不关窗口。
+
+    和 /debug/replay 那条路（另起浏览器、抓帧、出报告）是两回事：
+    这边要的是「跑挂了就地改、改完接着验」，所以复用现场，不新开窗口。
+
+    fresh=true 从第 1 步开始；给 from_no 表示从这一步接着跑（改完定位复验用）。
+    """
+    body = request.get_json(silent=True) or {}
+    from_no = body.get('from_no')
+    try:
+        from_no = int(from_no) if from_no is not None else None
+    except (TypeError, ValueError):
+        return _error('from_no 必须是步骤编号', 400)
+    fresh = bool(body.get('fresh'))
+    return _mutate(lambda session: session.start_replay(from_no=from_no, fresh=fresh))
+
+
+@recording_bp.route('/automation/recording/replay/stop', methods=['POST'])
+def stop_recording_replay():
+    return _mutate(lambda session: session.stop_replay())

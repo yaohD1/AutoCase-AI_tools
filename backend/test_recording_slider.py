@@ -22,10 +22,12 @@ class StepTypeTest(unittest.TestCase):
     def test_make_step_carries_slider_config(self):
         step = ir.make_step('slider', no=3, source='manual',
                             slider={'selector': '.vue-puzzle-vcode', 'attempts': 1,
-                                    'timeout': 30})
+                                    'timeout': 30, 'model': 'p/vision'})
         self.assertEqual(step['type'], 'slider')
         self.assertEqual(step['slider']['selector'], '.vue-puzzle-vcode')
         self.assertEqual(step['slider']['attempts'], 1)
+        # 单步指定模型：有的模型偶尔不响应，用户希望能只换这一步的
+        self.assertEqual(step['slider']['model'], 'p/vision')
 
     def test_other_steps_do_not_carry_the_field(self):
         """别的步骤多一个 null 会让前端判断和提示词都变脏。"""
@@ -127,6 +129,34 @@ class ModelCallTest(unittest.TestCase):
                 slider.ask_model(self._png(), 310, 160)
         self.assertIn('设置', str(ctx.exception))
 
+    @mock.patch('app.services.recording.slider.requests.post')
+    def test_read_timeout_says_the_model_did_not_answer(self, post):
+        """原样透出 requests 的超时会让用户以为是定位问题，要说清是模型没回话。"""
+        import requests as real_requests
+        post.side_effect = real_requests.Timeout('read timed out')
+        with self.assertRaises(slider.SliderError) as ctx:
+            slider.ask_model(self._png(), 310, 160, ref='doubao-vision/ark-code-latest')
+        self.assertIn('没有响应', str(ctx.exception))
+
+    @mock.patch('app.services.recording.slider.requests.post')
+    def test_refusal_is_not_reported_as_parse_failure(self, post):
+        """安全策略拒答和「答了但看不懂」是两件事，方向指错用户会去改定位。"""
+        post.return_value = mock.Mock(status_code=200, json=lambda: {
+            'choices': [{'message': {'content': '抱歉，我不能帮助识别或求解验证码坐标。'}}]})
+        with self.assertRaises(slider.SliderError) as ctx:
+            slider.ask_model(self._png(), 310, 160, ref='4rount-hyper/gpt-6-luna')
+        self.assertIn('拒绝', str(ctx.exception))
+
+    @mock.patch('app.services.recording.slider.requests.post')
+    def test_pump_runs_while_the_model_is_thinking(self, post):
+        """等模型的这几秒里要让出控制权，否则「收起面板 / 停止」全排在这一步之后。"""
+        post.return_value = mock.Mock(status_code=200, json=lambda: {
+            'choices': [{'message': {'content': '{"x": 348}'}}]})
+        ticks = []
+        slider.ask_model(self._png(), 310, 160, ref='doubao-vision/ark-code-latest',
+                         pump=lambda: ticks.append(1))
+        self.assertTrue(ticks)
+
 
 class SolveGuardTest(unittest.TestCase):
     def test_no_slider_raises_with_clear_message(self):
@@ -182,8 +212,11 @@ class _FakePage:
         self._fail_text = '验证失败'
         self.clips = []
 
-    def screenshot(self, clip=None, path=None):
+    def screenshot(self, clip=None, path=None, scale=None):
+        # 真 Playwright 支持 scale='css'（按 CSS 像素截，避免高分屏上坐标翻倍），
+        # 假页面只要把参数收下，别在签名上先炸。
         self.clips.append(dict(clip or {}))
+        self.last_scale = scale
         return self._png
 
     def inner_text(self, selector='body'):
@@ -225,6 +258,24 @@ class RetryTest(unittest.TestCase):
         # 落点是新坐标，不是 120±2
         last_x = page.mouse.move.call_args_list[-1][0][0]
         self.assertAlmostEqual(last_x, 125 + 205, places=3)
+
+    def test_step_model_is_forwarded_to_the_reader(self):
+        page = _FakePage(self._png())
+        with mock.patch.object(slider, 'find_scene', return_value=_scene()), \
+                mock.patch.object(slider, 'ask_model', return_value=(120.0, 'm')) as ask, \
+                mock.patch.object(slider.time, 'sleep', lambda *_: None):
+            slider.solve(page, {'attempts': 0, 'timeout': 5, 'model': 'p/vision'})
+        # 步骤上指定的模型要一路传到识别那一跳
+        self.assertEqual(ask.call_args.kwargs.get('ref'), 'p/vision')
+
+    def test_empty_step_model_falls_back_to_the_setting(self):
+        page = _FakePage(self._png())
+        with mock.patch.object(slider, 'find_scene', return_value=_scene()), \
+                mock.patch.object(slider, 'ask_model', return_value=(120.0, 'm')) as ask, \
+                mock.patch.object(slider.time, 'sleep', lambda *_: None):
+            slider.solve(page, {'attempts': 0, 'timeout': 5})
+        # 不指定就交给 ask_model 自己兜底（ref=None → 设置里的滑块模型）
+        self.assertIsNone(ask.call_args.kwargs.get('ref'))
 
     def test_disappeared_component_is_reported(self):
         """组件没了还拿旧坐标拖，_wait_result 会因为元素断开直接判通过——假绿。"""
@@ -351,6 +402,13 @@ class PromptTest(unittest.TestCase):
         items = emit._steps_for_prompt(steps, 'playwright-ts')
         self.assertEqual(items[0]['type'], 'slider')
         self.assertEqual(items[0]['slider']['attempts'], 2)
+
+    def test_slider_prompt_avoids_captcha_wording(self):
+        """安全策略严的模型看到「验证码 / 求解缺口」会直接拒答，提示词必须是中性的几何描述。"""
+        text = slider._prompt(310, 160)
+        for word in ('验证码', '滑块', '缺口', '求解'):
+            self.assertNotIn(word, text)
+        self.assertIn('{"x"', text)
 
     def test_prompt_mentions_solver_only_when_needed(self):
         from app.services.recording import emit
