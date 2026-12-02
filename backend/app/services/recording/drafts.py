@@ -12,6 +12,8 @@ from datetime import datetime
 
 from app.models import db
 from app.models.recording_draft import RecordingDraft
+# 动作定义的上限跟动作库共用一份：草稿里带的局部动作不该比动作库还多。
+from app.services.recording.actions import MAX_ACTIONS
 
 MAX_TITLE = 200
 # 一份草稿最多存这么多步：再多就不是「没录完」，而是该直接生成脚本了；
@@ -39,6 +41,16 @@ def _lean_steps(steps):
         item = dict(step)
         if 'target' in item:
             item['target'] = _lean_target(item['target'])
+        out.append(item)
+    return out
+
+
+def _lean_actions(actions):
+    """局部动作进存档前同样瘦身：子步骤里的截图比步骤本身还容易把草稿撑大。"""
+    out = []
+    for action in (actions or [])[:MAX_ACTIONS]:
+        item = dict(action)
+        item['steps'] = _lean_steps(action.get('steps') or [])
         out.append(item)
     return out
 
@@ -79,6 +91,29 @@ def save(session, config=None, title=None):
     read_teardown = getattr(session, 'teardown_definition', None)
     teardown = read_teardown() if callable(read_teardown) else None
     draft.teardown_json = json.dumps(teardown, ensure_ascii=False) if teardown else None
+    # 「只收拢步骤、没进动作库」的那批动作。它们不在 .autocase/actions.json 里，
+    # 不跟着存档走，续录后这些调用就是一片「动作已删除」。
+    read_local = getattr(session, 'local_actions', None)
+    local_actions = read_local() if callable(read_local) else []
+    draft.local_actions_json = (json.dumps(_lean_actions(local_actions), ensure_ascii=False)
+                                if local_actions else None)
+    # 分组只存 id + 名字：成员是「连续几步 group 相同」，随 steps_json 里的 group 字段走，
+    # 单独存一份步骤列表反而会出现两边对不上。
+    groups = snapshot.get('groups') or []
+    # 名字兜底：某条会话如果没能把组名恢复回来（比如进程跑的还是旧代码），快照里的
+    # name 就是空串；这时沿用这份存档里已有的同名 id，别让用户起的名字被一次保存抹掉。
+    known = {}
+    try:
+        for item in (draft.groups() or []):
+            if item.get('id') and item.get('name'):
+                known[item['id']] = item['name']
+    except (ValueError, TypeError):
+        known = {}
+    draft.groups_json = (json.dumps([{'id': g['id'],
+                                      'name': g.get('name') or known.get(g['id']) or '',
+                                      'desc': g.get('desc') or ''}
+                                     for g in groups], ensure_ascii=False)
+                         if groups else None)
     # 可引用元素（拾取入库的）跟着走：续录后断言还能引用到它们。同样剥掉大字段。
     picks = snapshot.get('picks') or []
     draft.picks_json = json.dumps(
@@ -111,6 +146,19 @@ def steps_of(draft):
 def teardown_of(draft):
     """存档里的后置处理定义；没有就是 None。"""
     return draft.teardown()
+
+
+def local_actions_of(draft):
+    """存档里的局部动作定义（不进动作库的那批）。老存档没有这一列，返回空列表。"""
+    read = getattr(draft, 'local_actions', None)
+    return read() if callable(read) else []
+
+
+def groups_of(draft):
+    """存档里的分组名。老存档没有这一列，返回空列表（步骤也就没有 group 标记）。"""
+    read = getattr(draft, 'groups', None)
+    return read() if callable(read) else []
+
 
 def touch(draft):
     """续录时把「最近使用」顶上去，列表按它排序。"""

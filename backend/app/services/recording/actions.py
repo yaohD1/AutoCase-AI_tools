@@ -137,7 +137,8 @@ def _tied_range(steps, start, end):
     return start, end
 
 
-def group(steps, nos, name, desc='', params=None, action_id=None, min_steps=2):
+def group(steps, nos, name, desc='', params=None, action_id=None, min_steps=2,
+          local=False):
     """把连续的若干步替换成一个 call 步骤。返回 (新 steps, 动作定义)。
 
     params 每项 `{step, key, label, field}`，step 是原步骤号；为空表示不参数化，
@@ -145,6 +146,10 @@ def group(steps, nos, name, desc='', params=None, action_id=None, min_steps=2):
 
     min_steps 默认 2：封装动作至少要两步，一步的「动作」没有复用价值，直接留在
     流程里更清楚。后置处理传 1 —— 只用来收尾的「退出登录」常常就一步。
+
+    local=True 表示「只为了收拢步骤」，动作定义只活在这次会话里，不写进动作库。
+    界面、解封、回放、生成全都照常（生成仍然抽成函数），区别只有一个：
+    下次录制看不到它。存档时会把它带进草稿，续录能还原。
     """
     if not isinstance(nos, (list, tuple)) or len(nos) < min_steps:
         raise ActionError('至少要选%s步才能封装' % ('两' if min_steps > 1 else '一'))
@@ -221,6 +226,10 @@ def group(steps, nos, name, desc='', params=None, action_id=None, min_steps=2):
         'params': [{k: v for k, v in p.items() if k != 'value'} for p in normalized],
         'steps': block,
     }
+    # 局部动作打一个标记，落盘时靠它排除。用标记而不是「另存一份列表」：
+    # 解封、改名、删调用这些逻辑全都按 id 在 _actions 里找，分两处存会让它们各查一半。
+    if local:
+        action['local'] = True
     call = {
         'no': steps[start].get('no') or start + 1,
         'type': 'call',
@@ -610,7 +619,10 @@ def save(workspace, actions):
         return None
     payload = {
         'version': LIBRARY_VERSION,
-        'actions': [clean(a) for a in list(actions.values())[:MAX_ACTIONS]],
+        # 写进动作库的一律不带 local 标记：这个标记的意思是「不要写进动作库」。
+        # 调用方已经过滤过一次，这里再剥一遍，免得哪天多了个入口把局部动作写脏。
+        'actions': [{k: v for k, v in clean(a).items() if k != 'local'}
+                    for a in list(actions.values())[:MAX_ACTIONS]],
     }
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

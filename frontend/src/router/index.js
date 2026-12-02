@@ -1,15 +1,20 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import Upload from '../views/Upload.vue'
-import CaseList from '../views/CaseList.vue'
-import ModuleList from '../views/ModuleList.vue'
-import Settings from '../views/Settings.vue'
-import Scripts from '../views/Scripts.vue'
-import AutomationGenerationDetail from '../views/AutomationGenerationDetail.vue'
-import AutomationRecords from '../views/AutomationRecords.vue'
-import Recording from '../views/Recording.vue'
-import ReplayDebug from '../views/ReplayDebug.vue'
-import RecordingRecords from '../views/RecordingRecords.vue'
-import TestRuns from '../views/TestRuns.vue'
+// 路由级懒加载。之前这 12 个视图全是静态 import：面板窗口只要 /recording 一个页面，
+// 却要先把 Upload / CaseList / Settings 等全部下载解析一遍，加上 10k 行的 Recording.vue
+// 一起压在首屏 —— 实测挂载后有一个 1.1s 的长任务，启动幕的描边动画就卡在那一帧。
+// 拆开之后每个窗口只解析自己那一页，面板首屏的长任务降到 100ms 级。
+const Upload = () => import('../views/Upload.vue')
+const CaseList = () => import('../views/CaseList.vue')
+const ModuleList = () => import('../views/ModuleList.vue')
+const Settings = () => import('../views/Settings.vue')
+const Scripts = () => import('../views/Scripts.vue')
+const AutomationGenerationDetail = () => import('../views/AutomationGenerationDetail.vue')
+const AutomationRecords = () => import('../views/AutomationRecords.vue')
+const Recording = () => import('../views/Recording.vue')
+const ReplayDebug = () => import('../views/ReplayDebug.vue')
+const RecordingRecords = () => import('../views/RecordingRecords.vue')
+const TestRuns = () => import('../views/TestRuns.vue')
+const RunDebug = () => import('../views/RunDebug.vue')
 
 const routes = [
   {
@@ -66,6 +71,11 @@ const routes = [
     path: '/recording/runs',
     name: 'TestRuns',
     component: TestRuns
+  },
+  {
+    path: '/testrun/debug',
+    name: 'RunDebug',
+    component: RunDebug
   },
   // 未知路径回首页。没有这一条时，地址打错只留下一条顶栏和空白内容区，
   // 看起来像整站挂了；改成跳首页，至少还能继续用。

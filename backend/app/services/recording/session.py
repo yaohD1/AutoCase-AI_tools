@@ -183,6 +183,7 @@ def _candidate_rows(candidates, info, framework):
         'desc': candidate.get('desc'),
         'count': candidate.get('count'),
         'relation': candidate.get('relation'),
+        'volatile': bool(candidate.get('volatile')),
         'adopted': candidate.get('desc') == adopted,
     } for candidate in pool_for(framework, candidates)]
 
@@ -429,7 +430,7 @@ EDITABLE_FIELDS = {
     'slider': ('selector', 'attempts', 'timeout'),
     # 提取变量是纯读操作：改取法、改第几个数字、改变量名都不碰页面，停止录制后也能改。
     # 换元素走统一的 target_alias。
-    'capture': ('mode', 'nth', 'var'),
+    'capture': ('mode', 'nth', 'var', 'target_alias'),
     'captcha': ('selector', 'input_selector', 'charset', 'length', 'attempts', 'timeout'),
     # 导入：换文件（path 由前端传资产相对路径），换控件（target_alias）。
     # 下载：换校验条件，换触发按钮。
@@ -534,6 +535,14 @@ class RecordingBusy(RecordingError):
     """已有一个正在进行的录制。"""
 
 
+def _group_seq_of(gid):
+    """从 g7 这种 id 里取序号，恢复存档时用来接着往下发号。"""
+    text = str(gid or '')
+    if text.startswith('g') and text[1:].isdigit():
+        return int(text[1:])
+    return 0
+
+
 class RecordingSession(object):
     _current = None
     _current_lock = threading.Lock()
@@ -542,7 +551,8 @@ class RecordingSession(object):
                  panel_ratio=0.45, hud_panel=False, embed_url=None,
                  ask_daemon=None, ask_model=None, ask_config=None, workspace=None,
                  framework=None, panel_float=False, panel_width=520,
-                 restore_steps=None, draft_id=None, theme=None, restore_teardown=None):
+                 restore_steps=None, draft_id=None, theme=None, restore_teardown=None,
+                 restore_actions=None, restore_groups=None):
         self.id = uuid.uuid4().hex
         self.base_url = base_url
         # 这次录制要按哪个框架生成。以前它只活在前端 state 和面板 URL 里，后端每次请求
@@ -623,6 +633,9 @@ class RecordingSession(object):
         self._overlay_frame = None
         self._events = []
         self._steps = []
+        # 就地续录的锚点：录到的下一步落在这个步骤后面，而不是列表末尾。None = 末尾。
+        # 存的是步骤对象本身，不是编号：插入/删除/拖动都会重编号，编号一变锚点就指错。
+        self._insert_after = None
         # 具名动作库：项目级（.autocase/actions.json）+ 本次会话新封装的。
         # 读不出来只是没有可复用的动作，不该让录制起不来。
         try:
@@ -630,6 +643,10 @@ class RecordingSession(object):
         except Exception:  # noqa: BLE001
             self._actions = {}
         self._actions_error = None
+        # 分组：只收拢，不封装。步骤上带 group = 组 id，这里只存名字。
+        # 成员不单独存——「连续几步 group 相同」就是成员，这样永远不会出现「组里有洞」。
+        self._groups = {}
+        self._group_seq = 0
         self._picks = []
         # 回放里 healer 修过的定位。每条都能撤销：改定位是「事后推测」，
         # 推错的代价是脚本静默点错，必须留一条退路。
@@ -643,7 +660,7 @@ class RecordingSession(object):
         # 后置处理：{'action': <动作 id>, 'args': {...}}，指向动作库里一个具名动作。
         # 它不在 _steps 里，所以不参与编号、拖拽和定位复核；只在生成和回放时被追加。
         self._teardown = None
-        self._restore(restore_steps or [], restore_teardown)
+        self._restore(restore_steps or [], restore_teardown, restore_actions, restore_groups)
         self._wired = set()
         self._last_url = {}
         # frame id → 当前 document 的身份（performance.timeOrigin）。同一个 document
@@ -692,7 +709,8 @@ class RecordingSession(object):
                   panel_ratio=0.45, hud_panel=False, embed_url=None,
                   ask_daemon=None, ask_model=None, ask_config=None, workspace=None,
                   framework=None, panel_float=False, panel_width=520,
-                  restore_steps=None, draft_id=None, theme=None, restore_teardown=None):
+                  restore_steps=None, draft_id=None, theme=None, restore_teardown=None,
+                  restore_actions=None, restore_groups=None):
         with cls._current_lock:
             current = cls._current
             if current is not None and current.status in ('starting', 'recording'):
@@ -706,7 +724,10 @@ class RecordingSession(object):
                       workspace=workspace, framework=framework,
                       panel_float=panel_float, panel_width=panel_width,
                       restore_steps=restore_steps, draft_id=draft_id, theme=theme,
-                      restore_teardown=restore_teardown)
+                      restore_teardown=restore_teardown,
+                      # 这两个漏传过一次：步骤恢复了，但步骤上只有组 id、名字在 groups 里，
+                      # 结果续录进来每一段都叫「分组」；只收拢的动作也变成「动作已删除」。
+                      restore_actions=restore_actions, restore_groups=restore_groups)
         with cls._current_lock:
             cls._current = session
         session._thread.start()
@@ -800,12 +821,14 @@ class RecordingSession(object):
         """
         return self._call('describe_table', target=target)
 
-    def highlight(self, no, index=None, framework='playwright-ts'):
+    def highlight(self, no, index=None, framework='playwright-ts', desc=None):
         """把这一步会用的定位所匹配到的元素全部框出来，index 指向的那个实心高亮。
 
         只在浏览器还开着时可用；关掉之后没有页面可画，返回 ok=False。
+
+        `desc` 指定「框这一条候选」（定位详情里展开序号时用），不传就是「当前采用的那条」。
         """
-        return self._call('highlight', no=no, index=index, framework=framework)
+        return self._call('highlight', no=no, index=index, framework=framework, desc=desc)
 
     def locate(self, no, framework='playwright-ts'):
         """这一步「生成时到底用哪条定位」，以及它此刻在当前页面上还在不在、唯不唯一。
@@ -817,13 +840,21 @@ class RecordingSession(object):
     def clear_highlight(self):
         return self._call('clear_highlight')
 
-    def set_chosen(self, no, desc, index):
+    def set_chosen(self, no, desc, index=None):
         """用户看过框之后明确指定「就是这个（第 index 个匹配）」。
 
         必须连 desc 一起存：index 是**某一条候选**的匹配顺序，换一条候选就不是同一个
         元素了（不同选择器的匹配顺序不一定相同）。生成时据此走用户选的那条。
+
+        index 可以不传：这时候用户选的是「这条候选」本身（它本来就唯一命中），
+        没有「第几个」可言。
         """
-        return self._call('set_chosen', no=no, desc=desc, index=index, timeout=COMMAND_TIMEOUT)
+        return self._call('set_chosen', no=no, desc=desc, index=index,
+                          timeout=COMMAND_TIMEOUT)
+
+    def clear_chosen(self, no):
+        """清掉手动指定，回到自动挑选。"""
+        return self._call('clear_chosen', no=no, timeout=COMMAND_TIMEOUT)
 
     def set_degraded(self, no):
         """用户明确「这一步允许降级」：不再追问，生成时按最窄候选 + 录制时的序号写。
@@ -923,8 +954,14 @@ class RecordingSession(object):
                 'pick': self._pick,
                 # 暂停中：浏览器可用但不记录操作。
                 'paused': self._paused,
+                # 就地续录锚点：非空表示接下来录到的步骤落在这个编号后面。
+                # 前端据此在列表里标出「从这里继续」，也靠它把按钮换成「回到末尾」。
+                'insert_after': self.insert_after,
                 'error': self.error,
                 'steps': steps,
+                # 分组：连续几步一个名字，只影响显示和生成时的函数边界，不是动作。
+                # 名称单独给，步骤上的 group 只是 id（前端按连续段渲染）。
+                'groups': self.groups_snapshot(),
                 'picks': picks,
                 # 具名动作库：前端用它渲染调用卡的名字、动作库抽屉和封装弹窗的参数表。
                 'actions': self.actions_snapshot(),
@@ -1079,7 +1116,7 @@ class RecordingSession(object):
             return ('locator', primary['desc'], id(frame))
         return ('path', snap.get('css') or '', snap.get('tag') or '', id(frame))
 
-    def _restore(self, steps, teardown=None):
+    def _restore(self, steps, teardown=None, local_actions=None, groups=None):
         """把存档的步骤灌回会话（续录）。
 
         存档里没有 `_frame` / `_doc`——那是 Playwright 的页面对象，不能序列化。
@@ -1089,11 +1126,23 @@ class RecordingSession(object):
         别名要预占：`_alias_for` 靠 `_alias_keys` 判重，不预占的话续录的新元素会
         撞上旧别名，生成时两个不同元素叫同一个名字。
         """
-        # 后置处理先恢复：它指向的动作定义要先进库，否则前端拿到的只有 id。
+        # 动作定义要先进库，否则前端拿到的只有 id：
+        # 后置一个，外加「只收拢步骤没入库」的那些局部动作。
         self._restore_teardown(teardown)
+        self._restore_local_actions(local_actions)
         if not steps:
             return
         self._steps = [copy.deepcopy(s) for s in steps]
+        # 组名要在步骤之前灌：_renumber 会顺手做一次 normalize，那时得能查到名字，
+        # 否则空名会当成「这个组不存在」被清掉。
+        for item in (groups or []):
+            gid = (item or {}).get('id')
+            if gid:
+                self._groups[gid] = {
+                    'name': item.get('name') or '分组',
+                    'desc': item.get('desc') or '',
+                }
+                self._group_seq = max(self._group_seq, _group_seq_of(gid))
         self._renumber()
         # 老存档存的是前端视图（ir.public_step），candidates 里的定位 spec 被剥掉了：
         # 续录后生成任务书会直接 KeyError('spec')，回放也会在 chosen['spec'] 上崩。
@@ -1158,9 +1207,67 @@ class RecordingSession(object):
                 'calls': len(actions_mod.calls_of(steps, action['id'])),
                 # 这个动作是不是正被当成后置用。被占用时不能删，界面上也要标一下。
                 'used_as': 'teardown' if action['id'] == teardown_id else None,
+                # 只收拢步骤、没进动作库的动作。界面上标「仅本次」，并提供「存入动作库」。
+                'local': bool(action.get('local')),
             } for action in (getattr(self, '_actions', None) or {}).values()]
 
         lock = getattr(self, '_lock', None)
+        if lock is None:
+            return build()
+        with lock:
+            return build()
+
+    def steps_for_naming(self, nos):
+        """给「AI 起名」读的一小段步骤，按传入顺序返回深拷贝。
+
+        只读、不上指令队列：起名要等模型几秒到十几秒，塞进录制线程会让这段时间里
+        用户的所有操作都卡住。深拷贝是因为读的线程和录制线程同时可能在改这些 dict。
+        """
+        want = []
+        for no in (nos or []):
+            try:
+                want.append(int(no))
+            except (TypeError, ValueError):
+                continue
+        if not want:
+            return []
+        lock = getattr(self, '_lock', None)
+
+        def build():
+            by_no = {}
+            for step in getattr(self, '_steps', []) or []:
+                by_no.setdefault(step.get('no'), step)
+            return [copy.deepcopy(by_no[no]) for no in want if no in by_no]
+
+        if lock is None:
+            return build()
+        with lock:
+            return build()
+
+    def steps_for_grouping(self, nos=None):
+        """AI 分组要读的步骤：给了 nos 就按流程顺序取这些，没给就是整条流程。
+
+        和 steps_for_naming 一样只读、不进录制线程的指令队列——分组要等模型几十秒，
+        排进队列会把这段时间的录制操作全卡住。
+        """
+        want = None
+        if nos:
+            want = set()
+            for no in nos:
+                try:
+                    want.add(int(no))
+                except (TypeError, ValueError):
+                    continue
+        lock = getattr(self, '_lock', None)
+
+        def build():
+            out = []
+            for step in getattr(self, '_steps', []) or []:
+                if want is not None and step.get('no') not in want:
+                    continue
+                out.append(copy.deepcopy(step))
+            return out
+
         if lock is None:
             return build()
         with lock:
@@ -1212,20 +1319,28 @@ class RecordingSession(object):
         with lock:
             return build()
 
-    def group_steps(self, nos, name, desc='', params=None):
-        """把连续的几步合成一个动作，原位置替换成一次调用。"""
+    def group_steps(self, nos, name, desc='', params=None, into_library=True):
+        """把连续的几步合成一个动作，原位置替换成一次调用。
+
+        into_library=False 是「只想让步骤少一点」：定义留在本次会话里，不写动作库。
+        两种情况在界面、解封、回放、生成上完全一样，只有「下次录制还能不能用」
+        这一个差别，所以这里只是不打入库存那一步。
+        """
         with self._lock:
-            if len(self._actions) >= actions_mod.MAX_ACTIONS:
+            # 只有入动作库才占库位；局部动作不落盘，不该被 200 的上限挡住。
+            if into_library and len(self._library_actions()) >= actions_mod.MAX_ACTIONS:
                 raise RecordingError('动作库最多 %d 个，请先删掉不用的' % actions_mod.MAX_ACTIONS)
             try:
                 steps, action = actions_mod.group(
-                    self._steps, nos, name, desc=desc, params=params)
+                    self._steps, nos, name, desc=desc, params=params,
+                    local=not into_library)
             except actions_mod.ActionError as exc:
                 raise RecordingError(str(exc))
             self._steps = steps
             self._actions[action['id']] = action
             self._renumber()
-        self._save_actions()
+        if into_library:
+            self._save_actions()
         self._schedule_hud()
         return self.snapshot()
 
@@ -1239,6 +1354,177 @@ class RecordingSession(object):
             self._renumber()
         self._schedule_hud()
         return self.snapshot()
+
+    # ---- 分组（只收拢步骤，不封装成动作）----
+    # 段是步骤上的一个标记，不是新对象：成员由「连续几步 group 相同」推导，不单独存列表，
+    # 所以永远不会出现「段里有洞」。改值/删步/插入都走原有入口，这里只管标记和名字。
+
+    def mark_group(self, nos, name, desc=''):
+        """把一段连续步骤圈成一个分组。可重复调用：同一批步骤换了名字就是改名。"""
+        with self._lock:
+            a, b = self._group_range(nos)
+            gid = self._next_group_id()
+            self._groups[gid] = {'name': self._group_name(name), 'desc': (desc or '').strip()[:200]}
+            for step in self._steps:
+                if a <= step['no'] <= b:
+                    step['group'] = gid
+            self._normalize_groups()
+        self._schedule_hud()
+        return self.snapshot()
+
+    def mark_groups(self, groups):
+        """AI 方案落地：一段一个名字，一次事务。
+
+        先整体校验再动数据：一步不合法就整批拒绝，避免流程里留下半套分组。
+        """
+        items = []
+        for item in groups or []:
+            if not isinstance(item, dict):
+                raise RecordingError('分组格式不对')
+            try:
+                first, last = int(item.get('from')), int(item.get('to'))
+            except (TypeError, ValueError):
+                raise RecordingError('分组缺少起止步骤')
+            a, b = self._group_range(list(range(min(first, last), max(first, last) + 1)))
+            items.append((a, b, self._group_name(item.get('name')),
+                          (item.get('desc') or '').strip()[:200]))
+        if not items:
+            raise RecordingError('没有要分组的内容')
+        with self._lock:
+            for a, b, name, desc in items:
+                gid = self._next_group_id()
+                self._groups[gid] = {'name': name, 'desc': desc}
+                for step in self._steps:
+                    if a <= step['no'] <= b:
+                        step['group'] = gid
+            self._normalize_groups()
+        self._schedule_hud()
+        return self.snapshot()
+
+    def rename_group(self, gid, name=None, desc=None):
+        with self._lock:
+            meta = self._groups.get(gid)
+            if meta is None:
+                raise RecordingError('分组不存在，可能已被拆开')
+            if name is not None:
+                meta['name'] = self._group_name(name)
+            if desc is not None:
+                meta['desc'] = (desc or '').strip()[:200]
+        return self.snapshot()
+
+    def clear_group(self, gid):
+        """拆开分组：只去标记，步骤一步不动。"""
+        with self._lock:
+            if gid not in self._groups:
+                raise RecordingError('分组不存在，可能已被拆开')
+            for step in self._steps:
+                if step.get('group') == gid:
+                    step.pop('group', None)
+            self._groups.pop(gid, None)
+            self._normalize_groups()
+        self._schedule_hud()
+        return self.snapshot()
+
+    def groups_snapshot(self):
+        """按当前顺序输出连续段。同名不同 gid 是两段，前端不需要自己算边界。"""
+        meta_by_id = getattr(self, '_groups', None) or {}
+        out = []
+        for step in (getattr(self, '_steps', None) or []):
+            gid = step.get('group')
+            if not gid:
+                continue
+            if out and out[-1]['id'] == gid:
+                out[-1]['to'] = step['no']
+                out[-1]['count'] += 1
+                continue
+            meta = meta_by_id.get(gid) or {}
+            out.append({
+                'id': gid,
+                'name': meta.get('name') or '',
+                'desc': meta.get('desc') or '',
+                'from': step['no'],
+                'to': step['no'],
+                'count': 1,
+            })
+        return out
+
+    def _next_group_id(self):
+        self._group_seq = getattr(self, '_group_seq', 0) + 1
+        return 'g%d' % self._group_seq
+
+    def _group_name(self, name):
+        text = str(name or '').strip()
+        if not text:
+            raise RecordingError('分组得有个名字')
+        if len(text) > 40:
+            raise RecordingError('分组名最多 40 个字')
+        return text
+
+    def _group_range(self, nos):
+        """校验「连续、范围合法、没把标签页切换切开」，返回起止编号。"""
+        nums = []
+        for value in (nos or []):
+            try:
+                nums.append(int(value))
+            except (TypeError, ValueError):
+                raise RecordingError('步骤编号必须是整数')
+        nums = sorted(set(nums))
+        if not nums:
+            raise RecordingError('没有选中步骤')
+        a, b = nums[0], nums[-1]
+        if nums != list(range(a, b + 1)):
+            raise RecordingError('分组必须是连续的一整段')
+        if a < 1 or b > len(self._steps):
+            raise RecordingError('步骤编号超出范围')
+        # 「点击 → 新标签页」是一对：切开会让切换步骤挂在前一段的末尾外。
+        if self._steps[a - 1].get('type') == 'new_page':
+            raise RecordingError('第 %d 步是标签页切换，要和它的上一步在同一段里' % a)
+        if b < len(self._steps) and self._steps[b].get('type') == 'new_page':
+            raise RecordingError('第 %d 步之后切了新标签页，两者要在同一段里' % b)
+        return a, b
+
+    def _normalize_groups(self):
+        """同一个组只能是一个连续跑：裂开的那些段里，只留最长的一段。
+
+        留最长而不是留第一段，因为它对「拖出去」和「拖进来」都对：
+        把 5 步里的 1 步拖出去 → 4 > 1，原来的段还在，被拖走的那步脱离；
+        反过来若留第一段，被拖到前面的那一步会反过来把整段抢走。
+        最后回收没有成员的组定义。
+        """
+        groups = getattr(self, '_groups', None)
+        if groups is None or not getattr(self, '_steps', None):
+            return
+        runs = {}
+        order = []
+        for step in self._steps:
+            gid = step.get('group')
+            if gid not in runs:
+                runs[gid] = []
+                order.append(gid)
+            runs[gid].append(step)
+        for gid in order:
+            if not gid:
+                continue
+            members = runs[gid]
+            best = []
+            current = []
+            for step in self._steps:
+                if step.get('group') == gid:
+                    current.append(step)
+                elif current:
+                    if len(current) > len(best):
+                        best = current
+                    current = []
+            if current and len(current) > len(best):
+                best = current
+            keep = {id(step) for step in best}
+            for step in members:
+                if id(step) not in keep:
+                    step.pop('group', None)
+        alive = {s.get('group') for s in self._steps if s.get('group')}
+        for gid in list(groups):
+            if gid not in alive:
+                groups.pop(gid, None)
 
     def edit_action(self, action_id, call_no, items, flow, dropped=None):
         """保存动作编辑：动作的新步骤顺序 + 流程的新顺序，一次事务。
@@ -1273,7 +1559,7 @@ class RecordingSession(object):
         with self._lock:
             if getattr(self, '_teardown', None):
                 raise RecordingError('已经设过后置处理，请先解除再重设')
-            if len(self._actions) >= actions_mod.MAX_ACTIONS:
+            if len(self._library_actions()) >= actions_mod.MAX_ACTIONS:
                 raise RecordingError('动作库最多 %d 个，请先删掉不用的' % actions_mod.MAX_ACTIONS)
             try:
                 # 后置允许只选一步：「退出登录」这种收尾常常就一个点击。
@@ -1406,6 +1692,36 @@ class RecordingSession(object):
             known[action['id']] = actions_mod.clean(action)
         self._teardown = {'action': action['id'], 'args': dict(definition.get('args') or {})}
 
+    def local_actions(self):
+        """存档用：只收拢步骤、没进动作库的那批动作定义。
+
+        它们不在文件里，草稿不带上就会在续录后变成「动作已删除」的空白调用。
+        """
+        def build():
+            return [actions_mod.clean(a) for a in
+                    (getattr(self, '_actions', None) or {}).values() if a.get('local')]
+
+        lock = getattr(self, '_lock', None)
+        if lock is None:
+            return build()
+        with lock:
+            return build()
+
+    def _restore_local_actions(self, definitions):
+        """续录时恢复局部动作。不写动作库，也不刷模块级库，只进内存。"""
+        known = getattr(self, '_actions', None)
+        if known is None or not isinstance(definitions, list):
+            return
+        for action in definitions:
+            if not isinstance(action, dict) or not action.get('id') or not action.get('name'):
+                continue
+            item = actions_mod.clean(dict(action, local=True))
+            if not isinstance(item.get('steps'), list) or not item['steps']:
+                continue
+            # 同 id 已在动作库里（用户后来把它「存入动作库」了）就以库为准。
+            if action['id'] not in known:
+                known[action['id']] = item
+
     def insert_call(self, action_id, args=None, after_no=None):
         """插入一次调用。args 缺的键用「第一次调用时的值」补齐，省得每次重填。"""
         with self._lock:
@@ -1486,6 +1802,27 @@ class RecordingSession(object):
         self._schedule_hud()
         return self.snapshot()
 
+    def promote_action(self, action_id):
+        """把「只收拢步骤」的局部动作收进动作库，之后的录制也能用。
+
+        这是局部动作的后悔药：封装时只想着少几行，录完发现这段挺值得复用，
+        不必解封重来。
+        """
+        with self._lock:
+            action = self._actions.get(action_id)
+            if action is None:
+                raise RecordingError('动作不存在')
+            if not action.get('local'):
+                return self.snapshot()
+            if not getattr(self, 'workspace', None):
+                raise RecordingError('还没有选择工作区，动作库无处可写；选好工作区再存')
+            if len(self._library_actions()) >= actions_mod.MAX_ACTIONS:
+                raise RecordingError('动作库最多 %d 个，请先删掉不用的' % actions_mod.MAX_ACTIONS)
+            action.pop('local', None)
+        self._save_actions()
+        self._schedule_hud()
+        return self.snapshot()
+
     def remove_action(self, action_id):
         """删掉动作。还有调用点时拒绝：否则那些步骤会变成指向空气的调用。"""
         with self._lock:
@@ -1511,13 +1848,22 @@ class RecordingSession(object):
                 return {k: args.get(k, '') for k in keys}
         return {k: '' for k in keys}
 
+    def _library_actions(self):
+        """会写进动作库的那些：局部动作（local）不算。"""
+        return {aid: a for aid, a in (getattr(self, '_actions', None) or {}).items()
+                if not a.get('local')}
+
     def _save_actions(self):
-        """落盘。没有工作区或写失败只是降级为「仅本次会话」，不打断用户操作。"""
+        """落盘。没有工作区或写失败只是降级为「仅本次会话」，不打断用户操作。
+
+        只写非局部的动作：local 的语义就是「不进动作库」，每次落盘都得把它排除，
+        否则删一个别的动作顺手就把它带进去了。
+        """
         workspace = getattr(self, 'workspace', None)
         if not workspace:
             self._actions_error = '还没有选择工作区，动作只在本次录制有效'
             return
-        path = actions_mod.save(workspace, self._actions)
+        path = actions_mod.save(workspace, self._library_actions())
         self._actions_error = None if path else '动作库写入失败，动作只在本次录制有效'
 
     def remove_step(self, no):
@@ -1570,6 +1916,15 @@ class RecordingSession(object):
             if 0 < pos < len(rest) and rest[pos]['type'] == 'new_page':
                 pos -= 1
             self._steps = rest[:pos] + moving + rest[pos:]
+            # 落点的左右邻居同属一段时，被拖的这几步并进去；否则它们就脱离了原来的段。
+            before = rest[pos - 1].get('group') if pos > 0 else None
+            after = rest[pos].get('group') if pos < len(rest) else None
+            if before and before == after:
+                for step in moving:
+                    step['group'] = before
+            else:
+                for step in moving:
+                    step.pop('group', None)
             self._renumber()
         self._schedule_hud()
         return self.snapshot()
@@ -1942,6 +2297,52 @@ class RecordingSession(object):
         self._schedule_hud()
         return self.snapshot()
 
+    def add_action_step(self, config=None, after_no=None):
+        """插入一步「点击 / 输入」：手写一个动作，落在指定步骤之后。
+
+        产物和录制得到的点击、输入完全一样（同一种 step type、同一份 target），
+        回放和生成走同一条路，不需要为它多写一套模板。
+
+        和录制唯一的区别：**不会真的在页面上执行**。点击要现场按下、输入要真的打字，
+        而这一步只知道「以后要做什么」。所以它只解决「漏了一步、想插在这里」，
+        不解决「想靠它改变当前页面状态」——后者要先录出来（就近续录见 set_insert_after）。
+
+        元素必须来自拾取或已录元素：手写定位绕开了录制时的唯一性校验，错了要到回放才暴露。
+        """
+        config = config or {}
+        kind = str(config.get('type') or 'click').strip()
+        if kind not in ('click', 'fill'):
+            raise RecordingError('只能插入点击或输入')
+        alias = str(config.get('target_alias') or '').strip()
+        if not alias:
+            raise RecordingError('先拾取要操作的页面元素')
+        value = None
+        if kind == 'fill':
+            value = config.get('value')
+            if value is None:
+                value = ''
+            if not isinstance(value, str):
+                raise RecordingError('输入内容必须是文字')
+            if len(value) > MAX_VALUE_LENGTH:
+                raise RecordingError('输入内容最长 %d 个字符' % MAX_VALUE_LENGTH)
+        with self._lock:
+            target, _, page_index = self._target_for_reuse(alias)
+            if target is None:
+                raise RecordingError('没有名为 %r 的元素，请先在浏览器里拾取' % alias)
+            if page_index is None:
+                page_index = self._page_index_near(after_no)
+            # deepcopy：拾取得到的 target 还挂在 _picks 上，共享同一个对象时
+            # 后面改某一步的元素会连带改掉另一步（_replace_step_target 也是这么做的）。
+            step = ir.make_step(kind, no=0, target=copy.deepcopy(target), value=value,
+                                page_index=page_index, source='manual')
+            if kind == 'click':
+                # 和录制的点击一致：先等元素可见再点，慢页面不会一上来就扑空。
+                step['settle'] = default_settle('click')
+            self._insert_step(step, after_no)
+            self._renumber()
+        self._schedule_hud()
+        return self.snapshot()
+
     def add_compare_steps(self, config=None, after_no=None):
         """一次插好「取两个值 + 比一次」。
 
@@ -2099,6 +2500,79 @@ class RecordingSession(object):
         if idx + 1 < len(self._steps) and self._steps[idx + 1]['type'] == 'new_page':
             idx += 1
         self._steps.insert(idx + 1, step)
+
+    def set_insert_after(self, no=None):
+        """把「接下来录到的步骤落在哪里」指到某一步之后；no 为空表示回到末尾。
+
+        补录漏掉的一步时，先录到末尾再拖过去很别扭：步骤一长，拖拽的落点根本对不准。
+        指一个锚点之后，用户照常在页面上操作，新步骤就长在这条线后面，顺序天然正确。
+
+        只影响**新录到的**步骤，已经存在的步骤一律不动；锚点跟着每一步往后走，
+        连续补录仍然保持先后顺序。
+        """
+        with self._lock:
+            if no in (None, '', 0, '0'):
+                self._insert_after = None
+            else:
+                try:
+                    self._insert_after = self._steps[self._index_of(int(no))]
+                except (TypeError, ValueError):
+                    raise RecordingError('锚点步骤必须是整数') from None
+        self._schedule_hud()
+        return self.snapshot()
+
+    @property
+    def insert_after(self):
+        """当前锚点的编号；没有锚点、或锚点步骤已被删掉时是 None。
+
+        锚点被删后自动回到末尾，不留一个指向不存在步骤的锚点——
+        那种状态会让「下一步落在哪」变得不可预测，而用户已经看不到原因了。
+        """
+        anchor = getattr(self, '_insert_after', None)
+        if anchor is None or self._identity_index(anchor) is None:
+            return None
+        return anchor.get('no')
+
+    def _identity_index(self, step):
+        """步骤对象在列表里的下标，按**对象身份**找。
+
+        不能用 list.index / in：它们按 == 比内容，两个内容相同的 dict 会被认成同一个，
+        连续补两步一模一样的点击时，锚点会悄悄指向前面那一条。找不到返回 None。
+        """
+        for i, item in enumerate(self._steps):
+            if item is step:
+                return i
+        return None
+
+    def _tail_step(self):
+        """本次录制最后落下的那一步。调用方需持有 self._lock。
+
+        正常追加时它就是列表末尾；就地插入时末尾是原有的后续步骤，不能拿它当「上一步」——
+        否则输入合并、新标签页补地址这些判断会被未来步骤干扰。锚点每插一步就前移，
+        所以它就是刚录完的那一步。
+        """
+        anchor = getattr(self, '_insert_after', None)
+        if anchor is not None and self._identity_index(anchor) is not None:
+            return anchor
+        return self._steps[-1] if self._steps else None
+
+    def _append_recorded(self, step):
+        """把刚录到的一步落到列表里。调用方需持有 self._lock。
+
+        有锚点时插在锚点后面并把锚点前移到这一步，所以连续补录的顺序是对的；
+        没有锚点就是普通追加。和 _insert_step 一样不能让「点击 → 标签页切换」分开。
+        """
+        anchor = getattr(self, '_insert_after', None)
+        at = self._identity_index(anchor) if anchor is not None else None
+        if at is None:
+            self._insert_after = None
+            self._steps.append(step)
+            return
+        idx = at + 1
+        if idx < len(self._steps) and self._steps[idx]['type'] == 'new_page':
+            idx += 1
+        self._steps.insert(idx, step)
+        self._insert_after = step
 
     def add_reload_step(self, after_no=None):
         """插入一步「刷新页面」，录制中顺带真的刷新一次。
@@ -2418,6 +2892,8 @@ class RecordingSession(object):
     def _renumber(self):
         for i, s in enumerate(self._steps, 1):
             s['no'] = i
+        # 编号变了，段的连续性可能也变了（插入/删除/拖动都走这里），顺手维护不变式。
+        self._normalize_groups()
 
     # ---- 线程主循环（只在录制线程内执行 Playwright 调用）----
 
@@ -2635,13 +3111,17 @@ class RecordingSession(object):
                     result = self._add_download(kwargs.get('config'), kwargs.get('after_no'))
                 elif name == 'highlight':
                     result = self._highlight_now(kwargs['no'], kwargs.get('index'),
-                                                 kwargs.get('framework') or 'playwright-ts')
+                                                 kwargs.get('framework') or 'playwright-ts',
+                                                 kwargs.get('desc'))
                 elif name == 'locate':
                     result = self._locate_now(kwargs['no'], kwargs.get('framework') or 'playwright-ts')
                 elif name == 'clear_highlight':
                     result = self._clear_highlight_now()
                 elif name == 'set_chosen':
-                    result = self._set_chosen_now(kwargs['no'], kwargs['desc'], kwargs['index'])
+                    result = self._set_chosen_now(kwargs['no'], kwargs['desc'],
+                                                 kwargs.get('index'))
+                elif name == 'clear_chosen':
+                    result = self._clear_chosen_now(kwargs['no'])
                 elif name == 'degrade':
                     result = self._degrade_now(kwargs['no'])
                 elif name == 'storage_state':
@@ -3876,14 +4356,14 @@ class RecordingSession(object):
         if self._opened and id(page) not in self._wired and self.status == 'recording':
             with self._lock:
                 index = self._page_index(page)
-                self._steps.append(ir.make_step('new_page', no=0, page_index=index))
+                self._append_recorded(ir.make_step('new_page', no=0, page_index=index))
                 self._renumber()
         self._wire(page)
         # 绑定前页面可能已经跳转完成，framenavigated 不会再触发，这里补上当前 url。
         url = page.url
         if not url.startswith('about:'):
             with self._lock:
-                last = self._steps[-1] if self._steps else None
+                last = self._tail_step()
                 if last and last['type'] == 'new_page' and last.get('url') is None:
                     last['url'] = url
                     self._last_url[id(page.main_frame)] = url
@@ -3984,7 +4464,7 @@ class RecordingSession(object):
                                 dialog={'kind': info.get('kind'),
                                         'message': info.get('message'),
                                         'action': action})
-            self._steps.append(step)
+            self._append_recorded(step)
             self._renumber()
         self._schedule_hud()
 
@@ -4046,7 +4526,7 @@ class RecordingSession(object):
             # 补的这条要插到最前面，追加到末尾会变成「先点后开页」。
             insert_head = True
         with self._lock:
-            prev = self._steps[-1] if self._steps else None
+            prev = self._tail_step()
             # 新标签页的第一次跳转只补全 url，不单独记一步。
             if prev and prev['type'] == 'new_page' and prev.get('url') is None:
                 prev['url'] = url
@@ -4073,10 +4553,11 @@ class RecordingSession(object):
                 step_type = 'goto'
             step = ir.make_step(step_type, no=0, url=url,
                                 page_index=self._page_index(page))
-            if insert_head:
+            # 只有「存档续录补第一步」才插到最前面；就地续录时锚点就是落点。
+            if insert_head and self.insert_after is None:
                 self._steps.insert(0, step)
             else:
-                self._steps.append(step)
+                self._append_recorded(step)
             self._renumber()
         # 导航后文档是新的，浮层得按当前步骤重画一次。
         self._schedule_hud()
@@ -4222,6 +4703,11 @@ class RecordingSession(object):
             except Exception:
                 n = -1
             item = {'kind': spec['kind'], 'desc': spec['desc'], 'count': n, 'spec': spec}
+            # volatile 必须从 spec 搬过来：它是在 build_specs 里根据「文本里有没有数字」
+            # 算出来的，而候选这一层的排序读的是 item。漏搬的后果不是报错，是排序静默失效——
+            # 界面上明明有一条不含数字的候选，选出来的却还是那条会跟着数据变的。
+            if spec.get('volatile'):
+                item['volatile'] = True
             if index is not None:
                 item['index'] = index
             if relation:
@@ -4555,7 +5041,7 @@ class RecordingSession(object):
         # 打一段长文字中间停两秒也只会重截一次，不会每停一次就多一张。
         if kind == 'fill':
             with self._lock:
-                last = self._steps[-1] if self._steps else None
+                last = self._tail_step()
             if last and last.get('type') == 'fill' and last.get('_key') == key:
                 prev_meta = (last.get('target') or {}).get('shot')
                 if prev_meta and prev_meta.get('id'):
@@ -4674,8 +5160,13 @@ class RecordingSession(object):
         self._return_url = None
         return {'ok': True, 'url': url}
 
-    def _highlight_now(self, no, index, framework):
-        """在页面上框出这一步的目标元素。必须在录制线程里跑（Playwright 对象不跨线程）。"""
+    def _highlight_now(self, no, index, framework, desc=None):
+        """在页面上框出这一步的目标元素。必须在录制线程里跑（Playwright 对象不跨线程）。
+
+        `desc` 是「预览某一条候选」，只影响这一次画框、不写回录制数据：定位详情里
+        展开「选第几个」时要把那一行候选的第 n 个直接框出来，而默认框的是自动挑选
+        的那条——两条候选的匹配顺序不一定一样，框错条等于指着另一个元素说「就是它」。
+        """
         step = self._find_step(no)
         target = step.get('target') or {}
         frame = step.get('_frame') or self._app_frame()
@@ -4692,11 +5183,24 @@ class RecordingSession(object):
         # 用户选的是「那次框架」下的候选：切过框架之后它属于另一套池子，生成侧不采用它
         # （见 emit._pick_locator），这里也不能拿它去框——否则框出来的和写进脚本的不是一条。
         allowed = {c['kind'] for c in pool_for(framework, candidates)}
+        # 指定了候选就只框它：这一条要是连当前框架的池子里都没有（切过框架），
+        # 说明界面上那行本来就不该显示，回落到默认反而会框出一个它没指的元素。
+        preview = None
+        if desc:
+            preview = next((c for c in candidates
+                            if c['desc'] == desc and c['kind'] in allowed), None)
+            if preview is None:
+                return {'ok': False, 'reason': 'no_candidate', 'count': 0, 'items': [], 'active': 0}
         picked_hit = None
         if picked.get('desc'):
             picked_hit = next((c for c in candidates
                                if c['desc'] == picked['desc'] and c['kind'] in allowed), None)
             chosen = picked_hit
+        if preview is not None:
+            # 预览的那条压过上面所有「谁最该框」的判断，且不再沿用「用户上次选的序号」：
+            # 那个序号属于另一条候选，搬到这条上会指到毫不相干的位置。
+            chosen = preview
+            picked_hit = None
         if chosen is None:
             matches = target.get('matches') or {}
             if matches.get('desc'):
@@ -4716,6 +5220,12 @@ class RecordingSession(object):
             return {'ok': False, 'reason': 'not_found', 'desc': chosen['desc'],
                     'count': 0, 'items': [], 'active': 0}
         active = index if isinstance(index, int) else None
+        if active is not None and preview is not None and not 0 <= active < count:
+            # 预览指定候选时序号必须严格对上：用户要的是「第 5 个」，
+            # 页面变了凑不出第 5 个就该什么都不框，不能框第 1 个去冒充。
+            # 不指定候选时保持老规矩（回落第 1 个）：准星那边要的是「至少框一个出来」。
+            return {'ok': False, 'reason': 'out_of_range', 'desc': chosen['desc'],
+                    'count': count, 'items': [], 'active': 0}
         # 序号只跟着「真的采用的那条候选」走：旧选择被框架过滤掉时，它的 index 已经无意义。
         if active is None and picked_hit is not None:
             active = picked.get('index')
@@ -4765,6 +5275,12 @@ class RecordingSession(object):
             'desc': (info or {}).get('desc'),
             'recorded_count': (info or {}).get('matches'),
             'candidates': _candidate_rows(target.get('candidates') or [], info, framework),
+            # 用户手动指定过哪一条：界面要能显示「已选定」并给出「恢复自动」的出口。
+            # 只给 desc，index 属于「多个匹配里选第几个」，那条信息在候选行上已经有了。
+            'chosen': (target.get('chosen') or {}).get('desc'),
+            # 手动选的是这一条的第几个（0 基）。只有 count > 1 的候选才会有值：
+            # 界面要在这里显示「第 2 个」，否则用户看不出自己到底选了什么。
+            'chosen_index': (target.get('chosen') or {}).get('index'),
         }
         if not target:
             return dict(base, ok=False, reason='no_target', count=0, exists=False, unique=False)
@@ -4809,16 +5325,29 @@ class RecordingSession(object):
             items=items[:LOCATE_MAX_ITEMS],
         )
 
-    def _set_chosen_now(self, no, desc, index):
+    def _set_chosen_now(self, no, desc, index=None):
         step = self._find_step(no)
         target = step.get('target') or {}
-        index = int(index)
         with self._lock:
             for candidate in target.get('candidates') or []:
-                if candidate['desc'] == desc:
-                    candidate['index'] = index
+                if candidate['desc'] == desc and index is not None:
+                    candidate['index'] = int(index)
                     candidate.pop('index_invalid', None)
-            target['chosen'] = {'desc': desc, 'index': index}
+            # index 为 None：用户选的是「这条候选」，不是「其中的第几个」。
+            # 这种情况不能编一个 0 出来——生成侧会把 index 直接当 .nth() 用。
+            target['chosen'] = {'desc': desc,
+                                'index': int(index) if index is not None else None}
+        return self.snapshot()
+
+    def _clear_chosen_now(self, no):
+        """取消手动指定，回到自动挑选。
+
+        没有这个出口的话，用户挑错一次就只能重新拾取元素——而重新拾取会换别名，
+        后面引用它的断言全要改。
+        """
+        step = self._find_step(no)
+        with self._lock:
+            (step.get('target') or {}).pop('chosen', None)
         return self.snapshot()
 
     def _degrade_now(self, no):
@@ -4966,14 +5495,23 @@ class RecordingSession(object):
                 self._schedule_hud()
                 return
 
-            prev = self._steps[-1] if self._steps else None
+            # 「上一步」要用本次录制最后落下的那条：就地续录时列表末尾是原有的后续步骤，
+            # 拿末尾做输入合并会把两步不相干的操作并成一条。
+            prev = self._tail_step()
             if (kind == 'fill' and prev and prev['type'] == 'press'
                     and prev.get('_key') == key and _press_only_edits_text(prev)):
                 # 用户在文本框里退格改字：按键的结果已经完整落在下面这条 fill 里了，
                 # 留着它不但多一步，还会把「同一元素连续输入」切成两段。
-                self._steps.pop()
+                at = self._identity_index(prev)
+                if at is None:
+                    at = len(self._steps) - 1
+                self._steps.pop(at)
+                # 被删掉的正好是锚点时，锚点要退回它前一步；否则锚点指向一个
+                # 已经不在列表里的对象，后续录制又会掉回末尾，用户看不明白为什么。
+                if getattr(self, '_insert_after', None) is prev:
+                    self._insert_after = self._steps[at - 1] if at > 0 else None
                 self._renumber()
-                prev = self._steps[-1] if self._steps else None
+                prev = self._tail_step()
             if kind == 'fill' and prev and prev['type'] == 'fill' and prev.get('_key') == key:
                 prev['value'] = data.get('value')
                 prev['target'] = target
@@ -4995,7 +5533,7 @@ class RecordingSession(object):
             step['_key'] = key
             step['_frame'] = frame
             step['_doc'] = doc
-            self._steps.append(step)
+            self._append_recorded(step)
             if kind in ('click', 'press'):
                 # 记下时刻而不是「上一步是点击」：只有紧跟着的这次导航才算它引起的，
                 # 之后用户再刷新/页面自己跳，仍然照记。
@@ -5215,7 +5753,8 @@ class RecordingSession(object):
                 with self._lock:
                     target['page_gone'] = True
                 continue
-            previous = target['primary']['desc'] if target.get('primary') else None
+            previous_primary = target.get('primary')
+            previous = previous_primary['desc'] if previous_primary else None
             # index 是录制那一刻算的，复核时元素上的临时标记早就没了，
             # 按 desc 把旧 index 带过来，别让复核把降级定位的信息洗掉。
             kept_index = {c['desc']: c.get('index') for c in (target.get('candidates') or [])}
@@ -5253,7 +5792,8 @@ class RecordingSession(object):
                 target['candidates'] = ordered
                 target['primary'] = primary
                 # 没核实过的定位不能报成 unique：界面上要能看出「这条要回放确认」。
-                target['status'] = 'stale' if target.get('unverified') else stale_check(previous, primary)
+                target['status'] = ('stale' if target.get('unverified')
+                                    else stale_check(previous, primary, previous_primary))
                 # 用户手动指定的那个元素同样要复核：选的是第 3 个，现在只剩 2 个。
                 chosen = target.get('chosen')
                 if chosen:

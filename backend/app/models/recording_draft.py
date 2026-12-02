@@ -32,6 +32,12 @@ class RecordingDraft(db.Model):
     # 后置处理：{'action': {完整动作定义}, 'args': {...}}。动作定义随存档带一份，
     # 因为后置是项目级动作库里的引用，换了工作区 / 库被清过就找不到名字了。
     teardown_json = db.Column(db.Text)
+    # 「只为了收拢步骤」的局部动作定义（不进动作库的那批）。同样随存档带一份，
+    # 否则续录后一堆 call 步骤会变成「动作已删除」。
+    local_actions_json = db.Column(db.Text)
+    # 分组名：{'id','name','desc'} 的数组。成员不单独存——步骤上的 group 字段就是成员，
+    # 「连续几步 group 相同」构成一段，所以这里只补名字。
+    groups_json = db.Column(db.Text)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -52,6 +58,18 @@ class RecordingDraft(db.Model):
             return json.loads(self.teardown_json or 'null')
         except ValueError:
             return None
+
+    def local_actions(self):
+        try:
+            return json.loads(self.local_actions_json or '[]')
+        except ValueError:
+            return []
+
+    def groups(self):
+        try:
+            return json.loads(self.groups_json or '[]')
+        except ValueError:
+            return []
 
     def to_dict(self, with_steps=False):
         data = {
@@ -75,6 +93,9 @@ class RecordingDraft(db.Model):
         if with_steps:
             data['steps'] = self.steps()
             data['picks'] = self.picks()
+            # 分组名要跟着步骤一起给：步骤上只有 group id（g1、g2），
+            # 名字在 groups_json 里。少了这一项，列表里每一段都显示成「分组」。
+            data['groups'] = self.groups()
         return data
 
 

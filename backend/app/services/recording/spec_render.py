@@ -267,7 +267,7 @@ def render(steps, title='AutoCase 录制回放', upto=None):
     if uses_capture or uses_match:
         head.extend([
             '// 与回放同一套数字规则：千分位先匹配，避免 1,234 被拆成两个数。',
-            'const __acNums = (s: string) => String(s).match(/\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?/g) || []',
+            'const __acNums = (s: string) => String(s).match(/[0-9]{1,3}(?:,[0-9]{3})+(?:[.][0-9]+)?|[0-9]+(?:[.][0-9]+)?/g) || []',
             "const __acNum = (s: string) => { const v = Number(String(s).replace(/,/g, '').trim()); return Number.isFinite(v) ? v : String(s).trim() }",
             '',
         ])

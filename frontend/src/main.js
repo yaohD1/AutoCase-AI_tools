@@ -18,7 +18,7 @@ import './styles/list-page.css'
 import './styles/forms.css'
 import './styles/dialog.css'
 import './styles/motion.css'
-import { liftBoot } from './composables/useBoot'
+import { bootRenderDelay, liftBoot } from './composables/useBoot'
 
 const app = createApp(App)
 
@@ -32,7 +32,18 @@ app.use(ElementPlus, { locale: zhCn })
 // 首屏会白拿一次 180ms 的路由淡入，和首页自己的阶梯入场叠在一起。
 // 幕布必须在页面真的就绪之后才揭开：提前撤幕，露出来的可能是空 router-view。
 // liftBoot 内部会补足「至少停 HOLD 毫秒」，所以这里直接调就行，不用自己计时。
-router.isReady().then(() => {
+//
+// 挂载本身也往后挪：幕布在播时，首屏渲染（面板页实测有 578ms 的整页 patch）会占满
+// 主线程，把描边动画卡住 —— 而这两个本来可以错开。幕布 2.82s 画完、4.12s 才揭，
+// 中间有一段静止；把渲染放进静止段，动画就独占主线程，画面是顺的。
+// 没有幕布（刷新过 / 系统要求减少动态）时 delay 为 0，行为和以前一模一样。
+function mountApp() {
   app.mount('#app')
   liftBoot()
+}
+
+router.isReady().then(() => {
+  const delay = bootRenderDelay()
+  if (delay > 0) window.setTimeout(mountApp, delay)
+  else mountApp()
 })

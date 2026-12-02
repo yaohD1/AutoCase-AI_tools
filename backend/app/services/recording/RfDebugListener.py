@@ -1,0 +1,223 @@
+"""Robot 调试执行的子进程侧闸门。
+
+**文件名必须是 RfDebugListener.py，且和下面的类名完全一致。** robot 加载
+`--listener xxx.py` 时按文件名去找模块里的同名属性，对不上就退回整个模块，
+然后报一句「Listener 没有 ROBOT_LISTENER_API_VERSION」——那个报错和真正的原因
+毫无关系，所以这个文件不能改回 snake_case。
+
+这个文件**必须自包含**：它以 `--listener` 的形式被 robot 子进程加载，跑在目标项目
+自己的 Python 环境里（比如 Python 3.9 + Robot 3.1.2），不能 import 本项目的任何模块。
+
+它做三件事：
+
+1. 只把**顶层步骤**算作一步。Robot 的 listener 会把自定义关键字内部的调用也报上来，
+   不按深度过滤的话，`登录网管` 一步会膨胀成十几步，对不上源码。
+2. 每一步执行前在这里阻塞，等父进程写的 `control.json`。这就是「暂停 / 单步 / 继续」。
+3. 步骤失败时同样阻塞，且**不返回**——用例没结束，`Suite Teardown    Close Browser`
+   就不会执行，浏览器窗口留着给人查现场。这是这个功能最主要的价值。
+
+为什么用文件而不是 HTTP：Flask 那个进程正在等 robot 结束，listener 又反过来请求它，
+一旦哪边单线程就是死锁。文件是单向的，没有这种耦合，代价只是 60ms 的轮询延迟。
+
+Robot 3.1.2 的 listener v2 **拿不到行号**（attrs 里只有 kwname/libname/args/doc/status…，
+`lineno` 和 `source` 是 3.2 之后才有的）。所以这里只上报「第几步」，行号由父进程
+预先解析源码、按顺序对齐得出。
+"""
+import json
+import os
+import time
+
+STATE_FILE = 'state.json'
+CONTROL_FILE = 'control.json'
+# 60ms 足够跟上人手点击，又不至于把 CPU 烧起来（一次调试通常几十步）。
+POLL_SECONDS = 0.06
+# 单步之间不应该有可见的停顿：用户点「单步」就是要「走一步然后停」。
+MAX_WAIT_SECONDS = 3600
+
+
+def _atomic_write(path, data):
+    """先写临时文件再 replace。父进程每 300ms 读一次，读到半截 JSON 会直接抛异常。"""
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+class RfDebugListener:
+    ROBOT_LISTENER_API_VERSION = 2
+
+    def __init__(self):
+        # `--listener` 冒号分隔参数，Windows 路径里的冒号会被当分隔符切碎，所以走环境变量。
+        self.dir = os.environ.get('AUTOCASE_DEBUG_DIR') or ''
+        self.index = 0
+        self.depth = 0
+        self.test = ''
+        # 已经消费过的控制命令版本号。所有放行都由「rev 变大」触发，
+        # 这样「继续 → 单步 → 继续」反复切换不会漏掉中间任何一次。
+        self.seen_rev = 0
+        self.auto = False
+        self.stopped = False
+        self.last_error = ''
+        # 这一步在闸门里等了多久（毫秒），算步骤耗时时要从 robot 给的 elapsedtime 里扣掉。
+        self.waited_ms = 0
+        self.state = self._load_state()
+        self.total = len(self.state.get('steps') or [])
+        self.state['status'] = 'running'
+
+    # ---------- 文件协议 ----------
+
+    def _path(self, name):
+        return os.path.join(self.dir, name) if self.dir else ''
+
+    def _load_state(self):
+        path = self._path(STATE_FILE)
+        if not path or not os.path.exists(path):
+            return {'status': 'running', 'index': 0, 'total': 0, 'steps': [], 'error': None}
+        try:
+            with open(path, encoding='utf-8') as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {'status': 'running', 'index': 0, 'total': 0, 'steps': [], 'error': None}
+
+    def _save(self, **fields):
+        if not self.dir:
+            return
+        self.state.update(fields)
+        self.state['index'] = self.index
+        self.state['total'] = self.total
+        try:
+            _atomic_write(self._path(STATE_FILE), self.state)
+        except OSError:
+            # 写不进去不该把回放带崩：父进程读不到状态最多是界面不动，
+            # 但 listener 抛异常会让整个用例失败，那是更坏的结局。
+            pass
+
+    def _read_control(self):
+        path = self._path(CONTROL_FILE)
+        if not path or not os.path.exists(path):
+            return {}
+        try:
+            with open(path, encoding='utf-8') as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
+    def _mark(self, **fields):
+        steps = self.state.get('steps') or []
+        if 0 <= self.index < len(steps):
+            steps[self.index].update(fields)
+
+    def _breaks(self):
+        """断点步骤号集合。每次现读：运行中随时加断点要能立刻生效。
+
+        读不到就当没有断点——断点是个辅助功能，不该因为文件半截就卡住整个回放。
+        """
+        raw = self._read_control().get('breaks') or []
+        breaks = set()
+        for item in raw:
+            try:
+                breaks.add(int(item))
+            except (TypeError, ValueError):
+                continue
+        return breaks
+
+    # ---------- 闸门 ----------
+
+    def _gate(self, force_pause=False):
+        """返回 False 表示该收摊了。force_pause 用于失败后强制停住。"""
+        if force_pause:
+            self.auto = False
+        deadline = time.monotonic() + MAX_WAIT_SECONDS
+        announced = False
+        while True:
+            if self.stopped:
+                return False
+            ctrl = self._read_control()
+            if ctrl.get('stop'):
+                self.stopped = True
+                self._save(status='stopped')
+                return False
+            mode = ctrl.get('mode') or 'pause'
+            rev = int(ctrl.get('rev') or 0)
+            if rev > self.seen_rev:
+                self.seen_rev = rev
+                self.auto = (mode == 'run')
+                if mode in ('run', 'step'):
+                    return True
+            if self.auto:
+                return True
+            if time.monotonic() > deadline:
+                # 父进程失联（比如被强杀）时不能永远挂着，否则 robot 进程收不掉。
+                return False
+            if not announced:
+                announced = True
+                # 失败和断点是两种需要人处理的状态，前者提示「浏览器还开着」，
+                # 后者提示「断在这里，点继续」。统一改写成 paused 会把这个区别抹掉。
+                if self.state.get('status') not in ('failed', 'breakpoint'):
+                    self._save(status='paused', current=self.index + 1)
+            time.sleep(POLL_SECONDS)
+
+    # ---------- Robot 回调 ----------
+
+    def start_test(self, name, attrs):
+        self.test = name
+        self.index = 0
+        self.depth = 0
+        self._save(test=name)
+
+    def start_keyword(self, name, attrs):
+        self.depth += 1
+        # 只有顶层的关键字才算「一步」。FOR / IF 这类结构不是关键字，靠 type 排除。
+        if self.depth != 1 or attrs.get('type') != 'Keyword':
+            return
+        step_no = self.index + 1
+        # 断点：这一步在执行前要先停一下。把它当成一次「强制暂停」处理——
+        # 不能只是把 auto 设成 False 就完事，那样用户点过一次「继续」之后
+        # auto 又变 True，下一轮跑到同一个断点（循环里很常见）就悄悄溜过去了。
+        if step_no in self._breaks():
+            self.auto = False
+            self._save(status='breakpoint', current=step_no)
+        wait_from = time.monotonic()
+        if not self._gate():
+            return
+        # robot 的关键字计时在 listener 回调之前就开始了，所以在闸门里等用户点
+        # 「单步」的那几秒会被算进这一步的耗时。不扣掉的话，一个瞬间完成的
+        # Log 会显示 4384ms，用户会以为脚本慢得离谱。
+        self.waited_ms = (time.monotonic() - wait_from) * 1000
+        # 名字上报回去，父进程拿它和源码第 index 行比对：人名对不上就说明
+        # 源码被改过或脚本里有循环，行号高亮会漂——这种情况必须让用户看见，
+        # 而不是给一个看起来精确、实际错位的行号。
+        self._mark(status='running', actual=name)
+        self._save(status='running', current=self.index + 1, error=None)
+
+    def end_keyword(self, name, attrs):
+        if self.depth == 1 and attrs.get('type') == 'Keyword':
+            ok = attrs.get('status') == 'PASS'
+            elapsed = attrs.get('elapsedtime')
+            ms = None
+            if elapsed is not None:
+                ms = max(0, int(elapsed) - int(self.waited_ms))
+            self._mark(status='ok' if ok else 'failed', ms=ms,
+                       error=None if ok else (self.last_error or '这一步执行失败'))
+            self.waited_ms = 0
+            self.index += 1
+            if ok:
+                self._save(status='running', current=self.index)
+            else:
+                message = self.last_error or '这一步执行失败'
+                self._save(status='failed', error=message, current=self.index,
+                           browser='open')
+                self.last_error = ''
+                # 失败即停，且**不往下走**：用例没结束，teardown 不会跑，
+                # 浏览器窗口留在失败现场。
+                self._gate(force_pause=True)
+                self._save(status='running', error=None)
+        self.depth -= 1
+
+    def log_message(self, message):
+        if message.get('level') == 'FAIL':
+            self.last_error = str(message.get('message') or '')[:400]
+
+    def close(self):
+        if not self.stopped:
+            self._save(status='done', current=self.index)

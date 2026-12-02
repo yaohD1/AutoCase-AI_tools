@@ -276,9 +276,12 @@ def public_step(step):
         # index：不唯一时用户点的是第几个匹配（降级定位要用），前端据此显示「将取第 2 个」。
         # relation：这一条到底有没有落在目标上（self/ancestor/descendant/other/gone），
         # 前端据此把「唯一但指错」的候选标出来——以前这种候选和真正可靠的看起来一模一样。
+        # volatile：这条定位里写着会随页面数据变的数字（916终端总数）。
+        # 前端排序时要把它沉底，和在步骤上标「这条会跟着数据失效」都靠这个标记。
         out['target']['candidates'] = [
             {'kind': c['kind'], 'desc': c['desc'], 'count': c['count'],
-             'index': c.get('index'), 'relation': c.get('relation')}
+             'index': c.get('index'), 'relation': c.get('relation'),
+             'volatile': bool(c.get('volatile'))}
             for c in step['target']['candidates']
         ]
         if step['target'].get('primary'):

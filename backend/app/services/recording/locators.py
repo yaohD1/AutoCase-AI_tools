@@ -29,8 +29,11 @@ PW_SEMANTIC_KINDS = ('role', 'label', 'placeholder', 'role_bare', 'text', 'testi
 # 但它含长数字串、有可能是自增序号，所以让位给 testid / 干净 id / name / aria / label。
 # rf_class_part 排在 rf_row_scoped 之后、rf_css 之前：class 名字是「标记语言里的命名」，
 # 比文本 xpath 弱（文本是用户看到的东西），但比 css 结构路径强得多——它不依赖元素在第几个位置。
+# rf_num_wild 排在 rf_class_part 之后、rf_css 之前：它是「文本定位把数字换成通配」的版本，
+# 比原样的文本稳（数字不变它也能命中），但仍不如 class 名字直接，所以让 class 先出。
 RF_KINDS = ('rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_id_loose',
-            'rf_xpath', 'rf_text_leaf', 'rf_row_scoped', 'rf_class_part', 'rf_css')
+            'rf_xpath', 'rf_text_leaf', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild',
+            'rf_css')
 RF_SEMANTIC_KINDS = ('rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_id_loose',
                      'rf_xpath', 'rf_class_part')
 # 排序优先级：Playwright 组在前，RF 组在后。rank() 给出的主定位只用于 Playwright 预览。
@@ -104,6 +107,29 @@ _SEQUENTIAL_ID = re.compile(
     r'[-_]?\d+$',
     re.I,
 )
+
+# 文本里出现数字：这条文本定位会随页面数据一起变（「916终端总数」明天就是 917）。
+# 不是一票否决，只是让它在排序里沉底——没有更好的候选时它仍然能用。
+# 只认半角数字，和 values._NUMBER_RE 同一套口径：全角数字被算成「不含数字」，
+# 最坏是少降一级，不会把好定位误判成会变的。
+_TEXT_DIGIT = re.compile(r'[0-9]')
+# 连续的一串数字（连同千分位和小数点）算一整段：「1,234」是一个数，不是一个 1 加一个 234。
+_NUM_RUN = re.compile(r'[0-9][0-9,.]*')
+# 锚文本至少两个字符。一个「元」「条」「台」单独当锚点会命中一大片，
+# 那不是定位，是碰运气——宁可这一档不给候选，让用户看到警告。
+MIN_ANCHOR_CHARS = 2
+# 锚点的「分量」：一个汉字算 1，一个半角字符算 0.5，加起来要到 2 才算够。
+# 只数字符数会让「UE」这种两字母片段过线——它当锚点等于没锚，页面上随便一个
+# UE1221、UE2 都会被命中，只是恰好当前页只有一个才显得「唯一」。
+MIN_ANCHOR_WEIGHT = 2.0
+_CJK = re.compile(r'[\u3400-\u9fff\uf900-\ufaff]')
+# 锚点必须以文字开头（汉字、字母）。撇开标点的段落（「% 今日」）当锚点没有意义：
+# 通配表达式只剔数字和常见标点，% 会原样留在里面，等式永远不成立。
+_WORD_HEAD = re.compile(r'[^\W\d_]')
+# 通配定位里要剔掉的字符：数字、千分位、小数点，加上常见的分隔标点。
+# 剔完剩下的才是「这个元素叫什么」，任何文字都不能进这张表——
+# 多剔一个字，「终端总数」和「终端数量」就会被当成同一个。
+_DROP_CHARS = '0123456789,. :/-'
 
 
 # ---- class 里的「名字部分」：CSS Modules / BEM 的稳定那半截 ----
@@ -417,6 +443,80 @@ def text_variants(snap):
     return out
 
 
+def num_anchor(text):
+    """从「916终端总数」里取出不会变的那一截：「终端总数」。
+
+    提取变量的目标天然是「数字 + 标签」：数字每次回放都不一样，标签是给人看的、
+    永远不变。把数字段切掉，剩下的最长一段就是能拿去当锚点的东西。
+
+    切的时候按「整串数字」切（1,234 算一个），而不是按单个数字字符切——
+    否则「1,234 元」会剩下一个「，」和「元」，拼不回原来的意思。
+
+    两条例外都来自实测：
+
+    - 分量不够的段不要（单个「元」「条」，或两个字母的「UE」）。拿它定位会命中一大片，
+      只是当前页面恰好只有一个才显得唯一——那不是「更好」，是把一个明确的失败
+      换成一个可能取错值的成功。
+    - 不以文字开头的段不要（「在线率 1.75% 今日」里的「% 今日」）。通配表达式
+      只剔数字和常见标点，`%` 会留在里面，等式永远不成立——这种候选生成了也数不到，
+      只会把候选列表搅乱。
+    """
+    text = text or ''
+    if not _TEXT_DIGIT.search(text):
+        return None
+    parts = [part.strip() for part in _NUM_RUN.split(text)]
+    parts = [part for part in parts
+             if len(part) >= MIN_ANCHOR_CHARS
+             and _anchor_weight(part) >= MIN_ANCHOR_WEIGHT
+             and _WORD_HEAD.match(part)]
+    return max(parts, key=len) if parts else None
+
+
+def _anchor_weight(part):
+    """锚点够不够「有分量」：汉字按 1 算，半角字符按 0.5 算。
+
+    「终端总数」4 分、「总价」2 分，都够；「UE」1 分，不够——它出现在
+    「UE1220 5/7」这种设备型号里，拿两字母去定位，页面上 UE2、UE1221 全会命中。
+    """
+    cjk = sum(1 for ch in part if _CJK.match(ch))
+    return cjk + (len(part) - cjk) / 2.0
+
+
+def num_wild_expr(tag, anchor):
+    """把锚文本写成「数字随便变、标签必须一模一样」的最内层定位。
+
+    条件是「把这段文字里的数字和标点全剔掉之后，剩下正好是锚文本」，分两半：
+
+    - `translate(normalize-space(.), 数字和标点, '') = 锚`
+      「916终端总数」剔完是「终端总数」→ 成立；
+      「289监控终端总数」剔完是「监控终端总数」→ 不成立。
+      这一条是整条表达式的关键。只写 contains 的话，页面上但凡有个
+      「监控终端总数」，卡片就会同时命中两张，通配候选直接不唯一、白做。
+    - `normalize-space(.) != 锚`
+      排除标签节点本身（文本正好就是「终端总数」）。少了这半句，最内层约束
+      会把标签节点也选中，回放时读出来一个数字都没有 —— 比原来那条立刻报错还难查。
+
+    剔的字符只有数字和标点空格，不含任何文字：文字一参与，单位（件、台、元）
+    就会让等式不成立。这类目标会退回原文本定位，不会取到错值。
+    """
+    lit = _xpath_literal(anchor)
+    cond = ('(translate(normalize-space(.), %s, %s) = %s'
+            ' and normalize-space(.) != %s)'
+            % (_xpath_literal(_DROP_CHARS), _xpath_literal(''), lit, lit))
+    return '//%s[%s][not(descendant::%s[%s])]' % (tag, cond, tag, cond)
+
+
+def mark_volatile(spec, text):
+    """文本里带数字的候选打一个「会变」标记，排序时沉底。
+
+    不删：如果页面上没有任何别的可用定位，它就是唯一能跑的那条，
+    删掉只会让这一步彻底没有定位。沉底的意义是「有更好的就先别用它」。
+    """
+    if _TEXT_DIGIT.search(text or ''):
+        spec['volatile'] = True
+    return spec
+
+
 def build_specs(snap):
     """根据录制快照生成候选描述。每项包含调用 Playwright 所需的方法和参数。"""
     specs = []
@@ -440,7 +540,7 @@ def build_specs(snap):
                               {'exact': True}))
     text = snap.get('text')
     if text and len(text) <= 40 and snap.get('tag') in PW_TEXT_TAGS:
-        specs.append(_pw_spec('text', 'get_by_text', [text], {'exact': True}))
+        specs.append(mark_volatile(_pw_spec('text', 'get_by_text', [text], {'exact': True}), text))
         # textContent 口径的补充候选：两行卡片按钮只有这一条命得中（见 text_variants）。
         # 只补在「元素本身有渲染文本」的情况下——innerText 为空而 textContent 有字的，
         # 基本是 <svg><title>、display:none 的提示语这类不可见内容；getByText 会命中那个
@@ -448,7 +548,8 @@ def build_specs(snap):
         # 比退回结构定位更糟。kind 仍是 text，排在同组末尾，顶不掉上面那条。
         for value in text_variants(snap)[1:]:
             if len(value) <= 40:
-                specs.append(_pw_spec('text', 'get_by_text', [value], {'exact': True}))
+                specs.append(mark_volatile(
+                    _pw_spec('text', 'get_by_text', [value], {'exact': True}), value))
     if snap.get('css'):
         specs.append(_pw_spec('css', 'locator', [snap['css']]))
 
@@ -507,6 +608,7 @@ def build_specs(snap):
     role_attr = snap.get('role_attr')
     # 两种文字口径各投一遍：innerText 版在最前（更接近用户所见），textContent 版跟在后面。
     # 两行字的卡片按钮只有后面那条命得中——XPath 的 normalize-space() 看的是 textContent。
+    wild_seen = set()
     for value in text_variants(snap):
         if len(value) > 40:
             continue
@@ -514,10 +616,12 @@ def build_specs(snap):
         # 隐式 role 不能这么写（真实 <button> 上没有 role 属性），所以标签名单独出一条。
         if role_attr:
             expr = '//*[@role=%s][normalize-space(.)=%s]' % (_xpath_literal(role_attr), _xpath_literal(value))
-            specs.append(_spec('rf_xpath', 'locator', ['xpath=' + expr], 'rf xpath:' + expr))
+            specs.append(mark_volatile(
+                _spec('rf_xpath', 'locator', ['xpath=' + expr], 'rf xpath:' + expr), value))
         if tag in TEXT_TAGS:
             expr = '//%s[normalize-space(.)=%s]' % (tag, _xpath_literal(value))
-            specs.append(_spec('rf_xpath', 'locator', ['xpath=' + expr], 'rf xpath:' + expr))
+            specs.append(mark_volatile(
+                _spec('rf_xpath', 'locator', ['xpath=' + expr], 'rf xpath:' + expr), value))
         elif tag:
             # div / section 这类容器：直接写 //div[normalize-space(.)='X'] 会把祖先全算进来
             # （一行文字的 div 按钮实测命中 4 个：自己 + 三层父容器），所以以前整类跳过，
@@ -526,7 +630,19 @@ def build_specs(snap):
             # 不会把重复内容误判成唯一（实测见 test_recording_rf_text_leaf）。
             leaf = 'normalize-space(.)=%s' % _xpath_literal(value)
             expr = '//%s[%s][not(descendant::%s[%s])]' % (tag, leaf, tag, leaf)
-            specs.append(_spec('rf_text_leaf', 'locator', ['xpath=' + expr], 'rf text:' + value))
+            specs.append(mark_volatile(
+                _spec('rf_text_leaf', 'locator', ['xpath=' + expr], 'rf text:' + value), value))
+
+        # 提到变量的目标天然长成「916终端总数」：数字每次回放都变，标签永远不变。
+        # 上面那些候选把整段文字写进 xpath，数据一更新就命中 0，所以再补一条只认标签的。
+        # 同一个锚文本只生成一次：text 和 text_flat 两种口径经常切出同一段。
+        if tag and _TEXT_DIGIT.search(value):
+            anchor = num_anchor(value)
+            if anchor and anchor not in wild_seen:
+                wild_seen.add(anchor)
+                expr = num_wild_expr(tag, anchor)
+                specs.append(_spec('rf_num_wild', 'locator', ['xpath=' + expr],
+                                   'rf num:' + anchor))
 
     if snap.get('css'):
         specs.append(_spec('rf_css', 'locator', ['css=' + snap['css']], 'rf css:' + snap['css']))
@@ -714,14 +830,46 @@ def false_positive(item):
     return item.get('relation') == 'other'
 
 
+def prefer_key(candidate, framework):
+    """组内排序键：默认按该框架的语义强度排，含数字的文本候选一律沉底。
+
+    `volatile` 是「这条定位里写着会随数据变的数字」的标记（见 mark_volatile）。
+    沉底而不是删除：页面上没有别的可用定位时，它仍然是唯一能跑的那条，
+    删掉只会让这一步彻底没有定位。沉底的意义是「有更稳的就别用它」。
+
+    沉到哪儿也要挑：RF 有数字通配候选（rf_num_wild），它比原样文本稳，
+    所以会变的那条排在通配之后；PW 没有通配，就排在 class 名字之后、css 结构路径之前。
+    """
+    if framework == 'robot-selenium':
+        order, floor = RF_PREFERENCE, RF_PREFERENCE.index('rf_num_wild')
+    else:
+        order, floor = PW_KINDS, PW_KINDS.index('class_part')
+    kind = candidate.get('kind')
+    idx = order.index(kind) if kind in order else len(order)
+    if candidate.get('volatile'):
+        idx = max(idx, floor + 0.5)
+    return idx
+
+
 def rank(counted):
     """counted: [{'kind', 'desc', 'count', ...}]。返回 (主定位或 None, 排序后的候选)。
 
     排序按 PRIORITY，同一类型内保持原顺序。主定位为优先级最高、count == 1 且
     确实命中目标的候选——只数到 1 个还不够，还得是「对的那一个」。
+
+    rank 的结果只当 Playwright 的主定位用（RF 走 pool_for）。含数字的文本候选在这里
+    也要沉到 class 之后：否则 primary 会指向一条「今天能跑、明天命中 0」的定位，
+    而 RF 那边已经换成不会变的那条，两套框架给出的结果就对不上了。
     """
     order = {kind: i for i, kind in enumerate(PRIORITY)}
-    ordered = sorted(counted, key=lambda c: order.get(c['kind'], len(PRIORITY)))
+
+    def _key(candidate):
+        idx = order.get(candidate.get('kind'), len(PRIORITY))
+        if candidate.get('volatile'):
+            idx = max(idx, order['class_part'] + 0.5)
+        return idx
+
+    ordered = sorted(counted, key=_key)
     primary = next((c for c in ordered if c['count'] == 1 and hits_target(c)), None)
     if primary is None:
         # 有唯一候选但全被判成假阳性。不直接判 ambiguous：那种情况会让本来能录的
@@ -745,11 +893,9 @@ def pool_for(framework, counted):
     """目标框架能用的候选，已按该框架的偏好排好序。"""
     if framework == 'robot-selenium':
         pool = [c for c in counted if c['kind'] in RF_KINDS]
-        return sorted(pool, key=lambda c: RF_PREFERENCE.index(c['kind']))
-    pool = [c for c in counted if c['kind'] in PW_KINDS]
-    order = {kind: i for i, kind in enumerate(PW_KINDS)}
-    pool.sort(key=lambda c: order[c['kind']])
-    return pool
+    else:
+        pool = [c for c in counted if c['kind'] in PW_KINDS]
+    return sorted(pool, key=lambda c: prefer_key(c, framework))
 
 
 def best_effort(framework, counted):
@@ -795,13 +941,19 @@ def status_of(primary):
     return 'unique'
 
 
-def stale_check(previous_desc, primary):
+def stale_check(previous_desc, primary, previous=None):
     """停止录制时重新校验：唯一性是否还在、主定位是否还是同一个。
 
     返回 'unique' / 'fragile' / 'ambiguous' / 'stale'。stale 表示定位还唯一，但指向的已经不是录制时那一个。
+
+    `previous` 传进来时会多一种判断：原来那条带着会变的数字、新选的这条不带，
+    说明是我们把它换成了更稳的候选，不是页面改了版。这种情况标 stale 会把人
+    引去查一个根本没发生的改版，所以按新定位本身的状态报。
     """
     if primary is None:
         return 'ambiguous'
     if primary['desc'] != previous_desc:
+        if previous and previous.get('volatile') and not primary.get('volatile'):
+            return status_of(primary)
         return 'stale'
     return status_of(primary)

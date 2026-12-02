@@ -85,6 +85,14 @@ def migrate_db(app: Flask):
             cols = [r[1] for r in cur.fetchall()]
             if 'teardown_json' not in cols:
                 cur.execute("ALTER TABLE recording_drafts ADD COLUMN teardown_json TEXT")
+            # 「只收拢步骤、不进动作库」的局部动作定义。它们不在 .autocase/actions.json
+            # 里，存档不带一份，续录后那些调用就都成了「动作已删除」。
+            if 'local_actions_json' not in cols:
+                cur.execute("ALTER TABLE recording_drafts ADD COLUMN local_actions_json TEXT")
+            # 分组名（id/name/desc）。成员靠步骤上的 group 字段，这张表只补名字；
+            # 老存档没有这一列，读出来就是没有分组，不需要回填。
+            if 'groups_json' not in cols:
+                cur.execute("ALTER TABLE recording_drafts ADD COLUMN groups_json TEXT")
         # 执行测试的 AI 诊断结果：跟着某一次运行走，存成 JSON 列。
         cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='test_runs'")
         if cur.fetchone():

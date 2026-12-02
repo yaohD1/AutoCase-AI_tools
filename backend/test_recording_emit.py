@@ -372,6 +372,24 @@ class EmitTest(unittest.TestCase):
         self.assertNotIn('plan.target_path', prompt)
         self.assertNotIn('project_style', prompt)
 
+    def test_prompt_makes_a_keyword_per_group(self):
+        """分组要写成具名函数/关键字，正文只留一行调用。"""
+        steps = emit._steps_for_prompt(
+            [dict(_rf_step(), group='g1')], 'robot-selenium',
+            groups=[{'id': 'g1', 'name': '登录网管'}])
+        self.assertEqual('登录网管', steps[0].get('group'), '步骤上给的是组名，不是组 id')
+        payload = {'framework': 'robot-selenium', 'target_path': TARGET, 'steps': steps,
+                   'groups': [{'name': '登录网管', 'from': 1, 'to': 1}]}
+        prompt = emit._prompt(payload)
+        self.assertIn('payload.groups', prompt)
+        self.assertIn('*** Keywords ***', prompt)
+        # 不写「调用几次才抽」：段只出现一次，加这种门槛会让写手以为没生效。
+        self.assertNotIn('调用多次', prompt)
+
+    def test_prompt_silent_about_groups_when_there_are_none(self):
+        prompt = emit._prompt({'framework': 'robot-selenium', 'target_path': TARGET, 'steps': []})
+        self.assertNotIn('payload.groups', prompt)
+
     def test_plan_json_survives_code_fence_and_chatter(self):
         """模型常把 JSON 包进 ```json 或前面加一句废话，都要能抠出来。"""
         plan, error = emit._extract_plan('好的，任务书如下：\n```json\n{"steps": [{"no": 1}]}\n```\n')

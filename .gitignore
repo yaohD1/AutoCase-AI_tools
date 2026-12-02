@@ -69,8 +69,11 @@ coverage/
 .tmp-spike/
 
 # ---- shots/：验证脚本要提交，截图和运行时导出不提交 ----
-# 下划线前缀是「临时」的约定（_check_xxx.png、_anim_xxx.png）；仓库里留存的是
-# 功能截图（agent-*.png 这类）和深浅色主题对照图（th-dark-* / th-light-*）。
+# 截图一律不进仓库：一轮验证就是几十张、几十 MB，本来也只是一次性产物。
+# 忽略规则只挡未跟踪文件，已经跟踪的老截图（README 引用的 home/cases/export 等）
+# 不受影响，照常能被 git 更新。
+# 确实要把某张图放进仓库时，显式加：git add -f shots/xxx.png
+shots/*.png
 shots/_*.png
 shots/_*.json
 shots/_*.txt
@@ -126,3 +129,15 @@ opencode.promptlab-*.json
 # 一轮几十 MB 且随会话变；它只是用来看效果的，不是交付物。
 # 原型需要留档时另存到 docs/（截图仍走上面的 docs/*.png 规则），不要从这里提交。
 .tmp/
+# .tmp/ 只挡名字正好是 .tmp 的目录，带后缀的同款工作区（.tmp-ai-locate、.tmp-pick、
+# .tmp-spike 这类）以前漏干净，连 auth.json 里的登录 token 都跟着提交了。
+# 统一按前缀挡：.tmp- 开头的目录和根目录下的 .tmp-*.png 一次性探针图。
+.tmp-*/
+.tmp-*.png
+# 调试时 curl 下来的接口快照（cur.json / cur2.json），一次性产物
+cur*.json
+
+# 并行测试 runner 的产物：失败日志和「各文件实测耗时」缓存。
+# 耗时是每台机器各自的数字，提交了只会让别的机器分片分错。
+backend/.test-logs/
+backend/.test-times.json

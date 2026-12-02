@@ -1,0 +1,278 @@
+"""调试执行：把**生成好的脚本**一步一步跑，能暂停、单步，失败时把浏览器留在现场。
+
+和 `debug.py` 的区别要说清楚，两个名字很像但解决的不是一回事：
+
+- `debug.py` 调试的是**录制 IR**——自己解释执行，不碰生成物；
+- 这里调试的是**生成物**（.robot / .spec.ts）——由框架自己去跑，我们只在步骤边界插桩。
+
+`debug.py` 那套能拿到「第几步、命中几个元素」，因为步骤是我们自己解释的；这里拿不到，
+框架只告诉我们「第几个关键字、成功还是失败」。所以这里显示的是**代码行**，
+行号靠解析源码 + 按顺序对齐得来。
+
+为什么不是通用调试器（pdb / debugpy / DAP）：
+生成物里一行就是一个关键字，`点击按钮` 这一行内部是 Selenium 的几十行。停在这几十行
+中间对人没有意义——真正要看的是「点完这一下，页面变成什么样了」。停在关键字边界
+既够用，又不用接管目标项目的 Python 进程（那会把 robot 自己的异常处理搅乱）。
+"""
+import json
+import os
+import re
+import threading
+from pathlib import Path
+
+# 解析源码时最多认这么多步：一条用例超过这个数基本是模板生成的，
+# 再多给前端也看不过来，而且 state.json 每步都要重写一遍。
+MAX_STEPS = 500
+
+SECTION_RE = re.compile(r'^\*{2,}\s*(.*?)\s*\*{2,}\s*$')
+# Robot 的单元格分隔是「2 个以上空格」或制表符，单个空格是单元格内容的一部分
+# （`Go To    https://a b` 里那个空格属于参数）。
+CELL_RE = re.compile(r'\t| {2,}')
+# 用例级的设置项，不是执行步骤，不该出现在步骤列表里。
+SETTING_RE = re.compile(r'^\[\s*(documentation|tags|setup|teardown|timeout|template)\s*\]',
+                        re.IGNORECASE)
+# `${x}=    Evaluate    ...` 的第一个单元格是赋值目标，不是关键字名。
+# 不剥掉的话步骤列表里全是 `${options}=`、`${file}=`，用户根本看不出这步在干什么。
+ASSIGN_RE = re.compile(r'^[$@&]\{[^}]*\}=?$')
+
+
+class DebugError(Exception):
+    pass
+
+
+def _norm(name):
+    """`BuiltIn.Log` 和源码里的 `Log` 是同一个关键字，比对时要去掉库前缀。"""
+    return (name or '').split('.')[-1].strip().lower()
+
+
+def parse_robot_steps(path, test_name=None):
+    """把 .robot 源文件解析成「第几行是什么步骤」。
+
+    Robot 3.1.2 不给位置信息（listener 的 attrs 里没有 lineno，TestSuiteBuilder 解析
+    出来的 keyword 节点也没有），所以行号只能自己从源码里数。
+
+    只认 `*** Test Cases ***` 段里、指定用例名下的缩进行。`[Documentation]` 这类
+    设置项、注释、`...` 续行都不算步骤。
+    """
+    try:
+        lines = Path(path).read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError as exc:
+        raise DebugError('读不到源码文件：%s' % exc)
+
+    in_cases = False
+    current = None
+    # 按用例名分组：用例名对不上时还能退回第一个，不至于整页空白。
+    buckets = {}
+    order = []
+    for lineno, raw in enumerate(lines, 1):
+        head = SECTION_RE.match(raw)
+        if head:
+            in_cases = head.group(1).strip().lower() in ('test cases', 'test case', 'tasks', 'task')
+            current = None
+            continue
+        if not in_cases:
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        # 用例名行不缩进；步骤行必须以空格或制表符开头。
+        if raw[:1] not in (' ', '\t'):
+            current = stripped
+            if current not in buckets:
+                buckets[current] = []
+                order.append(current)
+            continue
+        if current is None:
+            continue
+        if SETTING_RE.match(stripped) or stripped.startswith('...'):
+            continue
+        cells = [cell for cell in CELL_RE.split(stripped) if cell]
+        while len(cells) > 1 and ASSIGN_RE.match(cells[0]):
+            cells = cells[1:]
+        if not cells or len(buckets[current]) >= MAX_STEPS:
+            continue
+        buckets[current].append({
+            'no': len(buckets[current]) + 1,
+            'name': cells[0],
+            'text': stripped,
+            'lineno': lineno,
+        })
+
+    if not buckets:
+        raise DebugError('在 %s 里没解析到「*** Test Cases ***」段或任何步骤' % Path(path).name)
+    matched = bool(test_name) and test_name in buckets
+    steps = buckets[test_name] if matched else buckets[order[0]]
+    for item in steps:
+        item.update({'status': 'pending', 'ms': None, 'error': None})
+    return steps, matched
+
+
+def _atomic_write(path, data):
+    tmp = str(path) + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp, str(path))
+
+
+class DebugRun:
+    """一次调试执行的父进程侧：管文件协议、给前端出状态、把命令写回去。"""
+
+    def __init__(self, run_id, workspace, case, artifacts):
+        self.run_id = run_id
+        self.workspace = Path(workspace) if workspace else None
+        self.case = case or {}
+        self.dir = Path(artifacts) / 'debug'
+        self.mode = 'pause'
+        self.rev = 1
+        self.steps = []
+        self.matched = False
+        self.error = None
+        # 断点步骤号（1-based）。空集合 = 一路跑到底。
+        self.breaks = set()
+
+    # ---------- 准备 ----------
+
+    def prepare(self, mode='pause'):
+        """解析源码、落初始状态。返回 self 便于链式调用。"""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        file = self.case.get('file') or ''
+        source = (self.workspace / file) if self.workspace and file else None
+        if source is None or not source.is_file():
+            raise DebugError('找不到用例文件：%s' % (file or '（空）'))
+        self.steps, self.matched = parse_robot_steps(source, self.case.get('title'))
+        self.mode = 'run' if mode == 'run' else 'pause'
+        _atomic_write(self.dir / 'state.json', {
+            'status': 'starting',
+            'index': 0,
+            'total': len(self.steps),
+            'current': None,
+            'steps': self.steps,
+            'error': None,
+            'test': self.case.get('title') or '',
+        })
+        _atomic_write(self.dir / 'control.json', {'mode': self.mode, 'rev': self.rev,
+                                                  'stop': False, 'breaks': []})
+        return self
+
+    def _write_control(self, stop=False):
+        """控制文件的唯一写入口。
+
+        断点存在这里而不是单独一个文件：listener 每步只读一次文件，
+        分成两份会让「暂停在第 3 步时加了个断点」这种操作产生竞态。
+        """
+        _atomic_write(self.dir / 'control.json', {
+            'mode': self.mode,
+            'rev': self.rev,
+            'stop': stop,
+            # 断点按步骤号升序，读出来的人和日志都好对。
+            'breaks': sorted(self.breaks),
+        })
+
+    def listener_path(self):
+        # 文件名必须写成 RfDebugListener.py（大驼峰），而且要**和类名完全一致**：
+        # robot 加载 `--listener xxx.py` 时是按文件名去找同名属性的，找不到就退回
+        # 整个模块，然后报「没有 ROBOT_LISTENER_API_VERSION」——报错和真正的原因
+        # 完全对不上，所以这里不能改成 snake_case。
+        return str(Path(__file__).with_name('RfDebugListener.py'))
+
+    def env(self):
+        return {'AUTOCASE_DEBUG_DIR': str(self.dir)}
+
+    # ---------- 读状态 ----------
+
+    def _read_state(self):
+        path = self.dir / 'state.json'
+        try:
+            with open(path, encoding='utf-8') as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {'status': 'starting', 'index': 0, 'total': len(self.steps),
+                    'steps': self.steps, 'error': None}
+
+    def state(self):
+        """给前端的一份快照。行号对不上的步骤会标出来，不假装精确。"""
+        raw = self._read_state()
+        steps = raw.get('steps') or []
+        drift = []
+        for item in steps:
+            actual = item.get('actual')
+            if actual and _norm(actual) != _norm(item.get('name')):
+                drift.append(item.get('no'))
+        return {
+            'run_id': self.run_id,
+            'status': raw.get('status') or 'starting',
+            'index': raw.get('index') or 0,
+            'total': raw.get('total') or len(steps),
+            'current': raw.get('current'),
+            'steps': steps,
+            'error': raw.get('error') or self.error,
+            'test': raw.get('test') or self.case.get('title') or '',
+            'file': self.case.get('file') or '',
+            'mode': self.mode,
+            'rev': self.rev,
+            'matched': self.matched,
+            # 有循环或源码被改过时，行号会漂。宁可明说，也不要给一个看着精确的错行号。
+            'drift': drift,
+            'browser': raw.get('browser'),
+            'breaks': sorted(self.breaks),
+        }
+
+    # ---------- 断点 ----------
+
+    def set_breaks(self, steps):
+        """整体替换断点集合。
+
+        刻意**不动 rev**：rev 是「放行」的计数器，加上一个断点不该让暂停中的
+        执行跑起来。界面上点一下断点，回放还在原地等，这才是对的。
+        """
+        clean = set()
+        for item in steps or []:
+            try:
+                value = int(item)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                clean.add(value)
+        self.breaks = clean
+        self._write_control()
+        return self.state()
+
+    # ---------- 写控制 ----------
+
+    def control(self, action):
+        mapping = {'continue': 'run', 'resume': 'run', 'pause': 'pause', 'step': 'step'}
+        if action not in mapping:
+            raise DebugError('不认识的调试命令：%s' % action)
+        self.mode = mapping[action]
+        self.rev += 1
+        self._write_control()
+        return self.state()
+
+    def release(self):
+        """收尾：让还挂在闸门上的 listener 走掉，别留着子进程。"""
+        self.rev += 1
+        self.mode = 'run'
+        try:
+            self._write_control(stop=True)
+        except OSError:
+            pass
+
+
+_registry = {}
+_registry_lock = threading.Lock()
+
+
+def register(dbg):
+    with _registry_lock:
+        _registry[dbg.run_id] = dbg
+    return dbg
+
+
+def current(run_id):
+    with _registry_lock:
+        return _registry.get(run_id)
+
+
+def drop(run_id):
+    with _registry_lock:
+        _registry.pop(run_id, None)

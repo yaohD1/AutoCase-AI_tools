@@ -130,6 +130,24 @@ class LocateNowTest(unittest.TestCase):
         self.assertEqual(out['index'], 1)
         self.assertEqual(out['count'], 3)
 
+    def test_chosen_multi_candidate_reports_its_index(self):
+        """手动选了「第 2 个」：弹层要在行上标出来，否则用户看不出自己选了什么。"""
+        target = {'candidates': [text_candidate(3)],
+                  'chosen': {'desc': "getByText('登录')", 'index': 1}}
+        out = self._run(target, FakeLocator(3, [{'index': 0, 'visible': True},
+                                                {'index': 1, 'visible': True},
+                                                {'index': 2, 'visible': True}]))
+        self.assertEqual(out['chosen'], "getByText('登录')")
+        self.assertEqual(out['chosen_index'], 1)
+
+    def test_chosen_unique_candidate_has_no_index(self):
+        """唯一命中的候选没有「第几个」：这里给 0 会让界面写成「第 1 个」。"""
+        target = {'candidates': [role_candidate(1)],
+                  'chosen': {'desc': "getByRole('button', { name: '登录' })", 'index': None}}
+        out = self._run(target, FakeLocator(1, [{'index': 0, 'visible': True}]))
+        self.assertEqual(out['chosen'], "getByRole('button', { name: '登录' })")
+        self.assertIsNone(out['chosen_index'])
+
     def test_no_frame_reports_reason(self):
         target = {'candidates': [role_candidate(1)]}
         out = self._run(target, FakeLocator(1), frame=None)
@@ -169,6 +187,70 @@ class LocateNowTest(unittest.TestCase):
         adopted = [row for row in out['candidates'] if row['adopted']]
         self.assertEqual(len(adopted), 1)
         self.assertEqual(adopted[0]['kind'], 'role')
+
+
+class ManualPickTest(unittest.TestCase):
+    """手动选候选：弹层里点一行就用它。
+
+    和「选第几个匹配」不是一回事——这里选的是「这条候选」，它本来就唯一命中，
+    所以 index 必须留空。编一个 0 出去，生成时会写成 .nth(0)。
+    """
+
+    def test_chosen_unique_candidate_has_no_index(self):
+        target = {'candidates': [role_candidate(1)],
+                  'chosen': {'desc': "getByRole('button', { name: '登录' })", 'index': None}}
+        cand, index, mode = emit._pick_locator(target, 'playwright-ts')
+        self.assertEqual(cand['kind'], 'role')
+        self.assertIsNone(index)
+        self.assertEqual(mode, 'chosen')
+
+    def test_chosen_multi_candidate_keeps_index(self):
+        target = {'candidates': [text_candidate(3)],
+                  'chosen': {'desc': "getByText('登录')", 'index': 2}}
+        cand, index, mode = emit._pick_locator(target, 'playwright-ts')
+        self.assertEqual(mode, 'chosen')
+        self.assertEqual(index, 2)
+
+    def test_chosen_dead_candidate_falls_back(self):
+        # 手选的那条此刻命不中（count=0）：不能采用，否则生成一条必错的定位。
+        # 落回自动挑选，界面上「存在·唯一」和真正写进脚本的东西才是同一个。
+        target = {'candidates': [role_candidate(1), text_candidate(0)],
+                  'chosen': {'desc': "getByText('登录')", 'index': None}}
+        cand, _, mode = emit._pick_locator(target, 'playwright-ts')
+        self.assertEqual(cand['kind'], 'role')
+        self.assertEqual(mode, 'unique')
+
+    def test_stale_index_falls_back_when_matches_shrink(self):
+        # 当初选的是「第 3 个」，页面现在只剩 1 个匹配：那个序号已经指向别人了，
+        # 不能因为 count 变成 1 就把它当成「用户选的唯一候选」照用。
+        target = {'candidates': [text_candidate(1)],
+                  'chosen': {'desc': "getByText('登录')", 'index': 2}}
+        cand, _, mode = emit._pick_locator(target, 'playwright-ts')
+        self.assertEqual(mode, 'unique')
+        self.assertEqual(cand['kind'], 'text')
+
+    def test_chosen_from_other_framework_ignored(self):
+        # 切过框架之后，另一套候选池里的 desc 不能再生效。
+        target = {'candidates': [rf_candidate()],
+                  'chosen': {'desc': "getByRole('button', { name: '登录' })", 'index': None}}
+        cand, _, mode = emit._pick_locator(target, 'robot-selenium')
+        self.assertEqual(cand['kind'], 'rf_xpath')
+        self.assertEqual(mode, 'unique')
+
+
+class ClearChosenTest(unittest.TestCase):
+    """取消手动指定要能回到自动挑选，否则挑错一次只能重新拾取（换别名，断言全要改）。"""
+
+    def test_clear_removes_chosen(self):
+        import threading
+        session = RecordingSession.__new__(RecordingSession)
+        session._steps = [{'no': 1, 'target': {'alias': 'a',
+                                               'chosen': {'desc': 'x', 'index': None}}}]
+        session._lock = threading.Lock()
+        session._snapshot_now = lambda: {}
+        with patch.object(RecordingSession, 'snapshot', lambda self: {}):
+            session._clear_chosen_now(1)
+        self.assertNotIn('chosen', session._steps[0]['target'])
 
 
 if __name__ == '__main__':

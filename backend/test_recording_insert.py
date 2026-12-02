@@ -1,0 +1,216 @@
+"""中间插一步：手动补点击/输入，和「就地续录」把新步骤落在锚点后面。
+
+两种补录解决的是同一个痛点——录完发现中间漏了一步，只能补到末尾再拖过去，
+步骤一长就拖不准。它们分工不同：
+- 已经停止录制：用「插入点击 / 输入」，元素靠拾取，这一步不会真的在页面上执行；
+- 还在录制：用「从这一步之后继续录制」，接下来录到的动作长在这里。
+
+两件事都必须守住：不许把「点击 → 标签页切换」拆开（那一步的绑定会断），
+以及锚点不能用编号（插入/删除都会重编号，编号一变就指错步骤）。
+"""
+import tempfile
+import unittest
+from pathlib import Path
+
+from app.services.recording import ir
+from app.services.recording.session import RecordingError, RecordingSession
+
+
+def _target(text, tag='span'):
+    step_target = ir.make_target(
+        {'tag': tag, 'text': text}, [],
+        {'kind': 'role', 'desc': "getByRole('%s', name='%s')" % (tag, text), 'count': 1},
+        'unique')
+    step_target['alias'] = text
+    return step_target
+
+
+class _Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp.name)
+        (self.ws / '.assets').mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def session(self, steps=None, picks=None):
+        session = RecordingSession('http://example.test/', workspace=str(self.ws))
+        session._steps = steps or []
+        session._picks = picks or []
+        return session
+
+    def step(self, step_type='click', no=1, text='提交'):
+        step = ir.make_step(step_type, no=no, target=_target(text), label=text,
+                            page_index=0)
+        return step
+
+    def fill_session(self):
+        return self.session([self.step(no=1), self.step(no=2, text='保存'),
+                             self.step(no=3, text='关闭')])
+
+
+class ActionInsertTest(_Base):
+    def test_insert_click_in_the_middle(self):
+        session = self.fill_session()
+        session.add_action_step({'type': 'click', 'target_alias': '保存'}, after_no=1)
+        steps = session._steps
+        self.assertEqual([s['no'] for s in steps], [1, 2, 3, 4])
+        self.assertEqual(steps[1]['type'], 'click')
+        self.assertEqual(steps[1]['target']['alias'], '保存')
+        self.assertEqual(steps[1]['source'], 'manual')
+        # 和录制的点击一致：默认带「先等可见」。
+        self.assertEqual(steps[1]['settle'], {'timeout': 5})
+
+    def test_append_when_no_anchor(self):
+        session = self.fill_session()
+        session.add_action_step({'type': 'click', 'target_alias': '关闭'})
+        self.assertEqual(session._steps[-1]['target']['alias'], '关闭')
+        self.assertEqual(session._steps[-1]['no'], 4)
+
+    def test_insert_fill_keeps_value(self):
+        session = self.fill_session()
+        session.add_action_step({'type': 'fill', 'target_alias': '保存', 'value': 'admin'},
+                                after_no=2)
+        step = session._steps[2]
+        self.assertEqual(step['type'], 'fill')
+        self.assertEqual(step['value'], 'admin')
+        # 输入没有「先等可见」这层语义，不该凭空多一个 settle。
+        self.assertNotIn('settle', step)
+
+    def test_empty_value_means_clear(self):
+        # 空串是合法值：回放时把输入框清空，和录制时删空一次是同一件事。
+        session = self.fill_session()
+        session.add_action_step({'type': 'fill', 'target_alias': '保存', 'value': ''}, after_no=1)
+        self.assertEqual(session._steps[1]['value'], '')
+
+    def test_missing_value_defaults_to_empty(self):
+        session = self.fill_session()
+        session.add_action_step({'type': 'fill', 'target_alias': '保存'}, after_no=1)
+        self.assertEqual(session._steps[1]['value'], '')
+
+    def test_reject_bad_type(self):
+        session = self.fill_session()
+        # 空值 / None 落回默认的 click（前端不传就是点击），真正要挡的是别的步骤类型。
+        for kind in ('select', 'goto', 'press'):
+            with self.assertRaises(RecordingError):
+                session.add_action_step({'type': kind, 'target_alias': '保存'}, after_no=1)
+
+    def test_reject_missing_target(self):
+        session = self.fill_session()
+        with self.assertRaises(RecordingError):
+            session.add_action_step({'type': 'click', 'target_alias': ''}, after_no=1)
+        with self.assertRaises(RecordingError):
+            session.add_action_step({'type': 'click', 'target_alias': '页面上没有这个名字'},
+                                    after_no=1)
+
+    def test_reject_overlong_value(self):
+        session = self.fill_session()
+        with self.assertRaises(RecordingError):
+            session.add_action_step({'type': 'fill', 'target_alias': '保存',
+                                     'value': 'x' * 501}, after_no=1)
+
+    def test_target_is_copied_not_shared(self):
+        """拾取对象还挂在 _picks 上，共享同一个 dict 会连带改掉拾取记录。"""
+        pick = {'target': _target('保存'), '_frame': None, 'page_index': 0, 'seq': 1}
+        session = self.session([self.step(no=1)], picks=[pick])
+        session.add_action_step({'type': 'click', 'target_alias': '保存'}, after_no=1)
+        session._steps[1]['target']['alias'] = '改过'
+        self.assertEqual(pick['target']['alias'], '保存')
+
+    def test_page_index_follows_target(self):
+        """元素是在第 2 个标签页上拾的：步骤要跟着走，否则生成时会写到错的页上。"""
+        pick = {'target': _target('保存'), '_frame': None, 'page_index': 2, 'seq': 1}
+        session = self.session([self.step(no=1)], picks=[pick])
+        session.add_action_step({'type': 'click', 'target_alias': '保存'}, after_no=1)
+        self.assertEqual(session._steps[1]['page_index'], 2)
+
+    def test_never_split_click_and_new_page(self):
+        """after_no 指着一个「点击 → 标签页切换」，只能插到这一对之后。"""
+        click = self.step(no=1)
+        new_page = ir.make_step('new_page', no=2, page_index=1)
+        tail = self.step(no=3, text='关闭')
+        session = self.session([click, new_page, tail])
+        session.add_action_step({'type': 'click', 'target_alias': '提交'}, after_no=1)
+        self.assertEqual([s['type'] for s in session._steps],
+                         ['click', 'new_page', 'click', 'click'])
+
+
+class InsertAnchorTest(_Base):
+    def _record(self, session, text, kind='click'):
+        """模拟录制线程落一步：_append_recorded + 重编号，返回刚落地的那一步。"""
+        step = self.step(kind, no=0, text=text)
+        session._append_recorded(step)
+        session._renumber()
+        return step
+
+    def test_recorded_step_lands_after_anchor(self):
+        session = self.session([self.step(no=1), self.step(no=2, text='保存'),
+                                self.step(no=3, text='关闭')])
+        session.set_insert_after(1)
+        self._record(session, '新点的一步')
+        aliases = [s['target']['alias'] for s in session._steps]
+        self.assertEqual(aliases, ['提交', '新点的一步', '保存', '关闭'])
+        self.assertEqual([s['no'] for s in session._steps], [1, 2, 3, 4])
+
+    def test_anchor_moves_forward_with_each_step(self):
+        """连续补录要保持先后顺序：第二、三步依次长在第一步后面。"""
+        session = self.session([self.step(no=1), self.step(no=2, text='保存')])
+        session.set_insert_after(1)
+        self._record(session, '第一步')
+        self._record(session, '第二步')
+        aliases = [s['target']['alias'] for s in session._steps]
+        self.assertEqual(aliases, ['提交', '第一步', '第二步', '保存'])
+        self.assertEqual(session.insert_after, 3)
+
+    def test_back_to_tail(self):
+        session = self.session([self.step(no=1), self.step(no=2, text='保存')])
+        session.set_insert_after(1)
+        session.set_insert_after(None)
+        self.assertIsNone(session.insert_after)
+        self._record(session, '末尾的')
+        self.assertEqual(session._steps[-1]['target']['alias'], '末尾的')
+
+    def test_anchor_falls_back_when_step_removed(self):
+        """锚点步骤被删后不能继续指着一个不在列表里的对象。"""
+        session = self.session([self.step(no=1), self.step(no=2, text='保存')])
+        session.set_insert_after(2)
+        session.remove_step(2)
+        self.assertIsNone(session.insert_after)
+        self._record(session, '末尾的')
+        self.assertEqual(session._steps[-1]['target']['alias'], '末尾的')
+
+    def test_anchor_rejects_unknown_no(self):
+        session = self.session([self.step(no=1)])
+        with self.assertRaises(RecordingError):
+            session.set_insert_after(9)
+        with self.assertRaises(RecordingError):
+            session.set_insert_after('abc')
+
+    def test_snapshot_exposes_anchor(self):
+        session = self.session([self.step(no=1), self.step(no=2, text='保存')])
+        self.assertIsNone(session.snapshot()['insert_after'])
+        session.set_insert_after(2)
+        self.assertEqual(session.snapshot()['insert_after'], 2)
+
+    def test_tail_step_points_at_anchor(self):
+        """就地插入时列表末尾是原有的后续步骤，输入合并/补地址必须看刚录的那一步。"""
+        session = self.session([self.step(no=1), self.step(no=2, text='保存')])
+        session.set_insert_after(1)
+        recorded = self._record(session, '新步')
+        self.assertIs(session._tail_step(), recorded)
+        self.assertEqual(session._tail_step()['target']['alias'], '新步')
+
+    def test_plain_append_without_anchor(self):
+        session = self.session([self.step(no=1)])
+        self._record(session, '末尾的')
+        self.assertEqual([s['target']['alias'] for s in session._steps], ['提交', '末尾的'])
+
+    def test_no_anchor_keeps_tail_semantics(self):
+        session = self.session([self.step(no=1)])
+        self._record(session, '末尾的')
+        self.assertEqual(session._tail_step()['target']['alias'], '末尾的')
+
+
+if __name__ == '__main__':
+    unittest.main()

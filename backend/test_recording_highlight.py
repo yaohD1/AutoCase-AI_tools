@@ -252,6 +252,73 @@ class HighlightTest(_Base):
             session.highlight(999, framework='playwright-ts')
 
 
+class PreviewCandidateTest(_Base):
+    """定位详情里悬停序号 → 在页面上框「**这一条候选**的第 n 个」。
+
+    难点在「这一条」：默认画框用的是自动挑选的候选，而序号属于用户展开的那一行。
+    两条候选的匹配顺序不一定一样（role 按 DOM、行锚定按行），只传序号会框到别的
+    元素上——那比不框更糟，用户会拿错的那个去确认「就是这个」。
+    """
+
+    def _prepare(self, nth=1):
+        session = self._start()
+        self._click_nth(session, nth)
+        step = self._wait_click_step(session)
+        return session, step
+
+    def test_preview_frames_the_named_candidate(self):
+        session, step = self._prepare()
+        candidates = step['target']['candidates']
+        # 默认框的是 matches 那条（role，命中 3 个）；指定另一条要能压过它。
+        narrow = [c for c in candidates if (c.get('count') or 0) == 1]
+        self.assertTrue(narrow, '这一步应当还有一条唯一命中的候选')
+        want = narrow[0]
+        result = session.highlight(step['no'], index=0, framework='playwright-ts',
+                                   desc=want['desc'])
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['desc'], want['desc'])
+        self.assertEqual(result['count'], 1)
+
+    def test_preview_picks_the_nth_of_that_candidate(self):
+        session, step = self._prepare()
+        multi = next(c for c in step['target']['candidates'] if (c.get('count') or 0) > 1)
+        result = session.highlight(step['no'], index=2, framework='playwright-ts',
+                                   desc=multi['desc'])
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['desc'], multi['desc'])
+        self.assertEqual(result['active'], 2, '第 3 个要是实心那个')
+        self.assertEqual(len(result['items']), 3)
+
+    def test_preview_does_not_touch_the_recipe(self):
+        session, step = self._prepare()
+        no = step['no']
+        multi = next(c for c in step['target']['candidates'] if (c.get('count') or 0) > 1)
+        before = session.snapshot()['steps'][no - 1]['target'].get('chosen')
+        session.highlight(no, index=2, framework='playwright-ts', desc=multi['desc'])
+        after = session.snapshot()['steps'][no - 1]['target']
+        self.assertEqual(after.get('chosen'), before, '预览只画框，不许写进录制数据')
+
+    def test_preview_of_a_candidate_that_is_gone_is_reported(self):
+        session, step = self._prepare()
+        result = session.highlight(step['no'], index=0, framework='playwright-ts',
+                                   desc="getByText('这一步没有这条候选')")
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['reason'], 'no_candidate')
+
+    def test_preview_of_a_missing_nth_is_not_silently_reset(self):
+        """页面少了一行时「第 5 个」凑不出来：宁可什么都不框，也不能框第 1 个冒充。
+
+        和准星的老规矩不同——准星要「至少框一个出来」，这里要的是「框的就是这个」。
+        """
+        session, step = self._prepare()
+        multi = next(c for c in step['target']['candidates'] if (c.get('count') or 0) > 1)
+        result = session.highlight(step['no'], index=99, framework='playwright-ts',
+                                   desc=multi['desc'])
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['reason'], 'out_of_range')
+        self.assertEqual(result['count'], 3)
+
+
 class ChosenTest(_Base):
     def _prepare(self, nth=1):
         session = self._start()

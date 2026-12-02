@@ -240,6 +240,20 @@ batchDeleteTestcases(ids) {
   stopTestRun(id) {
     return api.post(`/automation/testrun/runs/${id}/stop`)
   },
+  // 调试执行：跑生成好的脚本，一步一停，失败时浏览器留在现场
+  startDebugRun(payload) {
+    return api.post('/automation/testrun/debug', payload, { timeout: 120000 })
+  },
+  getDebugRun(id) {
+    return api.get(`/automation/testrun/debug/${id}`)
+  },
+  controlDebugRun(id, action) {
+    return api.post(`/automation/testrun/debug/${id}/control`, { action }, { timeout: 30000 })
+  },
+  // 断点整体替换：每次增删都发完整列表，避免增量在连点时丢事件
+  setDebugBreaks(id, steps) {
+    return api.post(`/automation/testrun/debug/${id}/breaks`, { steps })
+  },
   // 产物（失败截图）直接走 URL：<img src> 用不了 axios 的 baseURL，这里补上 /api 前缀
   testRunArtifactUrl(id, path) {
     return `/api/automation/testrun/runs/${id}/artifact?path=${encodeURIComponent(path)}`
@@ -344,8 +358,38 @@ batchDeleteTestcases(ids) {
   },
   // 封装：把连续的几步换成一个具名动作，原位置变成一次调用。
   // params 每项 {step, key, label, field}，不传就是不参数化。
-  groupRecordingAction(steps, name, desc = '', params = []) {
-    return api.post('/automation/recording/actions', { steps, name, desc, params })
+  // intoLibrary=false 表示只收拢步骤：动作只在本次会话里，不写动作库。
+  groupRecordingAction(steps, name, desc = '', params = [], intoLibrary = true) {
+    return api.post('/automation/recording/actions', {
+      steps, name, desc, params, into_library: intoLibrary,
+    })
+  },
+  // AI 起名：按这段步骤问模型要一个名字。要等几秒到十几秒，只在点按钮时调。
+  suggestRecordingActionName(steps) {
+    return api.post('/automation/recording/actions/name', { steps }, { timeout: 60000 })
+  },
+  // 后悔药：把「只收拢步骤」的动作补进动作库。
+  promoteRecordingAction(actionId) {
+    return api.post(`/automation/recording/actions/${actionId}/promote`)
+  },
+  // AI 自动分组：只出方案，不改流程。模型要几十秒，超时给足。
+  planRecordingGroups(steps = null) {
+    return api.post('/automation/recording/groups/plan', { steps }, { timeout: 300000 })
+  },
+  // 把方案落成段标记：步骤一步不动，也不进动作库。
+  applyRecordingGroups(groups) {
+    return api.post('/automation/recording/groups/apply', { groups }, { timeout: 120000 })
+  },
+  // 手动成组：框选几步包成一段。
+  markRecordingGroup(steps, name, desc = '') {
+    return api.post('/automation/recording/groups', { steps, name, desc })
+  },
+  renameRecordingGroup(gid, payload) {
+    return api.patch(`/automation/recording/groups/${gid}`, payload)
+  },
+  // 拆开分组：去标记，步骤留在原位（不是解封动作）。
+  clearRecordingGroup(gid) {
+    return api.delete(`/automation/recording/groups/${gid}`)
   },
   renameRecordingAction(actionId, payload) {
     return api.patch(`/automation/recording/actions/${actionId}`, payload)
@@ -404,6 +448,14 @@ batchDeleteTestcases(ids) {
   addRecordingCompare(payload) {
     return api.post('/automation/recording/compare', payload)
   },
+  // 手动补一步「点击 / 输入」：和录制得到的步骤同构，只是不会当场执行。
+  addRecordingAction(payload) {
+    return api.post('/automation/recording/action', payload)
+  },
+  // 就地续录：no 为空表示回到「插到列表末尾」。
+  setRecordingInsertAfter(no = null) {
+    return api.post('/automation/recording/insert-after', { no })
+  },
   addRecordingSlider(payload) {
     return api.post('/automation/recording/slider', payload, { timeout: 30000 })
   },
@@ -437,8 +489,10 @@ batchDeleteTestcases(ids) {
     return api.post('/automation/recording/download', payload, { timeout: 30000 })
   },
   // 在浏览器里把这一步的匹配元素全部框出来并编号，供人眼确认；index 省略就按当前选中的那个。
-  highlightRecordingStep(no, index = null, framework = null) {
-    return api.post('/automation/recording/highlight', { no, index, framework }, { timeout: 30000 })
+  // desc 是「框这一条候选」——定位详情里展开序号时要框的是那一行，不是自动挑选的那条。
+  highlightRecordingStep(no, index = null, framework = null, desc = null) {
+    return api.post('/automation/recording/highlight',
+      { no, index, framework, desc }, { timeout: 30000 })
   },
   clearRecordingHighlight() {
     return api.post('/automation/recording/highlight/clear', {}, { timeout: 30000 })

@@ -51,6 +51,11 @@
   <!-- 幕布的样式必须内联在这里：它要在 CSS 包下载完之前就已经画好，
        所以既不能用 token（那要等 JS 引进来），也不能放进 styles/ 目录。 -->
   <style>
+    /* 面板 / 嵌入 / 回放窗口不演启动幕（判断在上面），但它们的 CSS 包还没下载完。
+       不给一个底色，深色主题下会先闪一帧白再变暗；这两个值就是 tokens 里的
+       --boot-bg / --bg-page，只是必须内联才赶得上首帧。 */
+    html { background: #f5f7fa; }
+    html[data-theme="dark"] { background: #12161d; }
     #ac-boot {
       --boot-bg: #f5f7fa;
       --boot-line: rgba(19, 22, 28, .22);

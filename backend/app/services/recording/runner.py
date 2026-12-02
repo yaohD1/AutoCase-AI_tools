@@ -27,7 +27,7 @@ from pathlib import Path
 
 from app.models import db
 from app.models.test_run import TestRun
-from app.services.recording import detect, toolchain
+from app.services.recording import detect, rundebug, toolchain
 
 logger = logging.getLogger(__name__)
 
@@ -644,7 +644,7 @@ def cases_in(workspace, files):
     return {'framework': framework, 'cases': cases, 'root': str(root), 'missing': missing}
 
 
-def _rf_run(root, handle, selected, artifacts, report):
+def _rf_run(root, handle, selected, artifacts, report, debug=None):
     python = _rf_python(root)
     if not python:
         raise RunnerError('目标项目没有可用的 Python，无法执行 Robot 用例')
@@ -658,10 +658,17 @@ def _rf_run(root, handle, selected, artifacts, report):
     partial = {file: items for file, items in picked.items() if file not in whole}
 
     jobs = []
-    if whole:
-        jobs.append((whole, []))
-    for file, items in partial.items():
-        jobs.append(([file], [item['title'] for item in items]))
+    if debug is not None:
+        # 调试只跑一条：一份 state.json 只装得下一份步骤表，两条用例会互相覆盖，
+        # 界面上看到的就是「第 3 步」跳到另一条用例的第 3 步。调用方已经在入口拦过了。
+        case = selected[0]
+        picked = {case['file']: [case]}
+        jobs.append(([case['file']], [case['title']]))
+    else:
+        if whole:
+            jobs.append((whole, []))
+        for file, items in partial.items():
+            jobs.append(([file], [item['title'] for item in items]))
 
     results = []
     env = {}
@@ -675,11 +682,16 @@ def _rf_run(root, handle, selected, artifacts, report):
                '--log', 'NONE', '--report', 'NONE']
         for name in names:
             cmd += ['--test', name]
+        proc_env = _env_for(root)
+        if debug is not None:
+            # listener 走绝对路径：robot 在目标项目目录下跑，相对路径会解析到那边去。
+            cmd += ['--listener', debug.listener_path()]
+            proc_env.update(debug.env())
         cmd += files
 
         count = sum(len(picked[f]) for f in files)
         report('正在执行 %d 条用例' % count, done, len(selected))
-        proc = subprocess.Popen(cmd, cwd=str(root), env=_env_for(root), stdout=subprocess.PIPE,
+        proc = subprocess.Popen(cmd, cwd=str(root), env=proc_env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding='utf-8',
                                 errors='replace', bufsize=1)
         handle.attach(proc)
@@ -887,7 +899,7 @@ class RunHandle:
     进度只放内存不落库：一次几百条用例，每来一行就写 sqlite 会把库锁住。
     """
 
-    def __init__(self, run_id):
+    def __init__(self, run_id, debug=None):
         self.run_id = run_id
         self.proc = None
         self.stopped = False
@@ -896,6 +908,8 @@ class RunHandle:
         self.done = 0
         self.total = 0
         self.lock = threading.Lock()
+        # 调试执行时挂一个 rundebug.DebugRun：它持有状态文件和闸门命令。
+        self.debug = debug
 
     def attach(self, proc):
         with self.lock:
@@ -929,8 +943,39 @@ def progress(run_id):
     return handle.snapshot() if handle else None
 
 
-def start(app, workspace, selection, framework=None):
-    """建立运行记录并起线程。selection 是用例 id 列表。"""
+def debug_state(run_id):
+    """调试执行的状态。跑完被注销后仍要能读——前端最后一轮轮询拿到的是终态，
+    这时回一个 404 会让人以为记录丢了。"""
+    dbg = rundebug.current(run_id)
+    if dbg is not None:
+        return dbg.state()
+    dbg = rundebug.DebugRun(run_id, None, {}, Path(_artifacts_root()) / run_id)
+    if not (dbg.dir / 'state.json').exists():
+        raise RunnerError('这次调试执行不存在或已被清理')
+    return dbg.state()
+
+
+def debug_control(run_id, action):
+    dbg = rundebug.current(run_id)
+    if dbg is None:
+        raise RunnerError('这次调试执行已经结束了')
+    return dbg.control(action)
+
+
+def debug_set_breaks(run_id, steps):
+    dbg = rundebug.current(run_id)
+    if dbg is None:
+        raise RunnerError('这次调试执行已经结束了')
+    return dbg.set_breaks(steps)
+
+
+def start(app, workspace, selection, framework=None, debug=None):
+    """建立运行记录并起线程。selection 是用例 id 列表。
+
+    `debug` 非空时进入调试执行：只跑一条用例，每一步停下来等人点「继续 / 单步」。
+    传进来的是 `{'mode': 'pause'|'run'}`——用字典而不是布尔，是为了以后加断点
+    之类的参数时不用再改签名。
+    """
     root = Path(str(workspace or '')).resolve()
     data = discover(str(root))
     framework = framework or data['framework']
@@ -938,10 +983,26 @@ def start(app, workspace, selection, framework=None):
     picked = [case_id for case_id in (selection or []) if case_id in known]
     if not picked:
         raise RunnerError('选中的用例在当前工作区里已经找不到了，请刷新用例后重选')
+    if debug is not None:
+        if framework != 'robot-selenium':
+            raise RunnerError('调试执行目前只支持 Robot 用例')
+        if len(picked) > 1:
+            # 一份 state.json 只装得下一份步骤表，两条用例的步骤会互相覆盖。
+            raise RunnerError('调试执行一次只能选一条用例')
 
     with _ACTIVE_LOCK:
         if _ACTIVE:
-            raise RunnerError('已经有一次运行在进行中，等它结束再开始')
+            occupant = next(iter(_ACTIVE.values()))
+            if occupant.debug is None:
+                raise RunnerError('已经有一次运行在进行中，等它结束再开始')
+            # 上一次调试还挂在闸门上。它多半是因为前端崩了、页面被强关、或者
+            # 电脑合盖——没有人会再来点「继续」了。调试是交互式的，用户重新点
+            # 「调试执行」就说明上一次不要了，直接收掉比让他去翻进程表合理。
+            _ACTIVE.clear()
+            try:
+                occupant.stop()
+            except Exception:  # noqa: BLE001 - 收尸失败不该挡住新的一次
+                logger.warning('清理上一次调试执行失败', exc_info=True)
         run = TestRun(workspace=str(root), framework=framework, status='running',
                       total=len(picked), selection_json=json.dumps(picked, ensure_ascii=False))
         db.session.add(run)
@@ -949,6 +1010,22 @@ def start(app, workspace, selection, framework=None):
         handle = RunHandle(run.id)
         handle.total = len(picked)
         _ACTIVE[run.id] = handle
+
+    if debug is not None:
+        # 放到锁外：这里要读源码、解析步骤、落两个 json，占着全局锁会拖住别的请求。
+        try:
+            handle.debug = rundebug.register(rundebug.DebugRun(
+                run.id, root, known[picked[0]],
+                Path(_artifacts_root()) / run.id,
+            ).prepare(mode=debug.get('mode') or 'pause'))
+        except Exception as exc:  # noqa: BLE001 - 准备失败不能让记录停在 running
+            with _ACTIVE_LOCK:
+                _ACTIVE.pop(run.id, None)
+            run.status = 'error'
+            run.error = '调试执行准备失败：%s' % exc
+            run.finished_at = datetime.utcnow()
+            db.session.commit()
+            raise RunnerError(str(exc))
 
     thread = threading.Thread(target=_execute, args=(app, run.id, handle, known),
                               name='test-run-%s' % run.id, daemon=True)
@@ -980,7 +1057,8 @@ def _execute(app, run_id, handle, cases):
         try:
             selected = [cases[case_id] for case_id in run.selection() if case_id in cases]
             if run.framework == 'robot-selenium':
-                rows, env = _rf_run(Path(run.workspace), handle, selected, artifacts, handle.report)
+                rows, env = _rf_run(Path(run.workspace), handle, selected, artifacts,
+                                    handle.report, debug=handle.debug)
                 rows = _label(rows, selected, by_name=True)
             else:
                 rows, env = _pw_run(Path(run.workspace), handle, selected, artifacts, handle.report)
@@ -1001,6 +1079,11 @@ def _execute(app, run_id, handle, cases):
         finally:
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(run_id, None)
+            if handle.debug is not None:
+                # 把还挂在闸门上的 listener 放掉，再注销：否则子进程收不干净，
+                # 下一次调试执行会看到上一次残留的 control.json。
+                handle.debug.release()
+                rundebug.drop(run_id)
             _prune()
 
 

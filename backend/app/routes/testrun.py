@@ -84,6 +84,61 @@ def list_runs():
     return jsonify({'runs': [run.to_dict(with_results=False) for run in runs]})
 
 
+@testrun_bp.route('/automation/testrun/debug', methods=['POST'])
+def start_debug_run():
+    """起一次调试执行：跑**生成好的脚本**，每一步停下来等人放行。
+
+    和 `/runs` 的区别：那个是一口气跑完出报告；这个是把过程摊开，能暂停、单步，
+    失败时浏览器留在现场。所以只接受一条用例——一份步骤表只装得下一条。
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        run = runner.start(current_app._get_current_object(), _workspace(body.get('workspace')),
+                           body.get('cases') or [],
+                           framework=(body.get('framework') or '').strip() or None,
+                           debug={'mode': body.get('mode') or 'pause'})
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('发起调试执行失败')
+        return jsonify({'error': '发起调试执行失败：%s' % exc}), 500
+    return jsonify(dict(runner.debug_state(run.id), run_id=run.id)), 201
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>', methods=['GET'])
+def get_debug_run(run_id):
+    try:
+        return jsonify(runner.debug_state(run_id))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), 404
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/control', methods=['POST'])
+def control_debug_run(run_id):
+    body = request.get_json(silent=True) or {}
+    action = (body.get('action') or '').strip()
+    if action == 'stop':
+        # 停止直接杀进程：listener 可能正挂在闸门上，让它自己走到下一个检查点
+        # 要等一步的执行时间，一个卡住的 Wait Until 就是十几秒。
+        stopped = runner.stop(run_id)
+        return jsonify({'stopped': bool(stopped), 'status': 'stopped'}), 200
+    try:
+        return jsonify(runner.debug_control(run_id, action))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), 400
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/breaks', methods=['POST'])
+def set_debug_breaks(run_id):
+    """整体替换断点集合。前端每次增删都把完整列表发上来，不做增量——
+    增量在「连点两下」时会丢事件，而断点是用户能直接看见的东西，丢了很困惑。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(runner.debug_set_breaks(run_id, body.get('steps') or []))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), 400
+
+
 @testrun_bp.route('/automation/testrun/runs', methods=['POST'])
 def create_run():
     body = request.get_json(silent=True) or {}

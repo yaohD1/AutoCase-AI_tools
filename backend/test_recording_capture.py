@@ -6,13 +6,47 @@
   完全正常的断言，比直接报错难查得多；
 - 两边都在回放时现取，失败信息要带上两个实际值。
 """
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from app.services.recording import intent, ir, replay, spec_render, values
+from app.services.recording import emit, intent, ir, replay, spec_render, values
 from app.services.recording.session import RecordingError, RecordingSession
+
+# 生成物里那条数字正则。这里再抄一份是**故意的**：它要跨三处生效（回放的 Python、
+# 投影的 TypeScript、给 Robot 的说明文本），任何一处写成 \d 都会在 Robot 里被吃掉。
+NUMBER_PATTERN = r'[0-9]{1,3}(?:,[0-9]{3})+(?:[.][0-9]+)?|[0-9]+(?:[.][0-9]+)?'
+
+
+def _robot_python():
+    """找一个装了 robot 的解释器，找不到就让相关用例跳过。"""
+    for candidate in (Path(sys.executable), Path(r'D:\autoproject\ums_auto - 副本\autotest\venv\Scripts\python.exe'),
+                      Path(r'D:\autoproject\Auto_case\.venv\Scripts\python.exe')):
+        if not candidate.is_file():
+            continue
+        try:
+            probe = subprocess.run([str(candidate), '-c', 'import robot'],
+                                   capture_output=True, timeout=25)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if probe.returncode == 0:
+            return str(candidate)
+    found = shutil.which('python')
+    if found:
+        try:
+            probe = subprocess.run([found, '-c', 'import robot'], capture_output=True, timeout=25)
+            if probe.returncode == 0:
+                return found
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+RF_PYTHON = _robot_python()
 
 
 def _target(text, tag='span', mark=None):
@@ -431,6 +465,60 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn('expect.poll', code)
 
 
+class GeneratedRegexTest(unittest.TestCase):
+    """生成物里那条数字正则不能含反斜杠。
+
+    Robot 的测试数据格式把反斜杠当转义符，写 `\\d` 会被吃成 `d`，正则退化成
+    `d{1,3}`，一个数字都匹配不到——而 `--dryrun` 查不出来（语法本身没错），
+    只有真跑才会在「提取变量」那步失败。这个 bug 真实发生过一次，所以这里
+    既查源码文本，也真起 robot 跑一遍。
+    """
+
+    def test_emit_prompt_has_no_backslash_regex(self):
+        src = Path(emit.__file__).read_text(encoding='utf-8')
+        self.assertIn('[0-9]{1,3}(?:,[0-9]{3})', src)
+        self.assertNotIn(r'\d{1,3}(?:,\d{3})', src,
+                         '说明文本里又出现了 \\d：Robot 会把反斜杠吃掉')
+
+    def test_spec_render_has_no_backslash_regex(self):
+        src = Path(spec_render.__file__).read_text(encoding='utf-8')
+        self.assertNotIn(r'\d{1,3}(?:,\d{3})', src)
+        steps = [{'no': 1, 'type': 'capture', 'target': _pw_target('共 27 条'),
+                  'capture': {'var': 'total', 'mode': 'number', 'nth': 1}}]
+        code = spec_render.render(steps, title='t')['code']
+        self.assertIn('[0-9]{1,3}', code)
+
+    def test_values_module_uses_same_pattern(self):
+        self.assertEqual(values.extract_numbers('共 915 条'), ['915'])
+
+    @unittest.skipUnless(RF_PYTHON, '没有可用的 robot 解释器')
+    def test_pattern_survives_robot_escaping(self):
+        """真跑一遍：把提示词里的正则原样搬进 .robot，能提到数字才算数。"""
+        tmp = Path(tempfile.mkdtemp(prefix='cap-regex-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        # code 里没有别的 %，所以这里用 %s 拼是安全的（不能用 f-string：
+        # 正则里的 {1,3} 会被当成占位符）。
+        code = (
+            '*** Settings ***\n'
+            'Library    String\n\n'
+            '*** Test Cases ***\n'
+            '提取\n'
+            '    ${raw}=    Set Variable    共 915 条\n'
+            "    ${numbers}=    Evaluate    re.findall(r'%s', '''${raw}''')    modules=re\n"
+            '    Should Be True    len($numbers) >= 1    未能从原文提取第 1 个数字：${raw}\n'
+            "    ${v}=    Evaluate    float($numbers[0].replace(',', ''))\n"
+            '    Should Be Equal As Strings    ${v}    915.0\n'
+        ) % NUMBER_PATTERN
+        path = tmp / 'case.robot'
+        path.write_text(code, encoding='utf-8')
+        result = subprocess.run(
+            [RF_PYTHON, '-m', 'robot', '--outputdir', str(tmp / 'out'),
+             '--log', 'NONE', '--report', 'NONE', str(path)],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=180)
+        self.assertEqual(result.returncode, 0,
+                         '生成的提取代码在 Robot 里跑不通：\n%s' % (result.stdout or '')[-800:])
+
+
 class RenameTest(_Base):
     def test_rename_updates_references(self):
         """改变量名要连后面的引用一起改，否则断言指向一个不存在的名字。"""
@@ -451,6 +539,41 @@ class RenameTest(_Base):
         first = [s for s in session._steps if s['type'] == 'capture'][0]
         with self.assertRaises(RecordingError):
             session.update_step(first['no'], {'var': 'other'})
+
+
+class CaptureEditTest(_Base):
+    """编辑已有提取步骤：改名、重新拾取、改取法，用的都是新建那张表单。"""
+
+    def _capture(self, session):
+        return [s for s in session._steps if s['type'] == 'capture'][0]
+
+    def test_repick_keeps_other_fields(self):
+        """重新拾取只换元素，变量名和取法不能被顺手清掉。"""
+        session = self.session([self.recorded('共 27 条', no=1),
+                                self.recorded('共 915 条', no=2)])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total',
+                                  'mode': 'number', 'nth': 2})
+        capture = self._capture(session)
+        session.update_step(capture['no'], {'target_alias': '共 915 条'})
+        self.assertEqual(capture['target']['alias'], '共 915 条')
+        self.assertEqual(capture['capture'], {'var': 'total', 'mode': 'number', 'nth': 2})
+
+    def test_switch_mode_and_index(self):
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total'})
+        capture = self._capture(session)
+        session.update_step(capture['no'], {'mode': 'text', 'nth': 1})
+        self.assertEqual(capture['capture']['mode'], 'text')
+        self.assertEqual(capture['capture']['nth'], 1)
+
+    def test_unknown_alias_rejected(self):
+        """拾不到的元素不能靠手写名字混进来：那要等回放才暴露。"""
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total'})
+        capture = self._capture(session)
+        with self.assertRaises(RecordingError):
+            session.update_step(capture['no'], {'target_alias': '页面上没有这个'})
+        self.assertEqual(capture['target']['alias'], '共 27 条')
 
 
 if __name__ == '__main__':

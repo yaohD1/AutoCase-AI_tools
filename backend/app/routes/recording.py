@@ -15,7 +15,7 @@ from app.services.automation_generator import AutomationScriptGenerator
 from app.services.opencode_runner import OpenCodeRunner
 from app.models import db
 from app.models.recording_generation import RecordingGeneration
-from app.services.recording import assets, debug, detect, drafts, emit, guard, records, replay, runner
+from app.services.recording import assets, debug, detect, drafts, emit, grouping, guard, naming, records, replay, runner
 from app.services.recording import emit_session, intent, memory, progress, table_probe, verify
 from app.services.recording.ask_pool import AskUnavailable
 from app.services.recording.session import RecordingBusy, RecordingError, RecordingSession
@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 
 # 解析进程要用的 OpenCode 启动参数：只传存在的那几项，其余走 OpenCodeRunner 的默认值。
 OPENCODE_CONFIG_KEYS = ('OPENCODE_BIN', 'OPENCODE_CONFIG', 'OPENCODE_PURE', 'OPENCODE_SERVE_HOST')
+
+# AI 分组一次最多吃多少步。实测 49 步要 48 秒，再往上就接近「用户以为卡死」的区间；
+# 而且提示词越长，模型截断的概率越高。超过就让他分几段来，比等两分钟然后失败强。
+MAX_GROUPING_STEPS = 120
 
 
 def _emit_key(session):
@@ -431,8 +435,11 @@ def highlight_recording_step():
     index = body.get('index')
     if index is not None and not isinstance(index, int):
         return _error('index 必须是整数', 400)
+    desc = body.get('desc')
+    if desc is not None and not isinstance(desc, str):
+        return _error('desc 必须是字符串', 400)
     return _mutate(lambda session: session.highlight(
-        int(body['no']), index=index,
+        int(body['no']), index=index, desc=desc or None,
         framework=body.get('framework') or getattr(session, 'framework', None) or 'playwright-ts'))
 
 
@@ -455,8 +462,122 @@ def group_recording_action():
     params = body.get('params')
     if params is not None and not isinstance(params, list):
         return _error('params 必须是数组', 400)
+    # 默认入库：老客户端不带这个字段时行为和以前一样。
+    into_library = body.get('into_library')
+    if into_library is not None and not isinstance(into_library, bool):
+        return _error('into_library 必须是布尔值', 400)
     return _mutate(lambda session: session.group_steps(
-        nos, body.get('name'), desc=body.get('desc') or '', params=params or []))
+        nos, body.get('name'), desc=body.get('desc') or '', params=params or [],
+        into_library=True if into_library is None else into_library))
+
+
+@recording_bp.route('/automation/recording/groups', methods=['POST'])
+def mark_recording_group():
+    """把选中的连续几步圈成一个分组（手动成组，或把已有的段重新圈一遍）。
+
+    段只是步骤上的标记：折叠显示、生成时切函数边界。它不建动作、不占动作库，
+    也不改任何一步的内容——所以这个接口没有「入不入库」这个选项。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    body = request.get_json(silent=True) or {}
+    nos = body.get('steps')
+    if not isinstance(nos, list) or not nos:
+        return _error('缺少要分组的步骤编号', 400)
+    return _mutate(lambda s: s.mark_group(
+        nos, body.get('name'), desc=body.get('desc') or ''))
+
+
+@recording_bp.route('/automation/recording/groups/plan', methods=['POST'])
+def plan_recording_groups():
+    """AI 自动分组：把选中的一段（或整条流程）切成若干段并命名。
+
+    只出方案，不改流程——用户要看过名单才点「应用」。所以这里可以放心重试：
+    失败就是一句错误，不会留下半成品。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    body = request.get_json(silent=True) or {}
+    nos = body.get('steps')
+    if nos is not None and not isinstance(nos, list):
+        return _error('steps 必须是数组', 400)
+    steps = session.steps_for_grouping(nos)
+    if len(steps) < grouping.MIN_SIZE:
+        return _error('至少要 %d 步才能分组' % grouping.MIN_SIZE, 400)
+    if len(steps) > MAX_GROUPING_STEPS:
+        return _error('一次最多给 %d 步分组，再多容易超时；请分几段来' % MAX_GROUPING_STEPS, 400)
+    # 新的标签页不能和打开它的点击分开，先在本地断好，模型只管分剩下的连续段。
+    runs = [run for run in grouping.segment_runs(steps) if len(run) >= grouping.MIN_SIZE]
+    if not runs:
+        return _error('这些步骤里没有可以分组的连续段', 400)
+    groups = []
+    for run in runs:
+        try:
+            groups.extend(grouping.plan(run, pool=session.ask_pool()))
+        except grouping.NamingError as exc:
+            return _error(str(exc), 409)
+    if not groups:
+        return _error('AI 没有给出可用的分组', 409)
+    return jsonify({'groups': groups, 'steps': len(steps)}), 200
+
+
+@recording_bp.route('/automation/recording/groups/apply', methods=['POST'])
+def apply_recording_groups():
+    """把（可能被用户改过名字、取消过勾选的）方案落成段标记。
+
+    和以前最大的区别：这里**只是一次打标记**，步骤一步不动，也不进动作库。
+    组里可以包含已封装的调用——段是折叠，不是新动作。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    body = request.get_json(silent=True) or {}
+    groups = body.get('groups')
+    if not isinstance(groups, list) or not groups:
+        return _error('缺少要应用的分组', 400)
+    try:
+        checked = grouping.check_groups(groups, session.steps_for_grouping())
+    except grouping.NamingError as exc:
+        return _error(str(exc), 409)
+    return _mutate(lambda s: s.mark_groups(checked))
+
+
+@recording_bp.route('/automation/recording/groups/<gid>', methods=['PATCH'])
+def rename_recording_group(gid):
+    """只改名字 / 说明。成员不变，步骤一步不动。"""
+    body = request.get_json(silent=True) or {}
+    if body.get('name') is None and body.get('desc') is None:
+        return _error('没有要修改的内容', 400)
+    return _mutate(lambda s: s.rename_group(
+        gid, name=body.get('name'), desc=body.get('desc')))
+
+
+@recording_bp.route('/automation/recording/groups/<gid>', methods=['DELETE'])
+def clear_recording_group(gid):
+    """拆开分组：去标记，步骤留在原位。和「解封动作」不是一回事。"""
+    return _mutate(lambda s: s.clear_group(gid))
+
+
+@recording_bp.route('/automation/recording/actions/name', methods=['POST'])
+def suggest_recording_action_name():
+    """按这段步骤起个名字。几秒到十几秒，所以只在用户点「AI 起名」时调用。
+
+    失败一律 409 + 可读原因：前端保留原来的规则名，封装流程不受影响。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    body = request.get_json(silent=True) or {}
+    steps = session.steps_for_naming(body.get('steps') or [])
+    if not steps:
+        return _error('没有找到这些步骤，可能刚被改动过', 400)
+    try:
+        result = naming.suggest(steps, pool=session.ask_pool())
+    except naming.NamingError as exc:
+        return _error(str(exc), 409)
+    return jsonify(result), 200
 
 
 @recording_bp.route('/automation/recording/actions/<action_id>', methods=['GET'])
@@ -474,6 +595,12 @@ def update_recording_action(action_id):
     """只改动作名和说明；子步骤要改就解封，改完重新封装。"""
     body = request.get_json(silent=True) or {}
     return _mutate(lambda session: session.update_action(action_id, body))
+
+
+@recording_bp.route('/automation/recording/actions/<action_id>/promote', methods=['POST'])
+def promote_recording_action(action_id):
+    """把「只收拢步骤」的局部动作收进动作库。已经在库里就直接返回当前快照。"""
+    return _mutate(lambda session: session.promote_action(action_id))
 
 
 @recording_bp.route('/automation/recording/actions/<action_id>/edit', methods=['PUT'])
@@ -583,17 +710,23 @@ def locate_recording_step(no):
 
 @recording_bp.route('/automation/recording/steps/<int:no>/chosen', methods=['POST'])
 def choose_recording_target(no):
-    """用户看过框之后指定「就是这个（第 index 个匹配）」。
+    """用户看过框之后指定「就用这条候选」（必要时指明是第几个匹配）。
 
     desc 必传：index 是某一条候选的匹配顺序，脱离 desc 的 index 没有意义。
+    index 可以不传——选一条本来就唯一命中的候选时，没有「第几个」这回事。
+    desc 传 null 表示取消手动指定，回到自动挑选。
     """
     body = request.get_json(silent=True) or {}
     desc = body.get('desc')
     index = body.get('index')
-    if not desc or not isinstance(desc, str):
-        return _error('缺少 desc', 400)
-    if not isinstance(index, int) or index < 0:
-        return _error('index 必须是非负整数', 400)
+    # 「没传 desc」和「desc 传了 null」是两件事：前者是参数漏了，后者是明确要取消。
+    # 混成一个判断的话，前端少传一个字段就会静默清掉用户的选定。
+    if 'desc' in body and desc is None:
+        return _mutate(lambda session: session.clear_chosen(no))
+    if not isinstance(desc, str) or not desc:
+        return _error('desc 必须是非空字符串，传 null 表示取消手动指定', 400)
+    if index is not None and (not isinstance(index, int) or index < 0):
+        return _error('index 必须是非负整数，或者不传', 400)
     return _mutate(lambda session: session.set_chosen(no, desc, index))
 
 
@@ -674,6 +807,45 @@ def add_recording_capture():
             'mode': body.get('mode'),
             'nth': body.get('nth'),
         }, after_no=after_no)), 200
+    except (RecordingError, TypeError, ValueError) as exc:
+        return _error(str(exc), 400)
+
+
+@recording_bp.route('/automation/recording/action', methods=['POST'])
+def add_recording_action():
+    """插入一步「点击 / 输入」：手动补一个动作，落在指定步骤之后。
+
+    和录制的点击、输入同一种步骤，只是不会真的在页面上执行——所以元素必须来自
+    拾取或已录元素，凭空写一个选择器会在回放时才暴露问题。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    body = request.get_json(silent=True) or {}
+    try:
+        after_no = body.get('after_no')
+        after_no = int(after_no) if after_no is not None else None
+        return jsonify(session.add_action_step({
+            'type': body.get('type'),
+            'target_alias': body.get('target_alias'),
+            'value': body.get('value'),
+        }, after_no=after_no)), 200
+    except (RecordingError, TypeError, ValueError) as exc:
+        return _error(str(exc), 400)
+
+
+@recording_bp.route('/automation/recording/insert-after', methods=['POST'])
+def set_recording_insert_after():
+    """就地续录：把接下来录到的步骤落到某一步之后；no 为空表示回到末尾。
+
+    只改「下一步落在哪」，不动已有步骤。锚点被删除时自动回到末尾（见 snapshot）。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(session.set_insert_after(body.get('no'))), 200
     except (RecordingError, TypeError, ValueError) as exc:
         return _error(str(exc), 400)
 
@@ -1102,6 +1274,8 @@ def _prepare_generation(body):
         'actions': session.action_definitions(),
         # 后置处理（Test Teardown / afterEach）。它不在 steps 里，生成侧要单独拿到。
         'teardown': session.teardown_definition(),
+        # 分组（只折叠）：写手按段边界生成关键字 / 函数，段名就是函数名。
+        'groups': session.groups_snapshot(),
         # 登录态只在「跑一遍」时用：注入到临时配置里，不写进用户仓库、不返回给前端。
         # 浏览器已经关掉也可能有（停止时抓过一份），所以这里取的是缓存而不是活对象。
         'storage_state': session.storage_state(),
@@ -1171,6 +1345,7 @@ def generate_recording():
             memory=memory.for_writer(profile) if profile else None,
             session=session, write_scope=write_scope,
             actions=ctx['actions'], teardown=ctx['teardown'],
+            groups=ctx['groups'],
         )
         progress.mark('record')
         record = records.create(
@@ -1574,6 +1749,8 @@ def resume_recording_draft(draft_id):
             framework=body.get('framework') or None,
             restore_steps=steps,
             restore_teardown=drafts.teardown_of(draft),
+            restore_actions=drafts.local_actions_of(draft),
+            restore_groups=drafts.groups_of(draft),
             draft_id=draft.id,
             theme=(body.get('theme') or '').strip().lower() or None,
         )

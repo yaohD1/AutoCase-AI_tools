@@ -631,6 +631,8 @@
                 <template #dropdown>
                   <el-dropdown-menu>
                     <el-dropdown-item command="pack" :disabled="!canEdit || !steps.length">{{ selectMode ? '取消封装' : '封装选中的步骤' }}</el-dropdown-item>
+                    <el-dropdown-item command="ai-group" :disabled="!canEdit || steps.length < 2"
+                                      title="让 AI 按业务逻辑把步骤切成几段并命名；先出方案，确认后才改流程">AI 自动分组</el-dropdown-item>
                     <el-dropdown-item command="library" :disabled="!steps.length">动作库</el-dropdown-item>
                     <el-dropdown-item command="close-step" :disabled="!canEdit" divided
                                       title="往流程里加一步「关闭浏览器」；不会关掉当前录制的浏览器">插入关闭浏览器步骤</el-dropdown-item>
@@ -696,8 +698,9 @@
               <el-button :icon="CircleCheck" :disabled="!canEdit" title="判断页面状态是否成立；可设「等到成立」" @click="openDraft('assert')">添加断言</el-button>
               <el-button :icon="Tickets" :disabled="!canEdit" title="把页面上的一处文字读进变量，后面的断言可以引用它" @click="openDraft('capture')">提取变量</el-button>
               <el-button :icon="Clock" :disabled="!canEdit" title="无条件等待指定秒数" @click="openDraft('sleep')">固定等待</el-button>
-              <el-button :icon="Pointer" :disabled="!canEdit" title="用视觉模型找缺口并拖动；限拼图缺口型" @click="openDraft('slider')">滑块验证</el-button>
-              <el-button :icon="Postcard" :disabled="!canEdit" title="用视觉模型识别字符并填入；支持数字、字母、算术" @click="openDraft('captcha')">验证码</el-button>
+              <!-- 滑块和验证码是同一件事的两种形态：都靠视觉模型看页面，只是产出不同。
+                   合成一个入口，表单里切 tab——工具栏省一格，用户也不用先判断自己遇到的是哪类。 -->
+              <el-button :icon="Pointer" :disabled="!canEdit" title="滑块缺口或验证码：一个入口，表单里切" @click="openDraft('slider')">AI 验证</el-button>
               <!-- 导入和下载合成一个「文件操作」：两者共用「拾取一个按钮 + 配一份文件相关的期望」，
                    分成两个按钮只是把同一件事拆开摆，工具栏还多占一格（12 格正好四行三列）。
                    方向在表单里切，默认落在导入。 -->
@@ -705,12 +708,17 @@
             </template>
             <template v-else>
             <el-dropdown trigger="click" placement="bottom-start" @command="onInsertTool">
-              <el-button :icon="Plus" :disabled="!canEdit" title="插入断言 / 等待加载 / 固定等待 / 刷新页面">
+              <el-button :icon="Plus" :disabled="!canEdit" title="插入点击 / 输入 / 断言 / 等待加载 / 固定等待 / 刷新页面">
                 插入<span class="toolbar-caret">▾</span>
               </el-button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item command="assert" :disabled="!canEdit" title="判断页面状态是否成立；可设「等到成立」">添加断言</el-dropdown-item>
+                  <!-- 补录点击/输入放在最前：漏一步是最常见的情况，末尾补是它的默认落点 -->
+                  <el-dropdown-item command="click" :disabled="!canEdit"
+                                    title="在末尾补一步点击：拾取页面元素后插入">点击（拾取元素）</el-dropdown-item>
+                  <el-dropdown-item command="fill" :disabled="!canEdit"
+                                    title="在末尾补一步输入：拾取输入框并填好内容">输入（拾取输入框）</el-dropdown-item>
+                  <el-dropdown-item command="assert" :disabled="!canEdit" divided title="判断页面状态是否成立；可设「等到成立」">添加断言</el-dropdown-item>
                   <el-dropdown-item command="sleep" :disabled="!canEdit" title="无条件等待指定秒数">固定等待</el-dropdown-item>
                   <!-- 刷新只由这里添加：SPA 一次刷新会触发多个导航事件，自动检测分不清真假 -->
                   <el-dropdown-item command="reload" :disabled="!canEdit" divided
@@ -727,10 +735,9 @@
               </el-button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <!-- 这三类都不自动识别：拖动在 DOM 里和滚滚动条一样，验证码图与普通缩略图没有可靠区别，
+                  <!-- 这两类都不自动识别：拖动在 DOM 里和滚动条一样，验证码图与普通缩略图没有可靠区别，
                        点「选择文件」弹的是系统对话框。让用户显式加一步最稳。 -->
-                  <el-dropdown-item command="slider" title="用视觉模型找缺口并拖动；限拼图缺口型">滑块验证</el-dropdown-item>
-                  <el-dropdown-item command="captcha" title="用视觉模型识别字符并填入">验证码</el-dropdown-item>
+                  <el-dropdown-item command="verify" title="滑块缺口或验证码：同一个入口，表单里切 tab">AI 验证</el-dropdown-item>
                   <el-dropdown-item command="file" divided title="导入本地文件到上传控件，或校验点击后落下来的文件">文件操作</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
@@ -753,6 +760,16 @@
             >
               {{ selectMode ? '取消封装' : '封装' }}
             </el-button>
+            <!-- AI 分组常驻：不再跟着「封装」一起消失。它自己会判断作用范围——
+                 多选里选过就是那一段，没选就是整条流程。以前这里带 !selectMode，
+                 一点「封装」这颗按钮就没了，看起来像功能被吞掉。 -->
+            <el-button
+              v-if="steps.length >= 2"
+              :icon="Loading"
+              :disabled="!canEdit"
+              :title="aiGroupScopeHint"
+              @click="startAiGroup"
+            >AI 分组</el-button>
             <el-popover
               v-model:visible="actionLib.open"
               placement="bottom-end"
@@ -775,10 +792,17 @@
               <div v-else class="lib-list">
                 <div v-for="action in actions" :key="action.id" class="lib-item">
                   <div class="lib-item-main">
-                    <div class="lib-name lib-name-btn" title="点击重命名" @click="renameAction(action)">{{ action.name }}</div>
+                    <div class="lib-name">
+                      <span class="lib-name-btn" title="点击重命名" @click="renameAction(action)">{{ action.name }}</span>
+                      <!-- 只收拢步骤、没进动作库的那批：换个录制就看不到它们了 -->
+                      <span v-if="action.local" class="lib-tag-local" title="只收拢步骤，没进动作库；别的录制看不到它">局部</span>
+                    </div>
                     <div class="lib-meta">
                       {{ action.steps }} 步 · 已调用 {{ action.calls }} 次
                       <template v-if="action.params.length"> · {{ action.params.map(p => p.key).join(' / ') }}</template>
+                      <el-button v-if="action.local" size="small" text class="lib-promote"
+                                 :disabled="!canEdit" title="写进项目动作库，之后的录制也能用"
+                                 @click="promoteAction(action)">存入动作库</el-button>
                     </div>
                   </div>
                   <el-button size="small" type="primary" plain :disabled="!canEdit"
@@ -836,10 +860,37 @@
           </template>
         </div>
 
-        <ol v-if="steps.length" ref="timelineEl" :class="['timeline', { 'is-action-editing': actionEdit.open }]">
+        <!-- 就地续录的全局提示：锚点步骤可能被滚出视野，退出入口不能只挂在那一行上。 -->
+        <div v-if="insertAfterNo !== null" class="insert-scope">
+          <span class="insert-scope-dot"></span>
+          <span class="insert-scope-text">就地续录中：接下来录到的步骤会插入到第 {{ insertAfterNo }} 步之后</span>
+          <el-button text size="small" class="insert-scope-off" @click="setInsertAnchor(null)">回到末尾</el-button>
+        </div>
+
+        <ol v-if="steps.length || draft" ref="timelineEl" :class="['timeline', { 'is-action-editing': actionEdit.open }]">
+          <template v-for="(step, index) in shownFlowSteps" :key="step.no">
+          <!-- 段头：这一段的名字就是生成脚本时的函数名，所以改名入口就放在名字上。
+               折叠只影响显示，段里的步骤还是原来的步骤，展开后照常改值。 -->
           <li
-            v-for="(step, index) in shownFlowSteps"
-            :key="step.no"
+            v-if="isGroupStart(step)"
+            :data-group="step.group"
+            class="group-head"
+            @click.stop="toggleGroup(step.group)"
+          >
+            <el-button
+              class="group-caret"
+              text
+              :icon="isGroupCollapsed(step) ? ArrowRight : ArrowDown"
+            />
+            <span class="group-name" :title="groupOf(step)?.name || ''">{{ groupOf(step)?.name || '分组' }}</span>
+            <span class="group-count">{{ groupOf(step)?.count }} 步</span>
+            <span class="group-actions" @click.stop>
+              <el-button text size="small" :disabled="!canEdit" @click="renameGroup(groupOf(step))">改名</el-button>
+              <el-button text size="small" :disabled="!canEdit" @click="dissolveGroup(groupOf(step))">拆开</el-button>
+            </span>
+          </li>
+          <li
+            v-show="!isGroupCollapsed(step)"
             :data-step-no="step.no"
             :class="['step', 'type-' + step.type, {
               'is-blocked': ['ambiguous', 'suspect'].includes(effectiveStatus(step)),
@@ -849,9 +900,13 @@
               'is-call': step.type === 'call',
               'is-draft-out': step.no < 0,
               'is-tied-step': tiedFlowNos.has(step.no),
-              'is-action-editing': actionEdit.open
+              'is-action-editing': actionEdit.open,
+              'is-anchor': insertAfterNo === step.no,
+              'is-in-group': !!step.group,
+              'is-group-end': !!step.group && shownFlowSteps[index + 1]?.group !== step.group
             }]"
             @click="onRowClick(step)"
+            @mouseenter="warmStepMenu(step.no)"
           >
             <!-- 多选态下编号位置换成勾选圈：拖拽排序这时候关着，编号没有用 -->
             <div v-if="selectMode" class="step-check" :class="{ 'is-on': isPicked(step.no) }">
@@ -1155,22 +1210,46 @@
                 </template>
               </span>
               <el-dropdown
-                v-if="canEdit"
+                v-if="canEdit && stepMenuReady(step.no)"
                 trigger="click"
                 placement="bottom-end"
                 popper-class="ui-buttons"
                 @command="kind => onInsertCommand(kind, step.no)"
               >
-                <el-button text :icon="Plus" title="在这一步之后插入断言 / 固定等待 / 刷新 / 关闭浏览器" />
+                <el-button text :icon="Plus" title="在这一步之后插入：点击 / 输入 / 断言 / 等待 / 刷新 / 关闭浏览器" />
                 <template #dropdown>
                   <el-dropdown-menu>
-                    <el-dropdown-item command="assert">插入断言</el-dropdown-item>
+                    <!-- 补录排在最前：录完发现漏了一步是最常发生的，不能让用户先滚过一堆断言项。 -->
+                    <el-dropdown-item command="click">插入点击（拾取元素）</el-dropdown-item>
+                    <el-dropdown-item command="fill">插入输入（拾取输入框）</el-dropdown-item>
+                    <el-dropdown-item
+                      command="anchor"
+                      divided
+                      :disabled="!isRecording"
+                    >从这一步之后继续录制{{ insertAfterNo === step.no ? '（已在此处）' : '' }}</el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="insertAfterNo !== null"
+                      command="anchorOff"
+                    >结束就地续录，回到末尾</el-dropdown-item>
+                    <el-dropdown-item command="assert" divided>插入断言</el-dropdown-item>
                     <el-dropdown-item command="sleep">插入固定等待</el-dropdown-item>
                     <el-dropdown-item command="reload" divided>插入刷新页面</el-dropdown-item>
                     <el-dropdown-item command="close">插入关闭浏览器</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
+              <!-- 还没悬停过：先占个位。83 行各挂一个 el-dropdown，首屏实测 690ms，
+                   其中约 640ms 都花在这些下拉上（对照：不挂 48ms）。鼠标要移到这一行
+                   才点得到「+」，所以真去点的时候早就是真下拉了。 -->
+              <el-button
+                v-else-if="canEdit"
+                text
+                :icon="Plus"
+                title="在这一步之后插入：点击 / 输入 / 断言 / 等待 / 刷新 / 关闭浏览器"
+                @mouseenter="warmStepMenu(step.no)"
+                @focus="warmStepMenu(step.no)"
+                @click.stop="warmStepMenu(step.no)"
+              />
               <el-button
                 v-if="step.type === 'call' && callAction(step) && callAction(step).params.length"
                 text
@@ -1206,7 +1285,22 @@
                 @click="removeStep(step.no)"
               />
             </div>
+            <!-- 就地续录锚点：插在这一行下面，让人一眼看出「接下来录的东西会长在这里」。
+                 用一条完整横幅而不是只给这一行上色：上色看不出「新步骤从哪开始往下长」。 -->
+            <div v-if="insertAfterNo === step.no" class="insert-anchor">
+              <span class="insert-anchor-dot"></span>
+              <span class="insert-anchor-tip">后续录制会插入到这里</span>
+              <el-button text size="small" class="insert-anchor-off" @click.stop="setInsertAnchor(null)">
+                回到末尾
+              </el-button>
+            </div>
           </li>
+          <!-- 表单卡片的落点：编辑贴在这一步下面，插入贴在锚点那一步下面。
+               卡片本身只有一份（下面那个 Teleport），靠这个空 li 决定它长在哪。 -->
+          <li v-if="draftSlotNo === step.no" id="draft-slot" class="draft-slot"></li>
+          </template>
+          <!-- 工具栏「插入」没有锚点：卡片落在列表末尾，和以前一样。 -->
+          <li v-if="draft && !draftSlotNo" id="draft-slot" class="draft-slot"></li>
         </ol>
 
         <!-- 本次录制落到过哪些页面。页面标签只标在「页面内操作」上，导航步骤一律不标
@@ -1247,26 +1341,77 @@
         </div>
 
         <!-- 多选操作条：只认连续区间。中间跳过一步再合体，展开后的顺序就不是用户看到的顺序了。 -->
-        <div v-if="selectMode" class="select-bar">
+        <div v-if="selectMode" :class="['select-bar', { 'is-compact': compactMode }]">
           <div class="select-info">
-            <span class="select-count">已选 {{ pickedNos.length }} 步</span>
+            <span class="select-count">
+              已选 {{ pickedNos.length }} 步
+              <!-- 全选放在计数旁边而不是做成按钮：多选条本身已经很挤，
+                   这里只是省掉「一步一步点」的力气。 -->
+              <button type="button" class="select-all" @click="pickAllSteps">
+                {{ allPicked ? '清空' : '全选' }}
+              </button>
+            </span>
             <span :class="['select-hint', { 'is-bad': pickHintBad }]">{{ pickHint }}</span>
           </div>
           <div class="select-actions">
-            <el-button size="small" @click="toggleSelectMode">取消</el-button>
-            <el-button size="small" :disabled="!canTeardown" @click="openGroupDialog('teardown')">
-              {{ teardown ? '已有后置' : '设为后置' }}
+            <el-button size="small" title="退出多选" @click="toggleSelectMode">取消</el-button>
+            <el-button size="small" :disabled="!canTeardown"
+                       :title="teardown ? '已经设过后置，点开改参数' : '把这几步搬去当收尾（Test Teardown）'"
+                       @click="openGroupDialog('teardown')">
+              {{ selectLabels.teardown }}
             </el-button>
-            <el-button size="small" type="primary" :disabled="!canGroup" @click="openGroupDialog('action')">封装为动作</el-button>
+            <!-- 手动成组：AI 分不准、或者只想把中间三行折起来时用，不依赖模型。
+                 和「封装为动作」是两件事：段只折叠，不进动作库。 -->
+            <el-button size="small" :disabled="!canGroup" title="把选中的连续步骤包成一段（只折叠，不封装）"
+                       @click="markGroupFromPicked">{{ selectLabels.mark }}</el-button>
+            <el-button size="small" type="primary" :disabled="!canGroup"
+                       :title="compactMode ? '封装成可复用的动作（进动作库）' : ''"
+                       @click="openGroupDialog('action')">{{ selectLabels.pack }}</el-button>
           </div>
         </div>
 
-        <!-- 断言 / 等待 / 固定等待 模板 -->
-        <div v-if="draft" :class="['draft-card', { 'is-edit': !!draft.editNo }]">
+        <!-- 断言 / 等待 / 固定等待 模板。
+             卡片只有这一份 DOM，用 Teleport 搬进列表里对应的空 li（#draft-slot）：
+             编辑贴在这一步下面、插入贴在锚点下面，长列表里改哪一步就在哪一步旁边改。
+             没有锚点（工具栏那三个按钮）时 #draft-slot 在列表末尾。
+
+             key 必须是「当前落点是哪一步」：不关表单直接改另一行时，旧 li 会被删掉、
+             新 li 插在别处，而 Teleport 的 to 字符串没变、Vue 不会重新解析目标——
+             内容会留在已被移除的旧节点里，看起来就是「卡片凭空消失」。 -->
+        <Teleport v-if="draft" :key="draftSlotNo" to="#draft-slot">
+        <div :class="['draft-card', { 'is-edit': !!draft.editNo }]">
           <div class="draft-head">
+            <span class="draft-accent" aria-hidden="true"></span>
             <span class="draft-title">{{ draftTitle }}</span>
             <span v-if="draft.afterNo" class="draft-anchor">插在第 {{ draft.afterNo }} 步之后</span>
             <el-button text :icon="Close" @click="requestCloseDraft" />
+          </div>
+
+          <!-- 滑块 / 验证码共用这一张草稿（字段本来就都在），切 tab 只换 kind 和 intentType，
+               已经拾取的位置不丢：滑块拖不动时可以当场切成验证码，不用关掉重开。
+               编辑已有步骤时不显示 tab——那一步的类型是定的，改类型等于换一步。 -->
+          <div
+            v-if="(draft.kind === 'slider' || draft.kind === 'captcha') && !draft.editNo"
+            class="cfg-seg verify-seg"
+            role="tablist"
+            aria-label="验证方式"
+          >
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="draft.kind === 'slider'"
+              :class="['cfg-seg-item', { 'is-on': draft.kind === 'slider' }]"
+              title="拼图缺口：视觉模型找缺口并拖动"
+              @click="switchVerifyKind('slider')"
+            >滑块验证</button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="draft.kind === 'captcha'"
+              :class="['cfg-seg-item', { 'is-on': draft.kind === 'captcha' }]"
+              title="字符验证码：视觉模型识别后填入"
+              @click="switchVerifyKind('captcha')"
+            >验证码</button>
           </div>
 
           <!-- 固定等待没有「内容」可解析：不摆文本框和「解析」按钮，
@@ -1665,6 +1810,33 @@
             </div>
           </div>
 
+          <!-- 手动补一步点击 / 输入：产物和录制得到的步骤完全一样，
+               区别只是它不会在当前页面上真的执行。元素必须拾取——
+               手写选择器绕开唯一性校验，错了要到回放才暴露。 -->
+          <div v-if="draft.kind === 'click' || draft.kind === 'fill'" class="capture-body">
+            <div class="slider-field">
+              <span class="poll-label">目标</span>
+              <el-input v-model="draft.target" readonly
+                        :placeholder="draft.kind === 'fill' ? '点右侧拾取，再点输入框' : '点右侧拾取，再点要点击的元素'" />
+              <el-button
+                size="small"
+                :type="draft.picking ? 'warning' : 'default'"
+                :disabled="!canInspect"
+                :title="canInspect ? '在页面里点一下要操作的元素' : '浏览器已关闭，无法拾取'"
+                @click="pickForDraft('')"
+              >{{ draft.picking ? '请点击…' : '拾取' }}</el-button>
+            </div>
+            <div v-if="draft.kind === 'fill'" class="slider-field">
+              <span class="poll-label">输入内容</span>
+              <el-input v-model="draft.actionValue" style="grid-column: 2 / -1"
+                        placeholder="要填进去的文字；留空表示回放时清空" maxlength="2000" />
+            </div>
+            <div class="field-hint">
+              <template v-if="draft.kind === 'fill'">这一步不会真的在当前页面输入，只在回放时填。</template>
+              <template v-else>回放时先等这个元素可见再点（和录制的点击一致）；这一步不会真的在当前页面点击。</template>
+            </div>
+          </div>
+
           <!-- 提取变量：把一处文字读进变量。纯读操作，停止录制后也能加。
                存的是「取第几个数字」这条规则，不是录制那天的具体值。 -->
           <div v-if="draft.kind === 'capture'" class="capture-body">
@@ -1718,6 +1890,7 @@
             </div>
             <div class="field-hint">
               回放时现取，不写死当天的值；后面的断言用这个名字引用它
+              <template v-if="draft.editNo">。改名会同时改掉引用它的两值比较</template>
             </div>
           </div>
 
@@ -2094,6 +2267,7 @@
             <el-button type="primary" :loading="draft.inserting" @click="insertFromForm">{{ insertLabel }}</el-button>
           </div>
         </div>
+        </Teleport>
       </el-card>
 
       <!-- 收尾：面板模式下录制中就藏起来，停止或暂停后再出现（录制中空间留给步骤；
@@ -2858,6 +3032,12 @@
               </span>
               <span v-if="locCheckedAt"> · 校验于 {{ locCheckedAt }}</span>
             </div>
+            <!-- 定位里写着会变的数字：不拦着录制，但必须让人看见。
+                 否则这条会在回放时变成「取不到值」，而那时已经离录制很远了。 -->
+            <div v-if="locVolatile" class="ld-warn">
+              这条定位里带着会被提取的数字，页面数据一变就命中 0、取不到值。
+              点「重新校验」会重挑一次候选——有 class 或数字通配的候选时，会优先用不会变的那条。
+            </div>
           </div>
 
           <div v-if="locDetail.data.candidates && locDetail.data.candidates.length" class="ld-block">
@@ -2866,12 +3046,58 @@
               <span>{{ locShowCandidates ? '收起' : '查看' }}全部候选（{{ locDetail.data.candidates.length }} 条）</span>
             </button>
             <div v-if="locShowCandidates" class="ld-cands">
-              <div v-for="(row, i) in locDetail.data.candidates" :key="i" :class="['ld-cand', { 'is-adopted': row.adopted }]">
-                <span class="ld-cand-kind">{{ row.kind }}</span>
-                <code class="ld-cand-desc">{{ row.desc }}</code>
-                <span v-if="row.adopted" class="ld-cand-adopted">采用</span>
-                <span :class="['ld-cand-count', { 'is-multi': row.count > 1, 'is-zero': !row.count }]">{{ row.count }} 个</span>
+              <div class="ld-cands-hint">
+                点一行就用它。命中多个的点一下展开、选第几个（序号从 1 数起，
+                指到序号上会在被测页面里把那个元素框出来）；命不中的（0 个）选了也跑不通，不给点。
               </div>
+              <template v-for="(row, i) in locDetail.data.candidates" :key="i">
+                <button
+                  type="button"
+                  :class="['ld-cand', {
+                    'is-adopted': row.adopted,
+                    'is-picked': locDetail.data.chosen === row.desc,
+                    'is-dead': !row.count,
+                  }]"
+                  :disabled="!canPickCandidate(row)"
+                  :title="candidateTitle(row)"
+                  @click="pickCandidate(row)"
+                >
+                  <span class="ld-cand-kind">{{ row.kind }}</span>
+                  <code class="ld-cand-desc">{{ row.desc }}</code>
+                  <span v-if="row.adopted" class="ld-cand-adopted">采用</span>
+                  <span v-else-if="locDetail.data.chosen === row.desc" class="ld-cand-adopted is-manual">
+                    {{ chosenNthLabel(row) }}
+                  </span>
+                  <span v-if="row.volatile" class="ld-cand-vol">含数字</span>
+                  <span v-if="row.count > 1" class="ld-cand-multi">选第几个</span>
+                  <span :class="['ld-cand-count', { 'is-multi': row.count > 1, 'is-zero': !row.count }]">{{ row.count }} 个</span>
+                </button>
+                <!-- 展开后直接点序号采用：不用先去页面上用准星框一遍。
+                     序号是这个选择器自己的匹配顺序，换一条候选顺序就变了，所以必须跟着行走。 -->
+                <div v-if="locNthFor === row.desc && row.count > 1" class="ld-nth-picks">
+                  <span class="ld-nth-hint">用第几个？</span>
+                  <button
+                    v-for="n in nthOptions(row)"
+                    :key="n"
+                    type="button"
+                    :class="['ld-nth', { 'is-on': isChosenNth(row, n), 'is-peek': nthPeek.n === n && nthPeek.desc === row.desc }]"
+                    :title="`采用这条定位命中的第 ${n} 个（指到序号上会在页面上框出来）`"
+                    @mouseenter="previewNth(row, n)"
+                    @focus="previewNth(row, n)"
+                    @click="pickCandidate(row, n - 1)"
+                  >{{ n }}</button>
+                  <span v-if="row.count > nthOptions(row).length" class="ld-nth-more">
+                    …共 {{ row.count }} 个，其余用行上的准星看
+                  </span>
+                </div>
+              </template>
+            </div>
+
+            <!-- 手动指定过就必须留一个出口：挑错一次不该逼人重新拾取，
+                 重新拾取会换别名，后面引用它的断言全要改。 -->
+            <div v-if="locDetail.data.chosen" class="ld-chosen">
+              <span class="ld-chosen-text">这一步的定位是你手动指定的</span>
+              <button type="button" class="ld-reset" @click="resetCandidate">恢复自动挑选</button>
             </div>
           </div>
 
@@ -2904,12 +3130,36 @@
         <div class="gd-body">
           <div class="gd-field">
             <span class="gd-label">{{ groupDialog.mode === 'teardown' ? '后置名' : '动作名' }}</span>
-            <el-input v-model="groupDialog.name" size="small" maxlength="40"
-                      :placeholder="groupDialog.mode === 'teardown' ? '如：收尾、退出登录' : '如：登录、新增记录'" />
+            <div class="gd-name-row">
+              <el-input v-model="groupDialog.name" size="small" maxlength="40"
+                        :placeholder="groupDialog.mode === 'teardown' ? '如：收尾、退出登录' : '如：登录、新增记录'" />
+              <!-- AI 起名：点一下问模型要个名字，几秒到十几秒。失败就保留原来的名字，
+                   不挡封装——所以它是按钮，不是「打开就必须等」的步骤。 -->
+              <el-button
+                v-if="groupDialog.mode !== 'teardown'"
+                size="small"
+                :loading="groupDialog.naming"
+                title="按这段步骤让模型起个名字；不满意再点一次"
+                @click="suggestGroupName"
+              >{{ groupDialog.naming ? '起名中' : 'AI 起名' }}</el-button>
+            </div>
           </div>
           <div class="gd-field">
             <span class="gd-label">说明</span>
             <el-input v-model="groupDialog.desc" size="small" maxlength="200" placeholder="可选，写入代码注释" />
+          </div>
+          <div v-if="groupDialog.mode !== 'teardown'" class="gd-field">
+            <span class="gd-label">存放</span>
+            <div class="gd-store">
+              <el-checkbox v-model="groupDialog.intoLibrary" size="small">
+                加入动作库（别处也能复用）
+              </el-checkbox>
+              <span class="gd-hint">
+                {{ groupDialog.intoLibrary
+                  ? '写进项目动作库，之后的录制能直接插入这个动作'
+                  : '只收拢步骤，不写动作库；生成时照样是一个函数，解封随时能退回' }}
+              </span>
+            </div>
           </div>
           <div class="gd-section">
             <span>参数</span>
@@ -2932,7 +3182,8 @@
           <div class="gd-preview">
             包含 {{ groupDialog.steps.length }} 步 · {{ groupDialog.params.filter(p => p.on).length }} 个参数
             <template v-if="groupDialog.mode === 'teardown'"> · 从流程里搬走，收尾时执行</template>
-            <template v-if="groupDialog.noWorkspace"> · 没选工作区，动作只在本次录制有效</template>
+            <template v-else-if="!groupDialog.intoLibrary"> · 只收拢，不进动作库</template>
+            <template v-if="groupDialog.noWorkspace && groupDialog.intoLibrary"> · 没选工作区，动作只在本次录制有效</template>
           </div>
         </div>
         <template #footer>
@@ -2944,6 +3195,69 @@
             :disabled="!groupDialog.name.trim()"
             @click="submitGroup"
           >{{ groupDialog.mode === 'teardown' ? '设为后置并使用这' : '封装并替换这' }} {{ groupDialog.steps.length }} 步</el-button>
+        </template>
+      </el-dialog>
+
+      <!-- AI 自动分组：先出方案，确认后才改流程。
+           模型要 10~60 秒，所以打开就是转圈；失败/超时都只在这个弹窗里说，
+           绝不留半份结果到流程里。 -->
+      <el-dialog
+        v-model="aiGroup.visible"
+        title="AI 自动分组"
+        width="min(560px, calc(100vw - 24px))"
+        :close-on-click-modal="false"
+        append-to-body
+        class="ai-group-dialog"
+        @closed="onAiGroupClosed"
+      >
+        <div class="ag-body">
+          <div v-if="aiGroup.loading" class="ag-loading">
+            <el-icon class="is-loading" :size="20"><Loading /></el-icon>
+            <div>
+              <div class="ag-loading-text">AI 正在把 {{ aiGroup.total }} 步按业务逻辑切分…</div>
+              <div class="ag-loading-hint">通常 10~60 秒，步骤越多越久。它只出方案，不会动你的流程。</div>
+            </div>
+          </div>
+          <template v-else-if="aiGroup.groups.length">
+            <div class="ag-head">
+              <span>{{ aiGroup.groups.length }} 段 · 覆盖 {{ aiGroup.total }} 步</span>
+              <span class="ag-sub">名字可以直接改；取消勾选的段不折，步骤原样留在流程里</span>
+            </div>
+            <div class="ag-list">
+              <div v-for="(g, i) in aiGroup.groups" :key="i" :class="['ag-row', { 'is-off': !g.on }]">
+                <el-checkbox v-model="g.on" size="small" />
+                <span class="ag-range">{{ g.from }}–{{ g.to }}<span class="ag-count">{{ g.count }} 步</span></span>
+                <div class="ag-main">
+                  <el-input v-model="g.name" size="small" maxlength="40" :disabled="!g.on" />
+                  <div class="ag-desc">{{ g.desc || '（没有说明）' }}</div>
+                </div>
+                <span v-if="aiGroupDupNames.has((g.name || '').trim())" class="ag-dup"
+                      title="和另一段重名：生成时会是两个同名函数，建议改一个">重名</span>
+              </div>
+            </div>
+            <div class="ag-note">分组只折叠列表，不动任何一步；段名会作为生成脚本里的
+              关键字 / 函数名，重名会被标出来。</div>
+          </template>
+          <div v-else class="ag-empty">{{ aiGroup.error || 'AI 没有给出可用的分组' }}</div>
+        </div>
+        <template #footer>
+          <el-button size="small" @click="aiGroup.visible = false">
+            {{ aiGroup.loading ? '关掉' : '放弃' }}
+          </el-button>
+          <!-- 等结果的时候底部只留「关掉」：一个还没轮次可言的「应用 0 段」摆在那里
+               只会让人以为已经出错了。 -->
+          <template v-if="!aiGroup.loading">
+            <el-button v-if="!aiGroup.groups.length" size="small" type="primary"
+                       @click="startAiGroup">重试</el-button>
+            <el-button
+              v-else
+              size="small"
+              type="primary"
+              :loading="aiGroup.busy"
+              :disabled="!aiGroupPickedCount || !aiGroupNamesOk"
+              @click="applyAiGroup"
+            >应用这 {{ aiGroupPickedCount }} 段</el-button>
+          </template>
         </template>
       </el-dialog>
 
@@ -3027,7 +3341,7 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Aim, ArrowDown, ArrowUp, Box, CircleCheck, Clock, Close, Connection, Delete, Document, EditPen, Files, FolderOpened, Loading, MoreFilled, Plus, Pointer, Postcard, Refresh, Search, Setting, Tickets, Timer, Unlock, VideoCamera, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { Aim, ArrowDown, ArrowRight, ArrowUp, Box, CircleCheck, Clock, Close, Connection, Delete, Document, EditPen, Files, FolderOpened, Loading, MoreFilled, Plus, Pointer, Refresh, Search, Setting, Tickets, Timer, Unlock, VideoCamera, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import Sortable from 'sortablejs'
 import api from '../api'
 import PathPickerDialog from '../components/PathPickerDialog.vue'
@@ -3099,9 +3413,14 @@ const PW_ORDER = ['testid', 'role', 'row_scoped', 'label', 'placeholder', 'role_
 // rf_id_loose 是「带数字、分不清是业务键还是自增序号」的 id，让位给 testid / 干净 id /
 // name / aria / label，但排在文本 xpath 之前——id 是元素身份，比文本匹配更接近元素本身。
 // rf_class_part 是 class 里剥掉构建哈希的名字（_itemMenu_）：比文本弱，但比 css 结构路径强。
+// rf_num_wild 是「文本里的数字换成通配」的版本（916终端总数 → 只认终端总数），
+// 比原样文本耐得住数据更新，但不如 class 名字直接，所以让 class 先出。
 const RF_ORDER = ['rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_id_loose',
-  'rf_xpath', 'rf_text_leaf', 'rf_row_scoped', 'rf_class_part', 'rf_css']
+  'rf_xpath', 'rf_text_leaf', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild', 'rf_css']
 const FRAGILE_KINDS = ['css', 'rf_css']
+// 文本里写着会变的数字（916终端总数），排序时沉到结构化候选之后。
+// 和后端 locators.prefer_key 是同一套规则，两边差一条就会「弹窗说用 A、脚本写 B」。
+const VOLATILE_FLOOR = { 'robot-selenium': 'rf_num_wild', 'playwright-ts': 'class_part' }
 
 const config = reactive(loadConfig())
 
@@ -3637,6 +3956,9 @@ const canInspect = computed(() => isRecording.value || (browserOpen.value && isS
 // 停止后浏览器还开着，但用户可能已经不想要那个窗口了，需要一个显式出口。
 const canCloseBrowser = computed(() => browserOpen.value && isStopped.value)
 const steps = computed(() => session.value?.steps || [])
+// 就地续录的锚点：非空表示接下来录到的步骤会落在这个编号后面，列表里要标出来。
+// 锚点步骤被删掉时后端会回 None，界面跟着自动收起标记。
+const insertAfterNo = computed(() => session.value?.insert_after ?? null)
 // 页面标签的显示值：标题有区分度就用标题，没有就退回路由。
 //
 // 很多 SPA 从头到尾一个标签页标题（「统一管理平台」），这时所有步骤的 title 都一样，
@@ -4225,6 +4547,16 @@ const askHint = computed(() => {
   return `断言解析器${ask.label}`
 })
 
+// ---- 轮询的「没变就别重渲染」----
+// /current 每秒回一份完整快照（83 步实测 141KB）。以前拿到就往 session.value 里塞，
+// 整棵步骤列表跟着 diff 一遍——实测 220ms 一个长任务，而且暂停时数据一秒都没动。
+// 启动幕揭幕正好落在这个节奏里，看起来就是「动画末尾卡一下」。
+// 比引用没用（每次都是新对象），比内容最直接：141KB 序列化 1~2ms，换掉 220ms 的 diff。
+let sessionSignature = ''
+function sessionSignatureOf(data) {
+  try { return JSON.stringify(data) } catch (e) { return '' }
+}
+
 function applySession(data) {
   // 换了一个录制会话：事件游标必须从头开始，否则新会话的 seq 都小于旧游标，
   // 增量接口永远返回空，弹窗就再也不弹了。
@@ -4232,6 +4564,10 @@ function applySession(data) {
   if (sid !== eventSessionId) {
     eventSessionId = sid || null
     eventCursor = -1
+    // 换了一份录制：默认把段全收起来。83 步铺开进来既看不清结构，
+    // 首屏也要多建几十行；想看哪段点开就行。
+    collapsedGroups.value = new Set((data.groups || []).map((g) => g.id))
+    warmMenus.value = new Set()
   }
   // 新步骤落地的那一轮就检查定位：录得快时，等回到列表再点准星，页面早不是当时的样子了。
   const fresh = freshSteps(data.steps)
@@ -4299,6 +4635,8 @@ function applySession(data) {
   seenStepNos = new Set((data.steps || []).map(s => s.no))
   // 列表结构变了，拖拽实例要跟着（重）建。
   nextTick(initSortable)
+  // 记下这一份长什么样：轮询下一拍拿到相同内容就不再走上面这一整套。
+  sessionSignature = sessionSignatureOf(data)
 }
 
 // ---- 定位预览：在浏览器里把匹配元素框出来，人眼确认「生成时会点到谁」 ----
@@ -4403,6 +4741,10 @@ async function openLocDetail(step) {
 async function runLocDetail(no) {
   if (!no) return
   locDetail.value.loading = true
+  // 重新校验会拿到一份新的候选：上一条展开的「第几个」可能已经不在列表里了，
+  // 留着它只会让下一次点行时看不出为什么没展开。
+  locNthFor.value = ''
+  clearNthPeek()
   try {
     const { data } = await api.locateRecordingStep(no, config.framework)
     locDetail.value.data = data
@@ -4417,6 +4759,7 @@ async function runLocDetail(no) {
 
 async function onLocDetailClosed() {
   locDetail.value.data = null
+  clearNthPeek()
   // 框是为这一次检查画的，关掉就撤掉，别在页面上留一堆编号。
   try {
     await api.clearRecordingHighlight()
@@ -4440,6 +4783,119 @@ const locCheckedAt = computed(() => {
     return ''
   }
 })
+
+// 采用的那条定位里写着会变的数字（「916终端总数」）：今天能跑，页面数据一更新就命中 0。
+// 这不是功能坏了，是定位跟着数字一起变了——提取变量会报「读不到值」，而且报得离现场很远。
+const locVolatile = computed(() => {
+  const rows = (locDetail.value.data && locDetail.value.data.candidates) || []
+  return rows.find((row) => row.adopted && row.volatile) || null
+})
+
+// 候选能不能点：命不中的（0 个）选了必然失败；多个匹配的还得先定「第几个」，
+// 这里没有序号选择，硬选一条会在生成时按 .nth(0) 写出去、点错元素——
+// 那比不让选更糟，所以只放行「唯一命中」的那条。
+function canPickCandidate(row) {
+  // 命中 0 个的选了必然跑不通；命中多个的现在也能选——点开选第几个。
+  return Boolean(row && row.count >= 1)
+}
+
+function candidateTitle(row) {
+  if (!row) return ''
+  if (!row.count) return '这条此刻命不中，选了也跑不通'
+  if (row.count > 1) return `命中 ${row.count} 个，点一下展开选第几个`
+  if (row.adopted) return '生成时用的就是这条'
+  if (row.volatile) return '这条定位里带着会变的数字，页面数据一更新就可能命不中'
+  return '用这一条作为生成时的定位'
+}
+
+// 展开中/收起中的候选（按 desc 认，同一条候选只有一行）。
+const locNthFor = ref('')
+// 序号太多不铺满弹窗：20 个以上已经很难靠眼睛数了，后面的让人用准星在页面上看。
+const NTH_OPTIONS_MAX = 12
+function nthOptions(row) {
+  const total = Math.min(Number(row?.count) || 0, NTH_OPTIONS_MAX)
+  return Array.from({ length: total }, (_, i) => i + 1)
+}
+
+// 行上标的是「手动 · 第 N 个」还是「手动」：只有 count > 1 选过序号的才谈得上第几个。
+function chosenNthLabel(row) {
+  const index = locDetail.value.data && locDetail.value.data.chosen_index
+  if (typeof index === 'number' && index >= 0 && row && row.count > 1) {
+    return `手动 · 第 ${index + 1} 个`
+  }
+  return '手动'
+}
+
+function isChosenNth(row, n) {
+  const data = locDetail.value.data || {}
+  return data.chosen === row.desc && data.chosen_index === n - 1
+}
+
+// 序号上悬停时，在**被测页面**上把那个元素实心框出来：一排「1 2 3」光看数字
+// 分不清谁是谁，尤其表格里同一列的几个按钮长得一模一样。
+// 只预览、不落库——真采用仍然是点下去那一下（pickCandidate）。
+const nthPeek = ref({ desc: '', n: 0 })
+let nthPeekTimer = null
+
+function previewNth(row, n) {
+  if (!locDetail.value.open || !row || row.count < 2) return
+  // 序号只对「这一条候选」有意义：两条候选的匹配顺序不一定一样，
+  // 所以 desc 必须一起带上，否则框出来的可能是另一条候选的第 n 个。
+  nthPeek.value = { desc: row.desc, n }
+  const no = locDetail.value.no
+  clearTimeout(nthPeekTimer)
+  // 鼠标划过一排 12 个序号不该发 12 次跨线程命令：停住一下再画。
+  nthPeekTimer = setTimeout(async () => {
+    try {
+      await api.highlightRecordingStep(no, n - 1, config.framework, row.desc)
+    } catch {
+      // 页面已经翻走 / 浏览器已关：这一步只是「看一眼是哪个」，
+      // 框不出来就算了，不要用报错打断正在挑序号的人。
+    }
+  }, 160)
+}
+
+function clearNthPeek() {
+  clearTimeout(nthPeekTimer)
+  nthPeek.value = { desc: '', n: 0 }
+}
+
+// 手动选定：写的是「这条候选的第几个」，所以 index 要一起传（0 基）。
+// index 留空表示「这条候选本来就唯一」，让后端别写 .nth(0) —— 对唯一匹配来说是多余的。
+async function pickCandidate(row, index = null) {
+  if (!canPickCandidate(row)) return
+  // 多匹配的行第一下只是展开序号：直接采用会替用户猜「第 1 个」，
+  // 而第 1 个往往不是他点的那个（同一排按钮里，顺序是按 DOM 走的）。
+  if (row.count > 1 && index == null) {
+    locNthFor.value = locNthFor.value === row.desc ? '' : row.desc
+    return
+  }
+  const no = locDetail.value.no
+  try {
+    const { data } = await api.chooseRecordingTarget(no, row.desc, index)
+    applySession(data)
+    await runLocDetail(no)
+    // 选完把展开收掉：结论已经在行上（手动 · 第 N 个）和「采用的定位」那一行里了。
+    locNthFor.value = ''
+    ElMessage.success(index == null
+      ? '已按这条定位生成'
+      : `已按这条定位的第 ${index + 1} 个生成`)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+async function resetCandidate() {
+  const no = locDetail.value.no
+  try {
+    const { data } = await api.chooseRecordingTarget(no, null)
+    applySession(data)
+    await runLocDetail(no)
+    ElMessage.success('已恢复自动挑选')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
 
 const locVerdict = computed(() => {
   const data = locDetail.value.data
@@ -5008,7 +5464,9 @@ watch(steps, (list) => {
 async function loadCurrent() {
   try {
     const { data } = await api.getRecordingCurrent()
-    applySession(data)
+    // 内容没变就什么都不做。这里不能图省事把 data 直接塞进去：整棵列表会重渲染
+    // 一遍（220ms），而暂停 / 空转时快照连一个字节都不会变。
+    if (sessionSignatureOf(data) !== sessionSignature) applySession(data)
   } catch (error) {
     if (error.response && error.response.status === 404) {
       session.value = null
@@ -5408,8 +5866,225 @@ async function togglePause() {
 // ---- 封装 / 动作库 ----
 // 多选只认连续区间：中间跳过一步再合体，展开后的顺序就不是用户看到的那个顺序了。
 const selectMode = ref(false)
+// 面板只有 420 宽，五个全称按钮（取消/设为后置/AI 分组/包成一段/封装为动作）
+// 一定顶出去。窄屏用短名并把按钮挪到第二行，宽屏维持原样——文案被截断比按钮
+// 塞进「更多」里更难发现，所以优先缩字，不藏功能。
+const selectLabels = computed(() => (compactMode.value
+  ? { teardown: teardown.value ? '改后置' : '后置', mark: '成段', pack: '封装' }
+  : { teardown: teardown.value ? '已有后置' : '设为后置', mark: '包成一段', pack: '封装为动作' }))
 const pickedNos = ref([])
-const groupDialog = reactive({ visible: false, busy: false, name: '', desc: '', params: [], steps: [], noWorkspace: false, mode: 'action' })
+const groupDialog = reactive({ visible: false, busy: false, name: '', desc: '', params: [], steps: [], noWorkspace: false, mode: 'action', intoLibrary: false, naming: false })
+
+// AI 自动分组：选中的一段（或整条流程）交给模型切分 + 命名，出的是方案，
+// 用户勾选、改名之后才落到流程里。token 用来作废「关掉弹窗后才回来的结果」。
+const aiGroup = reactive({ visible: false, loading: false, busy: false, groups: [],
+  total: 0, error: '', token: 0 })
+
+// ---- 分组（只折叠，不封装）----
+// collapsed：哪些段现在是收起的。只在内存里，不进 localStorage——
+// gid 是 g1/g2 这种按会话重排的编号，存下来会把「上一份录制里 g1 是收起的」
+// 带到下一份录制上，看起来像随机展开。新会话进来默认全收（见 applySession）。
+const collapsedGroups = ref(new Set())
+
+// 已经挂过「+」下拉的步骤号。一次只点得开一个，没必要首屏全建。
+const warmMenus = ref(new Set())
+
+function warmStepMenu(no) {
+  if (warmMenus.value.has(no)) return
+  const next = new Set(warmMenus.value)
+  next.add(no)
+  warmMenus.value = next
+}
+
+function stepMenuReady(no) {
+  return warmMenus.value.has(no)
+}
+
+const groupById = computed(() => {
+  const map = {}
+  for (const g of (session.value?.groups || [])) map[g.id] = g
+  return map
+})
+
+// 段头挂在「这一段的第一步」前面：后端保证同 id 的步骤连续，所以只需要认起点。
+const groupStartNos = computed(() => {
+  const set = new Set()
+  for (const g of (session.value?.groups || [])) set.add(g.from)
+  return set
+})
+
+function isGroupStart(step) {
+  return !!(step.group && groupStartNos.value.has(step.no))
+}
+
+function groupOf(step) {
+  return step.group ? groupById.value[step.group] || null : null
+}
+
+function isGroupCollapsed(step) {
+  return !!(step.group && collapsedGroups.value.has(step.group))
+}
+
+function toggleGroup(gid) {
+  const next = new Set(collapsedGroups.value)
+  if (next.has(gid)) next.delete(gid)
+  else next.add(gid)
+  collapsedGroups.value = next
+}
+
+// AI 分完自动折起来：用户点这一下的目的就是「让列表短」，再展开等于白分。
+function collapseAllGroups(list) {
+  const next = new Set(collapsedGroups.value)
+  for (const g of (list || [])) next.add(g.id)
+  collapsedGroups.value = next
+}
+
+async function renameGroup(group) {
+  if (!canEdit.value) return
+  let value = ''
+  try {
+    const result = await ElMessageBox.prompt('这一段在脚本里会写成这个名字', '重命名分组', {
+      inputValue: group.name,
+      inputValidator: (text) => (!!(text || '').trim() || '名字不能为空'),
+      confirmButtonText: '保存',
+      cancelButtonText: '取消'
+    })
+    value = (result.value || '').trim()
+  } catch {
+    return
+  }
+  if (!value || value === group.name) return
+  try {
+    const { data } = await api.renameRecordingGroup(group.id, { name: value })
+    applySession(data)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+async function dissolveGroup(group) {
+  if (!canEdit.value) return
+  try {
+    await ElMessageBox.confirm(
+      `拆开「${group.name}」只是去掉这个框，${group.count} 步都留在原位。继续？`,
+      '拆开分组', { type: 'warning', confirmButtonText: '拆开' })
+  } catch {
+    return
+  }
+  try {
+    const { data } = await api.clearRecordingGroup(group.id)
+    applySession(data)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+// 手动成组：选几步包成一段。名字要现问——段名会写进脚本当函数名，不能让它是
+// 「未命名分组」，否则生成出来的关键字互相撞名。
+async function markGroupFromPicked() {
+  const nos = pickedSorted.value
+  if (!nos.length) return
+  if (!pickContiguous.value) {
+    ElMessage.warning('只能把连续的一整段包成一个分组')
+    return
+  }
+  let name = ''
+  try {
+    const result = await ElMessageBox.prompt(`把第 ${nos[0]}~${nos[nos.length - 1]} 步包成一段`, '新建分组', {
+      inputPlaceholder: '如：登录网管',
+      inputValidator: (text) => (!!(text || '').trim() || '给这一段起个名字'),
+      confirmButtonText: '创建',
+      cancelButtonText: '取消'
+    })
+    name = (result.value || '').trim()
+  } catch {
+    return
+  }
+  if (!name) return
+  try {
+    const { data } = await api.markRecordingGroup(nos, name)
+    applySession(data)
+    selectMode.value = false
+    pickedNos.value = []
+    ElMessage.success(`已把 ${nos.length} 步包成「${name}」`)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+const aiGroupPickedCount = computed(() => aiGroup.groups.filter((g) => g.on).length)
+const aiGroupNamesOk = computed(() => aiGroup.groups.every((g) => !g.on || (g.name || '').trim()))
+// 重名不是错，但生成出来会是两个同名函数，得让人一眼看见。
+const aiGroupDupNames = computed(() => {
+  const count = new Map()
+  for (const g of aiGroup.groups) {
+    const name = (g.name || '').trim()
+    if (name) count.set(name, (count.get(name) || 0) + 1)
+  }
+  return new Set([...count].filter(([, n]) => n > 1).map(([name]) => name))
+})
+
+async function startAiGroup() {
+  if (actionEditBlocked()) return
+  // 选了就只处理那一段（必须连续）；没选就是整条流程。
+  const picked = selectMode.value && pickedNos.value.length ? pickedSorted.value : null
+  if (picked && !pickContiguous.value) {
+    ElMessage.warning('选中的步骤中间断开了，AI 分组只处理连续的一段')
+    return
+  }
+  const total = picked ? picked.length : steps.value.length
+  if (total < 2) {
+    ElMessage.warning('至少要两步才能分组')
+    return
+  }
+  const token = ++aiGroup.token
+  aiGroup.visible = true
+  aiGroup.loading = true
+  aiGroup.busy = false
+  aiGroup.groups = []
+  aiGroup.error = ''
+  aiGroup.total = total
+  try {
+    const { data } = await api.planRecordingGroups(picked)
+    if (token !== aiGroup.token) return
+    aiGroup.groups = (data.groups || []).map((g) => ({ ...g, on: true }))
+  } catch (error) {
+    if (token !== aiGroup.token) return
+    aiGroup.error = errorText(error) || 'AI 分组失败了'
+  } finally {
+    if (token === aiGroup.token) aiGroup.loading = false
+  }
+}
+
+async function applyAiGroup() {
+  const groups = aiGroup.groups
+    .filter((g) => g.on)
+    .map((g) => ({ from: g.from, to: g.to, name: (g.name || '').trim(), desc: g.desc }))
+  if (!groups.length) return
+  aiGroup.busy = true
+  try {
+    const { data } = await api.applyRecordingGroups(groups)
+    applySession(data)
+    collapseAllGroups((data.groups || []).filter(
+      (g) => groups.some((x) => x.from === g.from && x.to === g.to)))
+    aiGroup.visible = false
+    selectMode.value = false
+    pickedNos.value = []
+    ElMessage.success(`已按 AI 的划分折成 ${groups.length} 段`)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    aiGroup.busy = false
+  }
+}
+
+function onAiGroupClosed() {
+  // 关掉弹窗就把还在路上的结果作废，免得它回来之后把弹窗又填满。
+  aiGroup.token += 1
+  aiGroup.groups = []
+  aiGroup.loading = false
+  aiGroup.error = ''
+}
 const argsDialog = reactive({ visible: false, busy: false, kind: 'call', no: 0, name: '', rows: [] })
 const actionLib = reactive({ open: false })
 
@@ -5443,6 +6118,16 @@ const canEditAction = computed(() =>
 const shownFlowSteps = computed(() => (actionEdit.open
   ? actionEdit.flow.map((entry) => entry.step)
   : steps.value))
+// 表单卡片贴在哪个步骤下面：编辑贴这一步，插入贴锚点那一步。
+// 目标不在当前列表里（动作编辑的子列表、被折叠的步骤）就退回末尾——
+// 落点找不到时卡片会直接从界面上消失，那比位置不准更糟。
+const draftSlotNo = computed(() => {
+  const current = draft.value
+  if (!current) return 0
+  const no = current.editNo || current.afterNo
+  if (!no) return 0
+  return shownFlowSteps.value.some((step) => step.no === no) ? no : 0
+})
 // 标签页切换和它的前一步是绑定的：整对不能单独拖动、删除。
 const tiedFlowNos = computed(() => {
   const set = new Set()
@@ -5472,6 +6157,20 @@ const actions = computed(() => session.value?.actions || [])
 // 后置处理：null 表示没设。它不在 steps 里，单独渲染在列表末尾。
 const teardown = computed(() => session.value?.teardown || null)
 const pickedSorted = computed(() => [...pickedNos.value].sort((a, b) => a - b))
+const allPicked = computed(() => steps.value.length > 0
+  && pickedNos.value.length === steps.value.length)
+
+function pickAllSteps() {
+  pickedNos.value = allPicked.value ? [] : steps.value.map((step) => step.no)
+}
+
+// 工具提示要跟着作用范围变：常驻之后用户分不清它到底会分哪一段。
+const aiGroupScopeHint = computed(() => {
+  const picked = selectMode.value && pickedNos.value.length ? pickedSorted.value.length : 0
+  if (picked) return `让 AI 把选中的 ${picked} 步按业务逻辑切成几段并命名；先出方案再应用`
+  return '让 AI 把整条流程按业务逻辑切成几段并命名；先出方案再应用'
+})
+
 const pickContiguous = computed(() => {
   const nos = pickedSorted.value
   return nos.length < 2 || nos[nos.length - 1] - nos[0] + 1 === nos.length
@@ -5592,9 +6291,35 @@ function suggestKey(hint, used) {
 // 动作名默认取第一个「点击」的目标：「点登录按钮」这一段动作，人叫它「登录」。
 // 没有点击就留空，让用户自己起——拿第一步的输入框别名当动作名只会误导。
 function defaultActionName(picked) {
-  const click = picked.find((step) => step.type === 'click')
-  const alias = (click && click.target && click.target.alias) || ''
-  return alias.replace(/(按钮|按键|链接|button|btn|link)$/i, '').trim()
+  // 老版本只取第一个点击的别名，遇到「输入 + 查询」这种就只剩「输入文本」甚至空。
+  // 现在按「首步 + 末步」拼：输入终端名称 + 查询 → 输入终端名称并查询。
+  const withObj = picked
+    .map((step) => ({ verb: STEP_VERBS[step.type] || '', obj: stepObject(step) }))
+    .filter((item) => item.obj)
+  if (!withObj.length) return ''
+  const head = withObj[0]
+  const headText = head.verb ? head.verb + head.obj : head.obj
+  if (withObj.length === 1) return headText
+  const tail = withObj[withObj.length - 1]
+  if (tail.obj === head.obj) return headText
+  // 尾部别名本身就是动作词（查询 / 保存 / 确定…）就不再叠一个「点击」，
+  // 否则会拼出「输入终端名称并点击查询」这种读起来别扭的名字。
+  const tailText = (ACTION_WORDS.test(tail.obj) || tail.verb === head.verb)
+    ? tail.obj
+    : (tail.verb ? tail.verb + tail.obj : tail.obj)
+  const name = `${headText}并${tailText}`
+  return name.length > 18 ? headText : name
+}
+
+const STEP_VERBS = {
+  click: '点击', fill: '输入', select: '选择', upload: '上传', download: '下载', wait: '等待',
+}
+// 这些别名本身就是「做什么」，拼名字时直接当动词用。
+const ACTION_WORDS = /^(查询|搜索|检索|筛选|保存|提交|确定|确认|取消|关闭|新增|添加|删除|修改|编辑|导入|导出|登录|退出|返回|刷新|重置|上传|下载|执行|开始|停止|展开|收起|下一页|上一页|全选|打印|发送)$/
+
+function stepObject(step) {
+  const alias = ((step.target && step.target.alias) || '').trim()
+  return alias.replace(/(按钮|按键|链接|输入框|下拉框|button|btn|link|input)$/i, '').trim()
 }
 
 function openGroupDialog(mode = 'action') {
@@ -5626,7 +6351,27 @@ function openGroupDialog(mode = 'action') {
   groupDialog.params = params
   groupDialog.steps = picked.map((step) => ({ no: step.no, type: step.type }))
   groupDialog.noWorkspace = !(session.value && session.value.actions_saved)
+  // 默认不入库：多数封装只是为了把这一屏步骤收起来，动作库留给「确实要复用」的。
+  groupDialog.intoLibrary = false
+  groupDialog.naming = false
   groupDialog.visible = true
+}
+
+// 让模型按这段步骤起名。失败就保留原来的规则名，绝不让它挡住封装。
+async function suggestGroupName() {  if (groupDialog.naming || !groupDialog.steps.length) return
+  groupDialog.naming = true
+  try {
+    const { data } = await api.suggestRecordingActionName(groupDialog.steps.map((step) => step.no))
+    if (data && data.name) {
+      groupDialog.name = data.name
+      // 说明只在用户没自己写过的时候填，免得覆盖掉已经输入的内容。
+      if (data.desc && !groupDialog.desc.trim()) groupDialog.desc = data.desc
+    }
+  } catch (error) {
+    ElMessage.warning(errorText(error) || 'AI 起名没成功，保留原来的名字')
+  } finally {
+    groupDialog.naming = false
+  }
 }
 
 async function submitGroup() {
@@ -5642,14 +6387,17 @@ async function submitGroup() {
     const nos = groupDialog.steps.map((step) => step.no)
     const { data } = groupDialog.mode === 'teardown'
       ? await api.setRecordingTeardown(nos, groupDialog.name.trim(), groupDialog.desc.trim(), params)
-      : await api.groupRecordingAction(nos, groupDialog.name.trim(), groupDialog.desc.trim(), params)
+      : await api.groupRecordingAction(nos, groupDialog.name.trim(), groupDialog.desc.trim(),
+        params, groupDialog.intoLibrary)
     applySession(data)
     groupDialog.visible = false
     selectMode.value = false
     pickedNos.value = []
     ElMessage.success(groupDialog.mode === 'teardown'
       ? `已设为后置处理「${groupDialog.name.trim()}」`
-      : `已封装为「${groupDialog.name.trim()}」`)
+      : (groupDialog.intoLibrary
+        ? `已封装为「${groupDialog.name.trim()}」并存入动作库`
+        : `已收拢为「${groupDialog.name.trim()}」，未进动作库`))
   } catch (error) {
     ElMessage.error(errorText(error))
   } finally {
@@ -5712,7 +6460,9 @@ async function removeAction(action) {
   if (actionEditBlocked()) return
   try {
     await ElMessageBox.confirm(
-      `从动作库删除「${action.name}」？已经解封出来的步骤不受影响。`,
+      action.local
+        ? `删除「${action.name}」？它没进动作库，删掉就没了（步骤可先解封）。`
+        : `从动作库删除「${action.name}」？已经解封出来的步骤不受影响。`,
       '删除动作',
       { type: 'warning', confirmButtonText: '删除' }
     )
@@ -5722,6 +6472,18 @@ async function removeAction(action) {
   try {
     const { data } = await api.deleteRecordingAction(action.id)
     applySession(data)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+// 局部动作的后悔药：先收拢、后来发现值得复用，不用解封重来。
+async function promoteAction(action) {
+  if (actionEditBlocked()) return
+  try {
+    const { data } = await api.promoteRecordingAction(action.id)
+    applySession(data)
+    ElMessage.success(`「${action.name}」已存入动作库`)
   } catch (error) {
     ElMessage.error(errorText(error))
   }
@@ -6030,10 +6792,17 @@ function destroyActionSorter() {
 
 // Sortable 已经把 DOM 挪过去了；顺序以草稿数组为准，先把它放回原位再改数据，
 // 否则 Vue 的 keyed diff 会和它打架。
+// 列表里的「表单落点」（.draft-slot）不是步骤：拖拽还原时按 children 取位置，
+// 有它在就会整体错一位。所有「按 DOM 下标还原」的地方都得把它剔掉。
+function stepSiblings(root, except) {
+  return Array.from(root.children)
+    .filter((el) => el !== except && !el.classList.contains('draft-slot'))
+}
+
 function restoreSortableDom(evt) {
   const { from, to, item, oldIndex } = evt
   if (!from || !item) return
-  const siblings = Array.from(from.children).filter((el) => el !== item)
+  const siblings = stepSiblings(from, item)
   from.insertBefore(item, siblings[oldIndex] || null)
   for (const root of [from, to]) {
     if (!root || !root.querySelectorAll) continue
@@ -6179,7 +6948,8 @@ const EDITABLE = {
 // 复杂配置走「步骤表单」：字段多、要拾取、要选文件或读表，行内一行放不下。
 // 简单值（输入内容 / 秒数 / 地址）仍然就地改，不逼用户开表单。
 // 断言也算复杂：它要改的是「期望什么」，不是一行值能表达的。
-const FORM_EDIT_TYPES = new Set(['assert', 'wait', 'slider', 'captcha', 'upload', 'download'])
+// 提取变量同样走表单：改名和重新拾取都得在完整表单里做，行内没有这两样。
+const FORM_EDIT_TYPES = new Set(['assert', 'wait', 'slider', 'captcha', 'upload', 'download', 'capture'])
 
 function editableFields(step) {
   if (!canEdit.value) return []
@@ -6356,7 +7126,8 @@ async function onFlowSortEnd(evt) {
   const { oldIndex, newIndex, from, item } = evt
   if (oldIndex === newIndex || oldIndex == null || newIndex == null) return
   // 注意 item 已经被 sortable 移动过，要先把它排除再取 oldIndex 位置，否则会错一位。
-  const siblings = Array.from(from.children).filter((el) => el !== item)
+  // 表单落点（.draft-slot）同样不能算进下标。
+  const siblings = stepSiblings(from, item)
   from.insertBefore(item, siblings[oldIndex] || null)
   // sortable 加的临时类不会自动清掉，残留会让某一行一直带阴影。
   from.querySelectorAll('.step-chosen, .step-ghost, .step-drag')
@@ -6383,6 +7154,9 @@ function draftKindTypes(kind) {
   if (kind === 'upload') return ['upload']
   if (kind === 'download') return ['download']
   if (kind === 'capture') return ['capture']
+  // 手动补的点击 / 输入没有「断言类型」这个概念，和 capture 一样是自有形状。
+  if (kind === 'click') return ['click']
+  if (kind === 'fill') return ['fill']
   return ASSERT_TYPES
 }
 
@@ -6401,12 +7175,14 @@ const rowColumnsFull = computed(() => {
 })
 const DRAFT_TITLES = { assert: '添加断言', sleep: '固定等待', ready: '添加等待加载',
   slider: '添加滑块验证', captcha: '添加验证码识别',
-  upload: '文件操作', download: '文件操作', capture: '提取变量' }
+  upload: '文件操作', download: '文件操作', capture: '提取变量',
+  click: '插入点击', fill: '插入输入' }
 // 编辑态标题只有一处，方向必须带上：清单里两种步骤都叫「文件操作」，
 // 不写方向就分不出正在改的是导入还是下载。
 const DRAFT_KIND_NAMES = { assert: '断言 / 等待', sleep: '固定等待', ready: '等待加载',
   slider: '滑块验证', captcha: '验证码识别',
-  upload: '文件操作（导入）', download: '文件操作（校验下载）', capture: '提取变量' }
+  upload: '文件操作（导入）', download: '文件操作（校验下载）', capture: '提取变量',
+  click: '点击', fill: '输入' }
 const draftTitle = computed(() => {
   const current = draft.value
   if (!current) return '添加断言'
@@ -6419,7 +7195,8 @@ const insertLabel = computed(() => {
   return ({ sleep: '插入固定等待', ready: '插入等待',
     slider: '插入滑块步骤', captcha: '插入验证码步骤',
     upload: '插入文件步骤', download: '插入文件步骤',
-    capture: '插入提取步骤' })[draft.value?.kind] || '插入断言'
+    capture: '插入提取步骤',
+    click: '插入点击步骤', fill: '插入输入步骤' })[draft.value?.kind] || '插入断言'
 })
 
 // 三档的差别只在一句话里，选哪档要能立刻看懂在等什么。
@@ -6500,6 +7277,9 @@ function draftSignature(d) {
     d.uploadAsset && d.uploadAsset.path,
     d.downloadName, d.downloadMinKb, d.downloadParse, d.downloadRows, d.downloadTimeout,
     d.downloadRowsUseVar, d.downloadRowsVar,
+    // 提取变量的三样：改名、换取值方式、换取第几个，都算「改过」。
+    d.captureMode, d.captureNth, d.captureVar,
+    d.actionValue,
     d.matchLeft, d.matchOp, d.matchRight, d.matchRightMode,
     d.matchLeftMode, d.matchLeftTarget, d.matchLeftPick, d.matchRightPick,
     d.allowWait, d.timeout, d.interval, d.reload,
@@ -6523,6 +7303,14 @@ function switchFileDraft(kind) {
   if (!current || current.editNo || current.kind === kind) return
   current.kind = kind
   lastFileKind = kind
+}
+
+// 滑块 / 验证码共用一个草稿对象，切 tab 不需要重建表单，也不会丢掉已经拾取的位置。
+function switchVerifyKind(kind) {
+  const d = draft.value
+  if (!d || d.kind === kind) return
+  d.kind = kind
+  d.intentType = draftKindTypes(kind)[0]
 }
 
 function openDraft(kind, afterNo = null, editNo = null) {
@@ -6589,6 +7377,9 @@ function openDraft(kind, afterNo = null, editNo = null) {
     captureMode: 'number',
     captureNth: 1,
     captureVar: '',
+    // 手动补的点击 / 输入：动作类型和输入内容。target 复用上面那个字段，
+    // 拾取和 capture 走同一条路，不必再开一套拾取状态。
+    actionValue: '',
     // 两值比较：两侧都可以是变量或「页面元素 + 取第几个数字」。
     // 没有变量时两边都默认「页面元素」——那是刚录完、还没提取过任何值的常见状态，
     // 默认成变量会让表单一打开就是两个空下拉。
@@ -6619,13 +7410,26 @@ function openDraft(kind, afterNo = null, editNo = null) {
     picking: false,
     pickBaseline: 0
   }
-  // 草稿卡就在步骤列表末尾（插入和编辑是同一张卡、同一个位置）。
-  // 面板窄栏里列表本身会滚动，不滚一下就会出现「点了编辑但表单在视口下面」。
+  // 卡片现在贴在对应步骤下面，所以滚的是「那一步」而不是列表底部：
+  // 把锚点步骤对齐到工具栏下缘，卡片紧接在它下面展开——只滚卡片的话，卡片一高
+  // 就把「在改哪一步」滚出视野，用户看不到自己点的是哪一行。
+  // 不能用 scrollIntoView：面板模式下工具栏是 sticky 的，它会把锚点顶到工具栏背后。
   const settleScroll = () => {
-    const body = document.querySelector('.steps-card .el-card__body')
-    const card = document.querySelector('.draft-card')
-    if (!card || !card.isConnected) return
-    if (body && body.scrollHeight > body.clientHeight) body.scrollTop = body.scrollHeight
+    if (!draft.value) return
+    const slot = document.getElementById('draft-slot')
+    const anchor = (slot && slot.previousElementSibling) || slot
+    const box = document.querySelector('.steps-card .el-card__body')
+    if (!anchor || !anchor.isConnected) return
+    if (!box) {
+      anchor.scrollIntoView({ block: 'start' })
+      return
+    }
+    const toolbar = document.querySelector('.toolbar')
+    const sticky = toolbar && getComputedStyle(toolbar).position === 'sticky'
+    const offset = sticky ? toolbar.offsetHeight + 10 : 0
+    const top = anchor.getBoundingClientRect().top
+      - box.getBoundingClientRect().top + box.scrollTop - offset
+    box.scrollTop = Math.max(0, top)
   }
   nextTick(() => {
     settleScroll()
@@ -6977,6 +7781,7 @@ function onPanelMenu(command) {
 // 工具行「更多」：封装 / 动作库 / 关浏览器。动作库复用同一个 popover，不另起一套 UI。
 function onPanelTool(command) {
   if (command === 'pack') return toggleSelectMode()
+  if (command === 'ai-group') return startAiGroup()
   if (command === 'library') {
     actionLib.open = true
     return
@@ -7006,12 +7811,28 @@ async function expandPanel() {
   }
 }
 
-// 行内「+」的四个入口：刷新走独立通道，其余三种打开草稿卡。
+// 行内「+」的入口：刷新/关闭走独立通道，就地续录直接改锚点，其余打开草稿卡。
 function onInsertCommand(kind, afterNo) {
   if (actionEditBlocked()) return
+  if (kind === 'anchor') return setInsertAnchor(afterNo)
+  if (kind === 'anchorOff') return setInsertAnchor(null)
   if (kind === 'reload') return insertReload(afterNo)
   if (kind === 'close') return insertClose(afterNo)
   openDraft(kind, afterNo)
+}
+
+
+// 就地续录：让接下来录到的步骤落在这一步之后。停止后再录不到东西，
+// 所以只在录制中开放——停着的时候要在中间补一步，用同一菜单里的「插入点击 / 输入」。
+async function setInsertAnchor(no) {
+  try {
+    const { data } = await api.setRecordingInsertAfter(no)
+    applySession(data)
+    if (no) ElMessage.success(`后续录制会插入到第 ${no} 步之后`)
+    else ElMessage.success('已回到末尾：后续录制追加在最后')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
 }
 
 // 工具栏两个下拉：插入类走 onInsertCommand（和行内「+」同一条路径），
@@ -7025,6 +7846,10 @@ function onMoreTool(kind) {
   if (!canEdit.value) return
   if (kind === 'file') {
     openFileDraft()
+    return
+  }
+  if (kind === 'verify') {
+    openDraft('slider')
     return
   }
   openDraft(kind)
@@ -7069,8 +7894,8 @@ async function insertIntent(intent, text) {
     const { data } = await api.addRecordingStep(payload)
     draft.value = null
     applySession(data)
-    // 插在中间时草稿卡在列表底部，点了「确认插入」屏幕上看不出变化，
-    // 所以把新步骤滚进视野并闪一下，明确「加在哪了」。
+    // 卡片一收起，那一块就空出来了：把新步骤滚进视野并闪一下，明确「加在哪了」。
+    // 卡片本来就长在锚点下面时，这一下等于「原地替换成新步骤」，不至于让人以为没反应。
     revealInserted(afterNo)
   } catch (error) {
     ElMessage.error(errorText(error))
@@ -7297,6 +8122,10 @@ function insertFromForm() {
     insertCaptureStep()
     return
   }
+  if (draft.value?.kind === 'click' || draft.value?.kind === 'fill') {
+    insertActionStep()
+    return
+  }
   // 两值比较里只要有一侧是「页面元素」，就得先有变量：交给合并插入，一次把
   // 两条提取 + 一条比较插进去。两侧都是变量时照旧走单条断言，产物和以前一样。
   if (draft.value?.kind === 'assert' && draft.value.intentType === 'values_match'
@@ -7338,6 +8167,35 @@ async function insertCaptureStep() {
     applySession(data)
     closeDraft()
     ElMessage.success(`已插入提取变量步骤：${name}`)
+  } catch (error) {
+    ElMessage.warning(errorText(error))
+  } finally {
+    current.inserting = false
+  }
+}
+
+async function insertActionStep() {
+  const current = draft.value
+  const alias = (current.target || '').trim()
+  if (!alias) {
+    ElMessage.warning('先拾取要操作的页面元素')
+    return
+  }
+  current.inserting = true
+  try {
+    const { data } = await api.addRecordingAction({
+      // kind 直接就是步骤类型：click / fill，和录制得到的是同一种步骤。
+      type: current.kind,
+      after_no: current.afterNo || null,
+      target_alias: alias,
+      // 只有输入需要内容；留空是合法的（回放时把输入框清空）。
+      value: current.kind === 'fill' ? (current.actionValue ?? '') : null,
+    })
+    const afterNo = current.afterNo || null
+    applySession(data)
+    closeDraft()
+    revealInserted(afterNo)
+    ElMessage.success(current.kind === 'fill' ? '已插入输入步骤' : '已插入点击步骤')
   } catch (error) {
     ElMessage.warning(errorText(error))
   } finally {
@@ -7778,14 +8636,23 @@ function chosenOf(target) {
   return hit && order.includes(hit.kind) ? picked : null
 }
 
+// 与后端 locators.prefer_key 一致：默认按框架的语义强度排，
+// 文本里写着会变的数字（volatile）一律沉到结构化候选之后——但不是删除，
+// 页面上没有别的可用定位时它仍然是唯一能跑的那条。
+function preferenceOf(candidate, framework) {
+  const order = framework === 'robot-selenium' ? RF_ORDER : PW_ORDER
+  const idx = order.indexOf(candidate.kind)
+  const base = idx < 0 ? order.length : idx
+  if (!candidate.volatile) return base
+  const floor = order.indexOf(VOLATILE_FLOOR[framework] || 'class_part')
+  return Math.max(base, floor + 0.5)
+}
+
 // 与后端 locators.pick_for 一致：按当前框架挑出第一个唯一、且确实命中目标的候选。
 function pickFor(framework, candidates = []) {
-  const order = framework === 'robot-selenium' ? RF_ORDER : PW_ORDER
-  for (const kind of order) {
-    const hit = candidates.find(c => c.kind === kind && c.count === 1 && hitsTarget(c))
-    if (hit) return hit
-  }
-  return null
+  const pool = (candidates || []).slice()
+    .sort((a, b) => preferenceOf(a, framework) - preferenceOf(b, framework))
+  return pool.find(c => c.count === 1 && hitsTarget(c)) || null
 }
 
 function effectiveStatus(step) {
@@ -7814,6 +8681,9 @@ function effectiveStatus(step) {
     return unique ? 'suspect' : 'ambiguous'
   }
   if (FRAGILE_KINDS.includes(chosen.kind)) return 'fragile'
+  // 定位里写着会变的数字（「916终端总数」）：今天能跑，页面数据一更新就命中 0。
+  // 不用红色——它没错，只是活不过下一次数据刷新；但必须让用户在录制时就看见。
+  if (chosen.volatile) return 'volatile'
   if (step.target.status === 'stale') return 'stale'
   return 'unique'
 }
@@ -7875,7 +8745,7 @@ function statusLabel(status) {
   return ({
     unique: '唯一', fragile: '结构定位', ambiguous: '不唯一', unverified: '未核实',
     page_gone: '页面已翻页', stale: '页面已变化', chosen: '已选定', invalid: '序号失效',
-    suspect: '定位存疑'
+    suspect: '定位存疑', volatile: '定位含数字'
   })[status] || status
 }
 
@@ -7884,6 +8754,10 @@ function statusLabel(status) {
 function statusHintBase(step) {
   const status = effectiveStatus(step)
   const chosen = pickFor(config.framework, step.target?.candidates || [])
+  if (status === 'volatile') {
+    return '定位里写着会被提取的数字（916终端总数）。页面数据一更新就命中 0，取不到值；'
+      + '点「定位详情」换一条不含数字的候选，或让开发给这个数值加个固定的 class'
+  }
   if (status === 'unique' && chosen?.kind === 'role_bare') {
     return 'role 定位，当前唯一；新增同类控件后按序号取'
   }
@@ -7942,7 +8816,8 @@ function statusTone(status) {
   // suspect 是「看着唯一、其实指错了人」，写进脚本必错，用红色。
   return ({
     unique: 'success', fragile: 'warning', ambiguous: 'warning', unverified: 'warning',
-    page_gone: 'warning', stale: 'info', chosen: 'success', invalid: 'danger', suspect: 'danger'
+    page_gone: 'warning', stale: 'info', chosen: 'success', invalid: 'danger', suspect: 'danger',
+    volatile: 'warning'
   })[status] || 'info'
 }
 
@@ -9303,6 +10178,26 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .step:last-child::before { display:none; }
 .step:hover { background:var(--bg-hover); }
 .step:hover { border-color:var(--accent-line); box-shadow:0 4px 14px rgba(16,24,40,.06); }
+
+/* ---- 分组：虚线框 = 只是折叠，和动作调用的实心卡区分开 ---- */
+.group-head { display:flex; align-items:center; gap:7px; margin:10px 6px 2px 0; padding:4px 10px 4px 4px;
+  border:1px dashed var(--accent-line); border-radius:9px; cursor:pointer;
+  background:color-mix(in srgb, var(--accent) 4%, transparent); }
+.group-head:hover { background:var(--bg-hover); }
+.group-head .group-caret { padding:0; height:20px; width:20px; min-height:0; }
+.group-name { font-size:13px; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.group-count { font-size:12px; color:var(--muted); }
+.group-actions { margin-left:auto; display:flex; gap:2px; opacity:0; transition:opacity .15s ease; }
+.group-head:hover .group-actions, .group-head:focus-within .group-actions { opacity:1; }
+/* 段内步骤：不另画左边框，直接把这几个步骤的时间轴线换成虚线强调色。
+   以前这里是 margin-left:10 + padding-left:2 + border-left，结果三条线的 x 各不相同：
+   时间轴按 --rail-x（面板 22.5）画，圆心被 padding 顶到 25.5，左边框落在 10。
+   用户看到的就是「图标和线对不齐」。任何改 padding/margin 的做法都会再错一次——
+   --rail-x 就是按现有左内边距算出来的圆心，只能让线去贴圆，不能让圆去贴线。 */
+.step.is-in-group::before { width:0; background:none; border-left:1px dashed var(--accent-line); }
+/* 段最后一步：虚线收在圆心就停，别往下拖到段外面（圆心上沿 = 上内边距 + 半径） */
+.step.is-in-group.is-group-end::before { bottom:auto; height:19.5px; }
+.is-panel .step.is-in-group.is-group-end::before { height:20.5px; }
 /* 不唯一现在是「可降级生成」，用琥珀色提示而不是红色阻断 */
 .step.is-blocked { background:color-mix(in srgb, var(--warn) 7%, transparent); }
 /* border-box：25px 是含 1.5px 描边的实际外径，圆心才固定在 12.5px。
@@ -9321,6 +10216,30 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .step.type-goto .step-no, .step.type-reload .step-no, .step.type-new_page .step-no { color:#8fb8e0; border-color:rgba(143,184,224,.32); background:color-mix(in srgb, #8fb8e0 16%, var(--bg-card)); }
 .step.is-blocked .step-no { color:var(--warn); border-color:var(--warn); background:color-mix(in srgb, var(--warn) 16%, var(--bg-card)); }
 .step-body { flex:1; min-width:0; }
+/* 就地续录的锚点：整行左侧加一条色带，下面再接一条虚线横幅。
+   两处一起给是因为只看色带看不出「新步骤会从这里往下长」。
+   横幅是 li 的第二个 flex 行，所以只有这一行允许换行，别的行布局不受影响。 */
+.step.is-anchor { flex-wrap:wrap; background:var(--accent-soft);
+  box-shadow:inset 2px 0 0 var(--accent); }
+.step.is-anchor .step-no { border-color:var(--accent); color:var(--accent); }
+.insert-anchor { flex-basis:100%; display:flex; align-items:center; gap:6px;
+  margin:2px 0 6px 36px; padding:3px 8px; border-radius:7px;
+  border:1px dashed var(--accent-line); background:color-mix(in srgb, var(--accent) 8%, transparent);
+  font-size:11.5px; color:var(--accent); }
+.insert-anchor-dot { flex:none; width:6px; height:6px; border-radius:50%; background:var(--accent);
+  animation:anchorPulse 1.6s ease-in-out infinite; }
+.insert-anchor-tip { flex:1; min-width:0; }
+.insert-anchor-off { height:auto !important; padding:0 2px !important; color:var(--accent) !important; }
+@keyframes anchorPulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
+/* 全局提示条：和行内横幅同一套配色，但更窄——它是常驻的，不该把列表再顶下去一行多。 */
+.insert-scope { display:flex; align-items:center; gap:6px; margin:0 0 6px;
+  padding:4px 8px; border-radius:8px; border:1px solid var(--accent-line);
+  background:color-mix(in srgb, var(--accent) 7%, transparent);
+  font-size:11.5px; color:var(--accent); }
+.insert-scope-dot { flex:none; width:6px; height:6px; border-radius:50%; background:var(--accent);
+  animation:anchorPulse 1.6s ease-in-out infinite; }
+.insert-scope-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.insert-scope-off { height:auto !important; padding:0 2px !important; color:var(--accent) !important; }
 .step-main { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
 .step-text { color:var(--ink); font-size:14px; line-height:1.5; word-break:break-word; }
 .step-note { margin-top:4px; color:var(--muted); font-size:12.5px; }
@@ -9453,6 +10372,14 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
   padding:7px 9px; word-break:break-all;
 }
 .ld-meta { font-size:11px; color:var(--muted); word-break:break-all; }
+/* 定位里带着会变的数字：黄框，和「多命中」那种警告同一档语气，
+   但不用红色——这条今天是对的，只是活不过数据更新。 */
+.ld-warn {
+  font-size:11.5px; line-height:1.7; color:var(--ink-2);
+  background:color-mix(in srgb, var(--warn) 10%, transparent);
+  border:1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+  border-radius:6px; padding:7px 9px; word-break:break-all;
+}
 .ld-toggle {
   display:inline-flex; align-items:center; gap:6px; align-self:flex-start;
   padding:0; border:0; background:none; color:var(--muted); font-size:11.5px;
@@ -9462,9 +10389,30 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .ld-caret { font-size:10px; }
 .ld-cands { display:flex; flex-direction:column; gap:4px; max-height:210px; overflow-y:auto; }
 .ld-cand {
-  display:flex; align-items:center; gap:7px; padding:5px 8px;
+  display:flex; align-items:center; gap:7px; padding:5px 8px; width:100%;
   border-radius:6px; border:1px solid var(--line-soft); background:var(--bg-card);
+  font-family:inherit; text-align:left; cursor:pointer;
 }
+/* 能点的候选：hover 才给反馈。不能点的（0 个 / 多个匹配）保持原样，
+   免得看起来像「点了会有反应」。 */
+.ld-cand:not(:disabled):hover { border-color:var(--accent-line); background:var(--accent-soft); }
+.ld-cand:disabled { cursor:default; opacity:.72; }
+.ld-cand.is-dead { opacity:.55; }
+.ld-cand.is-picked { border-color:var(--accent); box-shadow:inset 0 0 0 1px var(--accent-soft); }
+.ld-cands-hint {
+  font-size:11px; color:var(--muted); line-height:1.6; padding:0 2px 2px;
+}
+/* 手动指定后的出口。放在候选表下方而不是表格里：它不是一条候选。 */
+.ld-chosen {
+  display:flex; align-items:center; gap:10px; font-size:11.5px; color:var(--ink-2);
+}
+.ld-chosen-text { flex:1; min-width:0; }
+.ld-reset {
+  flex:none; padding:2px 9px; border-radius:6px; cursor:pointer; font-family:inherit;
+  font-size:11.5px; color:var(--accent); background:var(--bg-card);
+  border:1px solid var(--accent-line);
+}
+.ld-reset:hover { background:var(--accent-soft); }
 .ld-cand-kind {
   flex:none; font-size:10.5px; color:var(--muted);
   background:var(--bg-sunken); border-radius:4px; padding:1px 5px;
@@ -9475,10 +10423,40 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
   flex:none; font-size:10px; line-height:16px; padding:0 6px;
   color:var(--accent); border:1px solid color-mix(in srgb, var(--accent) 40%, transparent); border-radius:999px;
 }
+/* 手动指定的那条和自动采用的要在字面上分开：前者是用户拍的板，后者是程序挑的。 */
+.ld-cand-adopted.is-manual { color:var(--ink-2); border-color:var(--line-ctl); }
 .ld-cand-desc { flex:1; min-width:0; font-size:11px; color:var(--ink-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+/* 候选列表里标出「这条含数字」：用户挑候选时能一眼避开会变的那条。 */
+.ld-cand-vol {
+  flex:none; font-size:10px; line-height:16px; padding:0 5px; color:var(--warn);
+  border:1px solid color-mix(in srgb, var(--warn) 40%, transparent); border-radius:999px;
+}
 .ld-cand-count { flex:none; font-size:10.5px; color:var(--muted); }
 .ld-cand-count.is-multi { color:var(--warn); font-weight:600; }
 .ld-cand-count.is-zero { color:var(--faint); }
+/* 多匹配的候选要明说「这行还能点」，否则用户看到「2 个」只会以为它不可选。 */
+.ld-cand-multi {
+  flex:none; font-size:10px; line-height:16px; padding:0 6px; color:var(--ink-2);
+  border:1px dashed var(--line-ctl); border-radius:999px;
+}
+/* 展开出来的序号条：缩进对齐描述列，和上面那行候选连在一起读。 */
+.ld-nth-picks {
+  display:flex; flex-wrap:wrap; align-items:center; gap:5px;
+  margin:0 0 3px 8px; padding:5px 8px; border-radius:7px;
+  background:var(--bg-sunken); border:1px solid var(--line-soft);
+}
+.ld-nth-hint { font-size:11px; color:var(--muted); }
+.ld-nth {
+  min-width:24px; height:22px; padding:0 6px; border-radius:6px; cursor:pointer;
+  border:1px solid var(--line-ctl); background:var(--bg-card);
+  color:var(--ink-2); font-family:inherit; font-size:11.5px; font-variant-numeric:tabular-nums;
+}
+.ld-nth:hover { border-color:var(--accent-line); background:var(--accent-soft); }
+.ld-nth.is-on { border-color:var(--accent); background:var(--accent-soft); color:var(--accent); font-weight:600; }
+/* 正在页面上框着的那个：和「已采用」的实心样式分开，悬停只是预览、松开就没了。 */
+.ld-nth.is-peek { border-color:var(--accent-line); background:var(--accent-soft); color:var(--ink); }
+.ld-nth.is-on.is-peek { border-color:var(--accent); color:var(--accent); }
+.ld-nth-more { font-size:10.5px; color:var(--faint); }
 .ld-note {
   font-size:11.5px; color:var(--muted); line-height:1.7;
   border-top:1px solid var(--line-soft); padding-top:9px; word-break:break-all;
@@ -9713,19 +10691,29 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .kind-danger { background:var(--danger-soft); color:var(--danger); }
 .kind-info { background:var(--bg-sunken); color:var(--muted); }
 
-/* 断言 / 等待 / 编辑 共用同一张表单卡：同一个位置（步骤列表末尾）、同样的宽度和虚线，
-   插入和编辑之间只差标题文案与底部那颗按钮——两张卡看起来必须是同一件东西。 */
+/* 断言 / 等待 / 编辑 共用同一张表单卡：同样的宽度和虚线，
+   插入和编辑之间只差标题文案与底部那颗按钮——两张卡看起来必须是同一件东西。
+   落点是一个空 li，卡片的缩进对齐上面那一步的正文，让人看出「改的是这一步」。 */
 .draft-card { margin-top:16px; border:1.5px dashed var(--accent-line); border-radius:14px; padding:16px; background:var(--bg-card); }
+.draft-slot { list-style:none; padding:0; margin:0; }
+/* 通栏：卡片和步骤列表同宽，左右不留白。
+   以前是「左 46 / 右 8」——左边对齐上面那一步的正文，右边随手 8；结果整块偏右、
+   表单还被挤窄。卡片自己有虚线边框，本来就是独立的一块，不必再跟着正文缩进。 */
+.draft-slot .draft-card { margin:4px 0 14px; }
 .draft-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }
 /* 从行内「+」进来时标明锚点，和工具栏那三个按钮打开时的区别一眼可见 */
 .draft-anchor { margin-right:auto; font-size:11.5px; color:var(--accent); background:var(--accent-soft); border-radius:999px; padding:2px 9px; white-space:nowrap; }
-.draft-title { font-size:14px; font-weight:700; color:var(--ink); }
+/* 标题左侧的强调条：一眼看出这是一张「正在编辑」的卡，而不是列表里的普通一行 */
+.draft-accent { width:3px; height:14px; border-radius:2px; background:var(--accent, #4c7cf3); flex:none; }
+.draft-title { font-size:14px; font-weight:700; color:var(--ink); margin-right:auto; }
 .draft-nl { display:flex; gap:10px; align-items:flex-start; }
 .draft-nl .el-textarea { flex:1; }
 /* 固定等待没有可解析的内容：一行秒数，不占地方也不用解释 */
 .sleep-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 /* 滑块验证：一行选择器 + 一行参数，和固定等待的排版保持一致 */
 .slider-body { display:flex; flex-direction:column; gap:8px; }
+/* 说明文字缩进到输入框下方（68 标签 + 8 间距），别再顶着标签列写 */
+.slider-body .field-hint { padding-left:76px; }
 /* 提取变量：候选数字点选。13/67 里取哪个只有用户知道，所以不猜——列出来让他点。
    只有一个数字时不显示这一段，用一句 field-hint 说明「已自动选中」。 */
 .capture-body { display:flex; flex-direction:column; gap:8px; }
@@ -9750,6 +10738,9 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
    自然宽度会让两行输入框左缘差 12px，整张表看着歪。
    第三列 auto 让按钮贴着右边，输入框吃掉中间剩余宽度，几行的按钮右缘也就齐了。 */
 .slider-field { display:grid; grid-template-columns:68px minmax(0,1fr) auto; align-items:center; column-gap:8px; }
+/* 标签右对齐：几个表单的标签长短不一（「目标控件」「导入的文件」），
+   左对齐时输入框起点会跟着飘，右对齐后所有输入框落在同一条竖线上。 */
+.slider-field .poll-label { text-align:right; }
 .slider-field .poll-label { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 /* grid 列已经限宽，但 el-input 内部默认 min-width:auto，长 placeholder 会顶破所在列 */
 .slider-field .el-input { min-width:0; }
@@ -9791,15 +10782,10 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .row-cond-col { width:112px; flex:0 0 auto; }
 .row-cond .el-input { flex:1 1 auto; min-width:0; }
 .row-assert code { font-family:var(--mono); font-size:11.5px; background:var(--bg-sunken); padding:0 3px; border-radius:3px; }
-.draft-actions { margin-top:12px; display:flex; align-items:center; justify-content:flex-end; gap:8px; }
-/* 编辑态的免责说明：和按钮同一行、靠左，不单独占一行把表单撑长 */
-.draft-actions-hint { margin-right:auto; font-size:11.5px; line-height:1.5; color:var(--muted); }
-/* 340 窄栏里这行字会被两颗按钮挤成四五列竖排，让它独占一行、按钮另起一行 */
-@media (max-width: 400px) {
-  .draft-actions { flex-wrap:wrap; }
-  .draft-actions-hint { flex:1 0 100%; margin-right:0; }
-}
-
+/* 底栏：一条分隔线横在卡片底部，提示独占一行、按钮右对齐。
+   以前提示和按钮挤在同一行，长句子被挤成两行，按钮还跟着错位。 */
+.draft-actions { margin:14px -16px 0; padding:10px 16px 0; border-top:1px solid color-mix(in srgb, var(--ink) 10%, transparent); display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; }
+.draft-actions-hint { flex:1 0 100%; margin:0 0 2px; font-size:11.5px; line-height:1.5; color:var(--muted); }
 /* 插入前验证：结论用「当前页面状态」这个词，避免和回放校验混为一谈 */
 .verify-box { margin-top:12px; padding:10px 12px; border-radius:10px; background:var(--bg-card); border:1px solid var(--accent-line); }
 .verify-box.ok { background:var(--ok-soft); border-color:var(--ok-line); }
@@ -10232,7 +11218,10 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
   border-left:2px solid var(--accent-line); color:var(--muted); font-size:11px; line-height:1.6;
 }
 .note-pop-input {
-  position:relative; display:block; width:calc(100% - 24px); height:78px; margin:8px 12px 0;
+  /* 必须 border-box：这里没有全局盒模型重置，content-box 下 calc 出来的宽度不含 padding
+     和边框，输入框会从卡片右侧探出 7px（连聚焦光圈一起露出卡片外）。 */
+  position:relative; display:block; box-sizing:border-box;
+  width:calc(100% - 24px); height:94px; margin:8px 12px 0;
   padding:7px 9px; border:1px solid var(--line-field); border-radius:8px;
   background:var(--bg-card); color:var(--ink-2); font-family:var(--sans);
   font-size:12px; line-height:1.6; resize:none;
@@ -10363,16 +11352,29 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .step.is-selecting { cursor:pointer; }
 .step.is-selecting:hover { border-color:var(--line-ctl-hover); }
 .step.is-picked { border-color:color-mix(in srgb, var(--accent) 48%, transparent); background:var(--accent-soft); }
-.step-check { flex:none; width:20px; height:20px; margin-top:2px; border-radius:50%; border:1.5px solid var(--line-ctl); display:flex; align-items:center; justify-content:center; transition:background .15s ease, border-color .15s ease; }
+/* margin-left 2.5：勾选圈比编号圈窄 5px（20 vs 25），不补的话圆心比时间轴偏左 2.5px，
+   多选态下整列圈看起来像被线穿偏了一边。补的是 (25-20)/2，两种模式都成立。 */
+.step-check { flex:none; width:20px; height:20px; margin-top:2px; margin-left:2.5px; border-radius:50%; border:1.5px solid var(--line-ctl); display:flex; align-items:center; justify-content:center; transition:background .15s ease, border-color .15s ease; }
 .step-check.is-on { background:var(--accent); border-color:var(--accent); }
 .step-check-mark { width:8px; height:4px; border-left:1.6px solid #fff; border-bottom:1.6px solid #fff; transform:rotate(-45deg) translate(1px, -1px); }
 
 .select-bar { position:sticky; bottom:0; z-index:2; margin-top:12px; padding:9px 12px; border:1px solid var(--accent-line); border-radius:11px; background:var(--bg-card); box-shadow:0 -10px 22px -16px rgba(0, 0, 0, .4); display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
 .select-info { display:flex; flex-direction:column; gap:1px; min-width:0; }
 .select-count { font-size:12.5px; font-weight:600; color:var(--ink); }
+.select-all { margin-left:6px; padding:0; border:0; background:none; cursor:pointer;
+  font-size:11.5px; font-weight:400; color:var(--accent, #4c7cf3); }
+.select-all:hover { text-decoration:underline; }
 .select-hint { font-size:11.5px; color:var(--muted); }
 .select-hint.is-bad { color:var(--danger); }
-.select-actions { margin-left:auto; display:flex; gap:6px; flex:none; }
+.select-actions { margin-left:auto; display:flex; gap:6px; flex:0 1 auto; flex-wrap:wrap; justify-content:flex-end; }
+/* 窄面板：信息一行、按钮一行。五个按钮挤在一行时最后一个会被裁掉（实测 420 宽），
+   字号已经压到最小，只能改成两行。 */
+.select-bar.is-compact { flex-direction:column; align-items:stretch; gap:8px; }
+.select-bar.is-compact .select-actions { margin-left:0; }
+.select-bar.is-compact .select-info { flex-direction:row; align-items:baseline; gap:8px; }
+.select-bar.is-compact .select-actions .el-button + .el-button { margin-left:0; }
+/* AI 验证的 tab：和下面的表单隔开一点，别贴在一起 */
+.verify-seg { margin:0 0 10px; }
 
 /* 后置处理卡：虚线框 + 冷色，和实线步骤行区分开——它不在流程里按顺序执行。
    放列表末尾是因为它在整个流程之后跑，视觉位置就是执行位置。 */
@@ -10483,14 +11485,23 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
    全站那份兜底规则够不到这里，只能就地再给一次。 */
 .lib-item :deep(.el-button--primary.is-plain) { background:var(--accent-soft); border-color:var(--accent-line); color:var(--accent); box-shadow:none; }
 .lib-item-main { flex:1; min-width:0; }
-.lib-name { font-size:12.5px; font-weight:600; color:var(--ink); }
-.lib-name-btn { cursor:pointer; border-radius:4px; }
+.lib-name { font-size:12.5px; font-weight:600; color:var(--ink); display:flex; align-items:center; gap:6px; min-width:0; }
+.lib-name-btn { cursor:pointer; border-radius:4px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .lib-name-btn:hover { color:var(--accent); }
+/* 「局部」= 只收拢步骤、没进动作库。换个录制就看不到它了，必须在列表里说清。 */
+.lib-tag-local { flex:none; padding:0 5px; border:1px solid var(--line); border-radius:4px; font-size:10px; font-weight:500; color:var(--muted); line-height:15px; }
 .lib-meta { margin-top:2px; font-size:11px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 
 .gd-body { display:flex; flex-direction:column; }
 .gd-field { display:flex; align-items:center; gap:10px; margin-bottom:10px; }
 .gd-label { flex:none; width:52px; text-align:right; font-size:12.5px; color:var(--muted); }
+/* 名字栏右侧挂一颗「AI 起名」：按钮要跟着输入框一起收紧，不能被挤到换行。 */
+.gd-name-row { flex:1; min-width:0; display:flex; align-items:center; gap:8px; }
+.gd-name-row .el-input { flex:1; min-width:0; }
+.gd-name-row .el-button { flex:none; }
+.gd-store { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
+.gd-hint { font-size:11px; color:var(--faint); line-height:1.5; }
+.lib-promote { height:auto !important; padding:0 4px !important; margin-left:4px !important; font-size:11px !important; color:var(--accent) !important; }
 .gd-section { display:flex; align-items:baseline; gap:8px; margin:14px 0 7px; font-size:12.5px; font-weight:600; color:var(--ink); }
 .gd-sub { font-size:11.5px; font-weight:400; color:var(--faint); }
 .gd-empty { padding:10px 12px; border:1px dashed var(--line-field); border-radius:8px; font-size:12px; color:var(--muted); }
@@ -10501,6 +11512,28 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .gd-value { font-size:11.5px; color:var(--ink-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .gd-from { font-size:11px; color:var(--faint); text-align:right; }
 .gd-preview { margin-top:10px; font-size:11.5px; color:var(--muted); }
+
+/* ---- AI 自动分组 ---- */
+.ag-body { min-height:0; }
+/* 等待态只有两行，别给它撑出半屏空白——弹窗一空，反而像卡住了。 */
+.ag-loading { display:flex; align-items:flex-start; gap:10px; padding:10px 4px 6px; color:var(--muted); }
+.ag-loading-text { font-size:13px; color:var(--ink); }
+.ag-loading-hint { margin-top:4px; font-size:11.5px; color:var(--faint); }
+.ag-head { display:flex; align-items:baseline; gap:8px; margin-bottom:8px; font-size:12.5px; color:var(--ink); }
+.ag-sub { font-size:11px; color:var(--faint); }
+.ag-list { display:flex; flex-direction:column; gap:6px; max-height:min(52vh, 420px); overflow:auto; padding-right:2px; }
+.ag-row { display:flex; align-items:flex-start; gap:8px; padding:7px 8px; border:1px solid var(--line); border-radius:9px; }
+.ag-row.is-off { opacity:.55; }
+.ag-range { flex:none; width:64px; font-size:11.5px; color:var(--muted); text-align:right;
+  padding-top:5px; font-variant-numeric:tabular-nums; }
+/* 步数和步号必须分行：挤在一行会读成「10–123 步」。 */
+.ag-count { display:block; color:var(--faint); }
+.ag-main { flex:1; min-width:0; }
+.ag-desc { margin-top:3px; font-size:11px; color:var(--faint); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ag-dup { flex:none; margin-top:5px; padding:0 5px; border-radius:4px; font-size:10px; line-height:15px;
+  color:#b45309; background:rgba(245,158,11,.12); border:1px solid rgba(245,158,11,.35); }
+.ag-store { margin-top:12px; }
+.ag-empty { padding:18px 4px 8px; font-size:12.5px; color:var(--muted); line-height:1.6; }
 
 /* 停止弹窗：确认态和转圈态共用同一个框，切换只做一次轻微上浮淡入。
    弹窗是 append-to-body 的，Element 自己的 header/body 内边距要用全局选择器压。 */

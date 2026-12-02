@@ -107,9 +107,11 @@ FRAMEWORK_RULES = {
         '  · 读法：${raw}=    Get Text    ${定位变量}；输入框改用 Get Value。'
         '不要用 Get Element Attribute 或 Execute Javascript，口径和回放不一致。\n'
         '  · capture.mode 为 number：按出现顺序取第 capture.nth 个数字（从 1 数）。'
-        '用 Evaluate 配合正则 \\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)? 切分，'
-        '先匹配千分位，否则 1,234 会被拆成两个数。数量不够时直接 fail，'
-        '失败信息里带上原文，不要退回第一个数字。\n'
+        '用 Evaluate 配合正则 [0-9]{1,3}(?:,[0-9]{3})+(?:[.][0-9]+)?|[0-9]+(?:[.][0-9]+)? 切分，'
+        '先匹配千分位，否则 1,234 会被拆成两个数。'
+        '**正则里一律不要出现反斜杠**：Robot 的数据格式把反斜杠当转义符，写 \\d 会被吃成 d，'
+        '最后匹配不到任何数字，所以数字用 [0-9]、小数点用 [.]。'
+        '数量不够时直接 fail，失败信息里带上原文，不要退回第一个数字。\n'
         '  · capture.mode 为 text：${变量}=    Set Variable    ${raw}（保留 trim 后的原文）。\n'
         '  · 变量名必须用 capture.var，不要改名：values_match 引用的就是它。\n'
         '- 两值比较（intent.type 为 values_match）：左边 intent.left_var 是提取变量步骤存的变量，'
@@ -195,8 +197,10 @@ FRAMEWORK_RULES = {
         '- 提取变量（type 为 capture，步骤里带 capture）：把元素的值读进 const，后面断言引用它。\n'
         '  · 读法：await locator.innerText()，输入框改用 inputValue()；都要 .trim()。\n'
         '  · capture.mode 为 number：按出现顺序取第 capture.nth 个数字（从 1 数），'
-        '正则 /\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?/g，先匹配千分位，'
-        '否则 1,234 会被拆成两个数。数量不够时抛错并带上原文，不要退回第一个数字。\n'
+        '正则 /[0-9]{1,3}(?:,[0-9]{3})+(?:[.][0-9]+)?|[0-9]+(?:[.][0-9]+)?/g，先匹配千分位，'
+        '否则 1,234 会被拆成两个数。数字和点都用字符类而不是反斜杠，'
+        '这样两套框架共用同一条正则，Robot 那边也不会被转义吃掉。'
+        '数量不够时抛错并带上原文，不要退回第一个数字。\n'
         '  · capture.mode 为 text：直接存 trim 后的字符串。\n'
         '  · 变量名必须用 capture.var，不要改名。\n'
         '- 两值比较（intent.type 为 values_match）：左边是 intent.left_var 变量，'
@@ -436,7 +440,8 @@ def _aux_for_prompt(kind, config, aux, framework):
     return out
 
 
-def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_vars=None):
+def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_vars=None,
+                      groups=None):
     """把 IR 整理成 agent 能直接用的形式：每一步只带需要的定位与意图，不带内部字段。
 
     call 步骤**不展开**：写手要看到「这是一次动作调用」才会写成函数调用；
@@ -449,6 +454,9 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
     vars_by_no = locator_vars or {}
     aux_by_no = aux_vars or {}
     known = actions or {}
+    # 步骤上存的是组 id，写手要的是组名（名字就是函数名）；顺带把不在 groups 里的
+    # 悬空 id 丢掉，免得提示词里出现一个没有定义的分组名。
+    group_names = {g.get('id'): g.get('name') for g in (groups or []) if g.get('id')}
     out = []
     for step in steps:
         if step.get('type') == 'call':
@@ -462,6 +470,8 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
             }
             if step.get('text'):
                 item['text'] = step['text']
+            if step.get('group') and group_names.get(step['group']):
+                item['group'] = group_names[step['group']]
             out.append(item)
             continue
         # text 是元素上的原文，用来写注释；没有就不占位（null 对写手没有信息量）。
@@ -585,6 +595,8 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
         settle = step.get('settle') or None
         if settle:
             item['settle'] = {'timeout': settle.get('timeout') or 5}
+        if step.get('group') and group_names.get(step['group']):
+            item['group'] = group_names[step['group']]
         out.append(item)
     return out
 
@@ -690,8 +702,18 @@ def _pick_locator(target, framework):
     if picked:
         allowed = {c['kind'] for c in pool_for(framework, counted)}
         hit = next((c for c in counted if c['desc'] == picked.get('desc')), None)
-        if hit is not None and hit['kind'] in allowed and (hit.get('count') or 0) > 1:
-            return hit, picked.get('index'), 'chosen'
+        if hit is not None and hit['kind'] in allowed:
+            hit_count = hit.get('count') or 0
+            if hit_count > 1:
+                return hit, picked.get('index'), 'chosen'
+            if hit_count == 1 and picked.get('index') is None:
+                # 手动选了一条本来就唯一的候选：没有「第几个」可言，index 必须留空，
+                # 否则会写出 .nth(0) —— 对唯一匹配来说既多余，又可能把语义改掉。
+                return hit, None, 'chosen'
+            # 剩下两种都不采用：
+            #   count == 1 但当初选的是「第 3 个」——匹配数变少了，那个序号已经指向别人；
+            #   count == 0——选它必然失败。
+            # 都落回自动选择，界面上的「存在·唯一」和真正写进脚本的才是同一个东西。
     chosen = pick_for(framework, counted)
     if chosen is not None:
         return chosen, None, 'unique'
@@ -2304,6 +2326,22 @@ def _prompt(payload, resumed=False):
             '- 函数放在 target_path 里（import 之后、test 之前）。项目里已经有覆盖同样动作的'
             '封装时用项目那个，不要重复定义。\n'
         )
+    if payload.get('groups'):
+        # 分组和封装是两件事：分组是录制现场给一段步骤起的名字，没有参数、没有复用，
+        # 只要求「这段代码有个名字、正文只留一行调用」。所以这里**不提调用次数**——
+        # 一说「多次才抽」，写手就会对着只出现一次的段犹豫，用户看到的就是「没生效」。
+        head += (
+            '本次步骤里有**分组**（payload.groups）：steps 里带 group 字段的项表示'
+            '「连续几步归在一个名字下」，这个字段的值就是组名。\n'
+            '- 每个 group 写成一个函数（Robot Framework 写成一个 Keyword，名字用组名），'
+            '函数体是它覆盖的那几步，按顺序写，不改写、不合并、不省略。\n'
+            '- 正文里只写这个函数的一次调用，不要把组内步骤展开成平铺代码。\n'
+            '- 组名是录制时给的，按它切函数；不要自己合并相邻分组，也不要改名。\n'
+            '- 组里可以套 action 调用，那就是函数里再调一个函数。\n'
+            '- 不在任何 group 里的步骤，照常写在正文里。\n'
+            '- 放的位置：Robot Framework 放 `*** Keywords ***` 段里；TypeScript 放 import 之后、'
+            'test 之前。\n'
+        )
     if payload.get('project_memory'):
         if (payload.get('project_memory') or {}).get('map'):
             head += (
@@ -2428,7 +2466,7 @@ def _plan_for_prompt(plan):
 
 def _payload(framework, steps, target_path, title, detected, keywords, plan=None,
              plan_feedback=None, memory=None, context_reused=False, write_scope='exact',
-             actions=None, teardown=None, locator=None):
+             actions=None, teardown=None, locator=None, groups=None):
     """locator 是 locator_vars.build 的结果再补一个 file 清单：
     {'vars': {步骤号: '${变量}'}, 'action_vars': {动作id: {子步骤号: '${变量}'}},
      'file': {'path': ..., 'variables': [...]}}。为空表示这次没抽变量。"""
@@ -2455,7 +2493,7 @@ def _payload(framework, steps, target_path, title, detected, keywords, plan=None
         'title': title,
         'steps': _steps_for_prompt(steps, framework, actions,
                                    (locator or {}).get('vars'),
-                                   (locator or {}).get('aux_vars')),
+                                   (locator or {}).get('aux_vars'), groups),
         'evidence': detected.get('evidence', []),
         'samples': samples,
         # keywords 不再下发。176 条清单占 11,000 字符，而一次用例平均只用 6~8 个关键字；
@@ -2482,6 +2520,10 @@ def _payload(framework, steps, target_path, title, detected, keywords, plan=None
         payload['context_reused'] = True
     payload['write_scope'] = (write_scope if write_scope in ('exact', 'workspace', 'instruction_only')
                               else 'exact')
+    if groups:
+        # 分组只给名字和范围：步骤自带 group 名字，写手按范围切函数就行。
+        payload['groups'] = [{'name': g.get('name'), 'from': g.get('from'), 'to': g.get('to')}
+                             for g in groups]
     if actions:
         # 只在真有过封装时才加这个键：没有动作时多一个空列表会让写手以为漏了什么。
         payload['actions'] = _actions_for_prompt(actions, framework, steps,
@@ -2535,7 +2577,8 @@ def _repair_turn(session, runner, root, model, target_path):
 
 def generate(runner, workspace, model, steps, framework, target_path, title, python=None,
              overwrite=False, plan=None, plan_feedback=None, progress=None, storage_state=None,
-             memory=None, session=None, write_scope='exact', actions=None, teardown=None):
+             memory=None, session=None, write_scope='exact', actions=None, teardown=None,
+             groups=None):
     """按任务书写入脚本。返回 {'path', 'changed', 'outside', 'backup_id', 'validated', ...}。
 
     这里**不再跑规划**：规划是独立的一步（见 plan），任务书由用户确认后随请求带进来。
@@ -2624,7 +2667,8 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
         payload = _payload(framework, steps, target_path, title, detected, keywords,
                            plan, plan_feedback, memory,
                            context_reused=resumed, write_scope=write_scope,
-                           actions=actions, teardown=teardown, locator=locator)
+                           actions=actions, teardown=teardown, locator=locator,
+                           groups=groups)
         prompt = _prompt(payload, resumed=resumed)
 
         if resumed:

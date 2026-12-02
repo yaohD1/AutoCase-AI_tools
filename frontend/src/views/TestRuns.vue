@@ -604,6 +604,16 @@
       <button v-if="selected.size" type="button" class="list-act" @click="clearSelected">清空</button>
       <span class="run-foot-spacer"></span>
       <el-button
+        v-if="selected.size === 1"
+        size="small"
+        :loading="debugging"
+        :disabled="activeRun || framework !== 'robot-selenium'"
+        :title="framework !== 'robot-selenium'
+          ? '调试执行目前只支持 Robot 用例'
+          : '一条一条跑，能暂停、单步，失败时浏览器留在现场'"
+        @click="debugExecute"
+      >调试执行</el-button>
+      <el-button
         type="primary"
         size="small"
         :loading="starting"
@@ -616,7 +626,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Download, Refresh, Search } from '@element-plus/icons-vue'
 import api from '../api'
@@ -630,6 +640,7 @@ const REPORT_TABS = [
 ]
 
 const route = useRoute()
+const router = useRouter()
 const workspace = ref('')
 const cases = ref([])
 const framework = ref('')
@@ -637,6 +648,8 @@ const note = ref('')
 const keyword = ref('')
 const loading = ref(false)
 const starting = ref(false)
+// 调试执行的启动态：和「执行所选用例」分开，两者互不阻塞。
+const debugging = ref(false)
 
 const selected = reactive(new Set())
 const expandedFiles = reactive(new Set())
@@ -1592,6 +1605,30 @@ async function execute() {
     ElMessage.error(errorText(error))
   } finally {
     starting.value = false
+  }
+}
+
+// 调试执行：跑生成好的脚本，一步一停。和「执行所选用例」是两条独立的路，
+// 所以不占用 activeRun——它自己那套状态在 RunDebug 页里维护。
+async function debugExecute() {
+  if (selected.size !== 1 || debugging.value) return
+  debugging.value = true
+  try {
+    const caseId = [...selected][0]
+    const { data } = await api.startDebugRun({
+      workspace: workspace.value,
+      framework: framework.value,
+      cases: [caseId],
+      mode: 'pause',
+    })
+    router.push({
+      path: '/testrun/debug',
+      query: { run: data.run_id, workspace: workspace.value, case: caseId },
+    })
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    debugging.value = false
   }
 }
 

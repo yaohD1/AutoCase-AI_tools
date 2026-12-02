@@ -74,6 +74,13 @@ class FakeSession(object):
     def ir(self):
         return [ir.replay_view(s) for s in self._steps]
 
+    def local_actions(self):
+        return copy.deepcopy(getattr(self, '_local', []))
+
+    def set_local_actions(self, actions):
+        self._local = copy.deepcopy(actions)
+        return self
+
 
 class DraftServiceTest(unittest.TestCase):
     @classmethod
@@ -105,6 +112,58 @@ class DraftServiceTest(unittest.TestCase):
             target = draft.steps()[0]['target']
             self.assertEqual(target['candidates'][0]['spec']['method'], 'get_by_role')
             self.assertEqual(target['primary']['spec']['args'], ['button'])
+
+    def test_save_keeps_groups(self):
+        """分组名要跟着存档走，成员靠步骤上的 group 字段，两者都不能丢。"""
+        session = FakeSession()
+        session._steps[0]['group'] = 'g1'
+        session.snapshot = lambda: {
+            'steps': copy.deepcopy(session._steps), 'picks': [],
+            'groups': [{'id': 'g1', 'name': '登录网管', 'desc': '账号密码',
+                        'from': 1, 'to': 1, 'count': 1}],
+        }
+        with self.app.app_context():
+            draft = drafts.save(session, {'title': '分组'})
+            self.assertEqual([{'id': 'g1', 'name': '登录网管', 'desc': '账号密码'}],
+                             drafts.groups_of(draft))
+            self.assertEqual('g1', draft.steps()[0]['group'])
+
+    def test_detail_carries_group_names(self):
+        """详情（从生成记录里打开那条路）也要带组名：步骤上只有 g1/g2 这种 id，
+        少了 groups 一项，界面上每一段都会退化成「分组」。"""
+        session = FakeSession()
+        session._steps[0]['group'] = 'g1'
+        session.snapshot = lambda: {
+            'steps': copy.deepcopy(session._steps), 'picks': [],
+            'groups': [{'id': 'g1', 'name': '登录网管', 'desc': '',
+                        'from': 1, 'to': 1, 'count': 1}],
+        }
+        with self.app.app_context():
+            draft = drafts.save(session, {'title': '分组'})
+            body = draft.to_dict(with_steps=True)
+            self.assertEqual('登录网管', body['groups'][0]['name'])
+            self.assertEqual('g1', body['steps'][0]['group'])
+
+    def test_save_keeps_names_when_snapshot_lost_them(self):
+        """会话里的组名丢了（旧进程、恢复失败）也不能把存档里已有的名字一起抹掉。"""
+        session = FakeSession()
+        session._steps[0]['group'] = 'g1'
+        session.snapshot = lambda: {
+            'steps': copy.deepcopy(session._steps), 'picks': [],
+            'groups': [{'id': 'g1', 'name': '登录网管', 'desc': '',
+                        'from': 1, 'to': 1, 'count': 1}],
+        }
+        with self.app.app_context():
+            draft = drafts.save(session, {'title': '分组'})
+            # 第二次保存：快照里的名字变空了，靠存档里那份兜底。
+            session.snapshot = lambda: {
+                'steps': copy.deepcopy(session._steps), 'picks': [],
+                'groups': [{'id': 'g1', 'name': '', 'desc': '',
+                            'from': 1, 'to': 1, 'count': 1}],
+            }
+            same = drafts.save(session, {'title': '分组'})
+            self.assertEqual('登录网管', drafts.groups_of(same)[0]['name'],
+                             '名字不该被一次空快照覆盖')
 
     def test_save_twice_updates_same_row(self):
         with self.app.app_context():
@@ -238,6 +297,86 @@ class DraftRouteTest(unittest.TestCase):
         self.assertEqual(started['draft_id'], draft_id)
         self.assertEqual(len(started['restore_steps']), 1)
         self.assertEqual(started['restore_steps'][0]['target']['alias'], '登录按钮')
+        # 分组名和「只收拢」的动作也要一起递过去：步骤上只有 g1/g2 这种 id，
+        # 名字单独存，漏一个续录进来就全变成「分组」。
+        self.assertIn('restore_groups', started)
+        self.assertIn('restore_actions', started)
+
+    def test_start_new_forwards_restore_groups(self):
+        """start_new 必须把 restore_groups / restore_actions 交给构造函数。
+
+        路由测试把 start_new 整个换掉了，所以「路由传了、start_new 丢在半路」这种
+        断链在那里看不出来——续录后每段都叫「分组」就是这个断链造成的。
+        """
+        captured = {}
+
+        def fake_init(self, base_url, **kwargs):
+            captured.update(kwargs)
+            self.id = 's1'
+            self.error = None
+            self.status = 'recording'
+            self._thread = mock.Mock()
+            self._ready = mock.Mock()
+            self._ready.wait = lambda timeout=None: True
+
+        groups = [{'id': 'g1', 'name': '登录网管', 'desc': ''}]
+        actions = [{'id': 'a1', 'name': '查询'}]
+        RecordingSession._current = None
+        with mock.patch.object(RecordingSession, '__init__', fake_init):
+            RecordingSession.start_new('http://x/login', restore_steps=[dict(STEP)],
+                                       restore_groups=groups, restore_actions=actions)
+        self.assertEqual(groups, captured.get('restore_groups'))
+        self.assertEqual(actions, captured.get('restore_actions'))
+        RecordingSession._current = None
+
+    def test_save_carries_local_actions(self):
+        """「只收拢步骤」的动作不进动作库，存档必须自带一份，否则续录后调用全成孤儿。"""
+        session = FakeSession().set_local_actions([{
+            'id': 'a_local', 'name': '查询终端', 'desc': '', 'local': True,
+            'params': [], 'steps': [dict(STEP, no=1), dict(STEP, no=2)],
+        }])
+        with self.app.app_context():
+            draft = drafts.save(session, {'title': '带局部动作'})
+            self.assertEqual(1, len(draft.local_actions()))
+            self.assertEqual('查询终端', draft.local_actions()[0]['name'])
+            self.assertTrue(draft.local_actions()[0]['local'])
+            # 子步骤里的截图同样要剥掉，不然草稿会被撑大几十倍。
+            self.assertNotIn('shot', draft.local_actions()[0]['steps'][0]['target'])
+
+    def test_save_without_local_actions_writes_null(self):
+        with self.app.app_context():
+            draft = drafts.save(FakeSession(), {'title': '普通'})
+            self.assertIsNone(draft.local_actions_json)
+            self.assertEqual([], drafts.local_actions_of(draft))
+
+    def test_resume_passes_local_actions(self):
+        session = FakeSession().set_local_actions([{
+            'id': 'a_local', 'name': '查询终端', 'local': True, 'params': [],
+            'steps': [dict(STEP, no=1)],
+        }])
+        with self.app.app_context():
+            draft = drafts.save(session, {'title': '带局部动作', 'workspace': 'proj'})
+            draft_id = draft.id
+
+        started = {}
+
+        class FakeStarted(object):
+            def snapshot(self):
+                return {'id': 's1', 'status': 'recording', 'steps': []}
+
+            def dispose(self):
+                pass
+
+        def fake_start(base_url, **kwargs):
+            started.update(kwargs)
+            return FakeStarted()
+
+        with mock.patch.object(RecordingSession, 'start_new', side_effect=fake_start), \
+                mock.patch('app.routes.recording._prime_project_memory'):
+            res = self.client.post('/api/automation/recording/drafts/%s/resume' % draft_id)
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(1, len(started['restore_actions']))
+        self.assertEqual('a_local', started['restore_actions'][0]['id'])
 
     def test_resume_rejects_missing_draft(self):
         res = self.client.post('/api/automation/recording/drafts/nope/resume')

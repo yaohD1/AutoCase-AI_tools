@@ -336,12 +336,42 @@ class RecordingRoutesTest(unittest.TestCase):
     def test_reload_requires_a_session(self):
         self.assertEqual(self.client.post('/api/automation/recording/reload', json={}).status_code, 404)
 
+    def test_insert_after_sets_and_clears_anchor(self):
+        """就地续录只改「下一步落在哪」，已有步骤一条都不动。"""
+        self._start()
+        first = self.client.get('/api/automation/recording/current').get_json()['steps'][0]
+        r = self.client.post('/api/automation/recording/insert-after', json={'no': first['no']})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(r.get_json()['insert_after'], first['no'])
+        cleared = self.client.post('/api/automation/recording/insert-after', json={'no': None})
+        self.assertEqual(cleared.status_code, 200)
+        self.assertIsNone(cleared.get_json()['insert_after'])
+        self._stop()
+
+    def test_insert_after_rejects_unknown_step(self):
+        self._start()
+        r = self.client.post('/api/automation/recording/insert-after', json={'no': 99})
+        self.assertEqual(r.status_code, 400, r.get_json())
+        self.assertIn('没有编号', r.get_json()['error'])
+        self._stop()
+
+    def test_action_step_requires_a_picked_element(self):
+        """补的点击必须来自拾取：手写定位要等回放才暴露，宁可在这一步就报错。"""
+        self._start()
+        r = self.client.post('/api/automation/recording/action', json={
+            'type': 'click', 'target_alias': '不存在的元素'})
+        self.assertEqual(r.status_code, 400, r.get_json())
+        self.assertIn('没有名为', r.get_json()['error'])
+        self._stop()
+
     def test_no_session_is_not_found(self):
         self.assertEqual(self.client.get('/api/automation/recording/current').status_code, 404)
         self.assertEqual(self.client.get('/api/automation/recording/events').status_code, 404)
         self.assertEqual(self.client.post('/api/automation/recording/steps', json={}).status_code, 404)
         self.assertEqual(self.client.post('/api/automation/recording/intent', json={}).status_code, 404)
         self.assertEqual(self.client.post('/api/automation/recording/compare', json={}).status_code, 404)
+        self.assertEqual(self.client.post('/api/automation/recording/action', json={}).status_code, 404)
+        self.assertEqual(self.client.post('/api/automation/recording/insert-after', json={}).status_code, 404)
 
     def test_compare_rejects_unknown_alias(self):
         """合并插入的入口：元素没拾过就报 400，别等到回放才发现那一步是空的。"""
@@ -364,6 +394,29 @@ class RecordingRoutesTest(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn('index', r.get_json()['error'])
 
+    def test_highlight_rejects_non_string_desc(self):
+        # desc 是「框哪一条候选」。数码会被当成 0 号候选传下去，宁可直接拒掉。
+        r = self.client.post('/api/automation/recording/highlight', json={'no': 1, 'desc': 3})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('desc', r.get_json()['error'])
+
+    def test_highlight_passes_desc_through(self):
+        """定位详情里悬停序号时要把「哪一条候选」一起送下去，否则框的是自动挑选那条。"""
+        session = _FrameworkSession()
+        RecordingSession._current = session
+        r = self.client.post('/api/automation/recording/highlight',
+                             json={'no': 1, 'index': 2, 'desc': "getByRole('button')"})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(session.seen_desc, "getByRole('button')")
+
+    def test_highlight_without_desc_keeps_null(self):
+        # 空字符串按「没指定」处理：前端表单清空后会送 ''，不能变成「找一条空 desc 的候选」。
+        session = _FrameworkSession()
+        RecordingSession._current = session
+        r = self.client.post('/api/automation/recording/highlight', json={'no': 1, 'desc': ''})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertIsNone(session.seen_desc)
+
     def test_choose_target_requires_desc_and_index(self):
         # desc 不能省：index 是某一条候选的匹配顺序，脱离候选没有意义。
         missing_desc = self.client.post('/api/automation/recording/steps/1/chosen', json={'index': 0})
@@ -374,6 +427,19 @@ class RecordingRoutesTest(unittest.TestCase):
         bad_index = self.client.post('/api/automation/recording/steps/1/chosen',
                                      json={'desc': 'getByRole(...)', 'index': '2'})
         self.assertEqual(bad_index.status_code, 400)
+
+    def test_choose_target_index_is_optional(self):
+        """选一条本来就唯一的候选时不该逼人给序号：传了 index 反而会写出 .nth(0)。"""
+        missing_index = self.client.post('/api/automation/recording/steps/1/chosen',
+                                         json={'desc': 'rf num:终端总数'})
+        # 没有会话时是 404（说明校验通过了、走到了 session），不是 400。
+        self.assertEqual(missing_index.status_code, 404)
+
+    def test_choose_target_null_desc_means_clear(self):
+        """desc 传 null 是「取消手动指定」；字段缺失才是参数错误。两者不能混成一个判断。"""
+        cleared = self.client.post('/api/automation/recording/steps/1/chosen',
+                                   json={'desc': None})
+        self.assertEqual(cleared.status_code, 404)
 
     def test_highlight_without_session_is_not_found(self):
         r = self.client.post('/api/automation/recording/highlight', json={'no': 1})
@@ -424,6 +490,241 @@ class RecordingRoutesTest(unittest.TestCase):
         self.assertEqual(session.seen, 'playwright-ts')
 
 
+class _ActionSession:
+    """只回答「封装 / 起名」这几个接口的假会话。"""
+
+    def __init__(self):
+        self.status = 'recording'
+        self.framework = 'robot-selenium'
+        self.seen = {}
+
+    def snapshot(self):
+        return {'status': self.status, 'browser_open': True, 'actions': [], 'steps': []}
+
+    def group_steps(self, nos, name, desc='', params=None, into_library=True):
+        self.seen = {'nos': list(nos), 'name': name, 'desc': desc,
+                     'params': params, 'into_library': into_library}
+        return self.snapshot()
+
+    def steps_for_naming(self, nos):
+        self.seen['naming_nos'] = list(nos)
+        return [{'no': n, 'type': 'click', 'target': {'alias': '第 %s 步' % n}} for n in nos]
+
+    def steps_for_grouping(self, nos=None):
+        self.seen['grouping_nos'] = nos
+        pool = [{'no': n, 'type': 'click', 'target': {'alias': '第 %s 步' % n}}
+                for n in range(1, 7)]
+        if not nos:
+            return pool
+        want = set(nos)
+        return [s for s in pool if s['no'] in want]
+
+    def mark_groups(self, groups):
+        self.seen['applied'] = list(groups)
+        return self.snapshot()
+
+    def mark_group(self, nos, name, desc=''):
+        self.seen['marked'] = {'steps': list(nos), 'name': name, 'desc': desc}
+        return self.snapshot()
+
+    def rename_group(self, gid, name=None, desc=None):
+        self.seen['renamed'] = {'id': gid, 'name': name, 'desc': desc}
+        return self.snapshot()
+
+    def clear_group(self, gid):
+        self.seen['cleared'] = gid
+        return self.snapshot()
+
+    def ask_pool(self):
+        return None
+
+    def promote_action(self, action_id):
+        self.seen['promoted'] = action_id
+        return self.snapshot()
+
+    def dispose(self, timeout=None):
+        pass
+
+
+class LocalActionRoutesTest(unittest.TestCase):
+    """「只收拢不入库」与 AI 起名的接口契约。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_app()
+        cls.app.config['TESTING'] = True
+        cls.client = cls.app.test_client()
+
+    def setUp(self):
+        RecordingSession._current = None
+
+    def tearDown(self):
+        RecordingSession._current = None
+
+    def _session(self):
+        session = _ActionSession()
+        RecordingSession._current = session
+        return session
+
+    def test_group_passes_into_library_false(self):
+        session = self._session()
+        r = self.client.post('/api/automation/recording/actions',
+                             json={'steps': [1, 2], 'name': '填账号', 'into_library': False})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertFalse(session.seen['into_library'])
+
+    def test_group_defaults_to_library(self):
+        # 老客户端不带这个字段时必须还是「入库」，否则升级后行为悄悄变了。
+        session = self._session()
+        self.client.post('/api/automation/recording/actions',
+                         json={'steps': [1, 2], 'name': '填账号'})
+        self.assertTrue(session.seen['into_library'])
+
+    def test_group_rejects_non_boolean_flag(self):
+        self._session()
+        r = self.client.post('/api/automation/recording/actions',
+                             json={'steps': [1, 2], 'name': 'x', 'into_library': 'yes'})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('into_library', r.get_json()['error'])
+
+    def test_promote_reaches_session(self):
+        session = self._session()
+        r = self.client.post('/api/automation/recording/actions/a1/promote')
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual('a1', session.seen['promoted'])
+
+    def test_suggest_name_without_session(self):
+        r = self.client.post('/api/automation/recording/actions/name', json={'steps': [1]})
+        self.assertEqual(r.status_code, 404)
+
+    def test_suggest_name_requires_steps(self):
+        session = self._session()
+        session.steps_for_naming = lambda nos: []
+        r = self.client.post('/api/automation/recording/actions/name', json={'steps': [9]})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('步骤', r.get_json()['error'])
+
+    def test_suggest_name_returns_model_result(self):
+        from app.routes import recording as recording_routes
+        session = self._session()
+        with mock.patch.object(recording_routes.naming, 'suggest',
+                              return_value={'name': '查询终端', 'desc': '输入并查询',
+                                            'source': 'pool'}) as suggest:
+            r = self.client.post('/api/automation/recording/actions/name',
+                                 json={'steps': [3, 4]})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual('查询终端', r.get_json()['name'])
+        self.assertEqual([3, 4], session.seen['naming_nos'])
+        self.assertEqual(['第 3 步', '第 4 步'], [s['target']['alias'] for s in suggest.call_args[0][0]])
+
+    def test_plan_without_session(self):
+        r = self.client.post('/api/automation/recording/groups/plan', json={})
+        self.assertEqual(r.status_code, 404)
+
+    def test_plan_rejects_short_selection(self):
+        self._session()
+        r = self.client.post('/api/automation/recording/groups/plan', json={'steps': [1]})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('2 步', r.get_json()['error'])
+
+    def test_plan_rejects_too_many_steps(self):
+        from app.routes import recording as recording_routes
+        session = self._session()
+        session.steps_for_grouping = lambda nos=None: [{'no': i, 'type': 'click'}
+                                                       for i in range(1, 500)]
+        r = self.client.post('/api/automation/recording/groups/plan', json={})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn(str(recording_routes.MAX_GROUPING_STEPS), r.get_json()['error'])
+
+    def test_plan_keeps_action_calls_inside_runs(self):
+        """动作调用不再断段：段是折叠不是动作，组里套一次调用是正常的。"""
+        from app.routes import recording as recording_routes
+        session = self._session()
+        session.steps_for_grouping = lambda nos=None: [
+            {'no': 1, 'type': 'click'}, {'no': 2, 'type': 'call'},
+            {'no': 3, 'type': 'click'}, {'no': 4, 'type': 'click'},
+        ]
+        calls = []
+
+        def fake_plan(steps, pool=None, model=None):
+            calls.append([s['no'] for s in steps])
+            return [{'from': steps[0]['no'], 'to': steps[-1]['no'],
+                     'count': len(steps), 'name': '甲段', 'desc': ''}]
+
+        with mock.patch.object(recording_routes.grouping, 'plan', side_effect=fake_plan):
+            r = self.client.post('/api/automation/recording/groups/plan', json={})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual([[1, 2, 3, 4]], calls)
+        self.assertEqual([(1, 4)], [(g['from'], g['to']) for g in r.get_json()['groups']])
+
+    def test_plan_maps_model_failure_to_409(self):
+        from app.routes import recording as recording_routes
+        self._session()
+        with mock.patch.object(recording_routes.grouping, 'plan',
+                               side_effect=recording_routes.grouping.NamingError('模型没回')):
+            r = self.client.post('/api/automation/recording/groups/plan', json={})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn('模型没回', r.get_json()['error'])
+
+    def test_apply_only_marks(self):
+        session = self._session()
+        r = self.client.post('/api/automation/recording/groups/apply',
+                             json={'groups': [{'from': 1, 'to': 3, 'name': '登录'}]})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual([{'from': 1, 'to': 3, 'name': '登录', 'desc': ''}],
+                         session.seen['applied'])
+
+    def test_mark_group_route(self):
+        session = self._session()
+        r = self.client.post('/api/automation/recording/groups',
+                             json={'steps': [1, 2, 3], 'name': '登录'})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual({'steps': [1, 2, 3], 'name': '登录', 'desc': ''}, session.seen['marked'])
+
+    def test_mark_group_requires_steps(self):
+        self._session()
+        r = self.client.post('/api/automation/recording/groups', json={'name': '登录'})
+        self.assertEqual(r.status_code, 400)
+
+    def test_rename_group_route(self):
+        session = self._session()
+        r = self.client.patch('/api/automation/recording/groups/g1', json={'name': '账号登录'})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual({'id': 'g1', 'name': '账号登录', 'desc': None}, session.seen['renamed'])
+
+    def test_rename_group_rejects_empty_body(self):
+        self._session()
+        r = self.client.patch('/api/automation/recording/groups/g1', json={})
+        self.assertEqual(r.status_code, 400)
+
+    def test_clear_group_route(self):
+        session = self._session()
+        r = self.client.delete('/api/automation/recording/groups/g1')
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual('g1', session.seen['cleared'])
+
+    def test_apply_rejects_overlap(self):
+        self._session()
+        r = self.client.post('/api/automation/recording/groups/apply', json={'groups': [
+            {'from': 1, 'to': 3, 'name': '登录'}, {'from': 3, 'to': 5, 'name': '查询'}]})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn('重叠', r.get_json()['error'])
+
+    def test_apply_requires_groups(self):
+        self._session()
+        r = self.client.post('/api/automation/recording/groups/apply', json={})
+        self.assertEqual(r.status_code, 400)
+
+    def test_suggest_name_maps_failure_to_409(self):
+        from app.routes import recording as recording_routes
+        self._session()
+        with mock.patch.object(recording_routes.naming, 'suggest',
+                              side_effect=recording_routes.naming.NamingError('模型没配')):
+            r = self.client.post('/api/automation/recording/actions/name', json={'steps': [1]})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn('模型没配', r.get_json()['error'])
+
+
 class _FrameworkSession:
     """只回答「用的是哪个框架」的假会话：框架兜底不需要真的打开浏览器。"""
 
@@ -435,8 +736,9 @@ class _FrameworkSession:
     def snapshot(self):
         return {'status': self.status, 'browser_open': True, 'framework': self.framework}
 
-    def highlight(self, no, index=None, framework=None):
+    def highlight(self, no, index=None, framework=None, desc=None):
         self.seen = framework
+        self.seen_desc = desc
         return {'ok': True, 'framework': framework}
 
     def locate(self, no, framework=None):
