@@ -276,9 +276,55 @@ class PickPriorityTest(_Base):
             session.update_step(1, {'target_alias': '不存在'})
 
 
+class ClickEditTest(_Base):
+    """点击：换目标元素（重新拾取）+ 执行前等待。"""
+
+    def _step(self, text='全部#2'):
+        step = ir.make_step('click', no=1, target=_target(text))
+        step['settle'] = {'timeout': 5}
+        return step
+
+    def test_repick_renames_and_moves_downstream_refs(self):
+        """换元素后别名跟着换，引用它的断言一起换到新元素上，不会留下断掉的引用。"""
+        step = self._step('全部#2')
+        check = ir.make_step('assert', no=2, target=_target('全部#2'), value='3')
+        check['intent'] = _intent('text_contains', target='全部#2', value='3')
+        new = _target('未分类', mark='new')
+        session = self.session([step, check], picks=[
+            {'seq': 1, 'target': new, '_frame': None, 'page_index': 0}])
+        session.update_step(1, {'target_alias': '未分类'})
+        self.assertEqual(session._steps[0]['target']['snap']['id'], 'new')
+        self.assertEqual(session._steps[0]['target']['alias'], '未分类')
+        self.assertEqual(session._steps[1]['intent']['target'], '未分类')
+        self.assertEqual(session._steps[1]['target']['snap']['id'], 'new')
+
+    def test_unrelated_assertion_is_left_alone(self):
+        """只换一步的元素，别处引用别的元素的断言不该被牵连。"""
+        step = self._step('全部#2')
+        check = ir.make_step('assert', no=2, target=_target('状态'), value='在线')
+        check['intent'] = _intent('text_contains', target='状态', value='在线')
+        session = self.session([step, check], picks=[
+            {'seq': 1, 'target': _target('未分类', mark='new'), '_frame': None, 'page_index': 0}])
+        session.update_step(1, {'target_alias': '未分类'})
+        self.assertEqual(session._steps[1]['intent']['target'], '状态')
+        self.assertEqual(session._steps[1]['target']['snap']['text'], '状态')
+
+    def test_settle_can_change_and_turn_off(self):
+        session = self.session([self._step()])
+        session.update_step(1, {'settle': {'timeout': 8}})
+        self.assertEqual(session._steps[0]['settle'], {'timeout': 8})
+        session.update_step(1, {'settle': None})
+        self.assertNotIn('settle', session._steps[0])
+
+    def test_unknown_alias_is_rejected(self):
+        session = self.session([self._step()])
+        with self.assertRaises(RecordingError):
+            session.update_step(1, {'target_alias': '不存在'})
+
+
 class UnsupportedTypeTest(_Base):
     def test_simple_value_step_does_not_accept_target_alias(self):
-        """换元素只对四类手工步骤和断言开放；点击 / 输入换目标要重录那一步。"""
+        """换元素对点击 / 四类手工步骤和断言开放；输入（fill）仍要重录那一步。"""
         step = ir.make_step('fill', no=1, target=_target('用户名', tag='input'), value='a')
         session = self.session([step])
         with self.assertRaises(RecordingError):

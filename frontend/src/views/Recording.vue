@@ -1016,8 +1016,44 @@
                   size="small"
                   controls-position="right"
                 />
+                <div v-else-if="step.type === 'click'" class="step-edit-click">
+                  <div class="step-edit-head">编辑这一步 · 点击</div>
+                  <div class="step-edit-line">
+                    <span class="step-edit-k">目标元素</span>
+                    <span class="step-edit-v" :title="editing.targetLabel">{{ editing.targetLabel }}</span>
+                    <span v-if="editing.picking" class="step-edit-live">请在浏览器里点新元素</span>
+                    <el-button
+                      size="small"
+                      :type="editing.picking ? 'warning' : 'default'"
+                      :loading="editing.repickBusy"
+                      :disabled="!editing.picking && !canInspect"
+                      :title="canInspect
+                        ? '在浏览器里重新点选这一步的目标元素'
+                        : '浏览器已关闭，无法拾取'"
+                      @click="editing.picking ? stopRepick() : startRepick()"
+                    >{{ editing.picking ? '取消拾取' : '重新拾取定位' }}</el-button>
+                  </div>
+                  <div class="step-edit-line">
+                    <span class="step-edit-k">执行前等待</span>
+                    <el-input-number
+                      v-model="editing.settle"
+                      :min="0"
+                      :max="360"
+                      :step="0.5"
+                      :precision="1"
+                      :controls="false"
+                      size="small"
+                      class="step-edit-settle"
+                    />
+                    <span class="step-edit-unit">秒</span>
+                    <span class="step-edit-hint">0 表示不等，先等元素出现再点</span>
+                  </div>
+                  <div v-if="editing.picking" class="step-edit-hint">
+                    按住 Alt 再点可以展开菜单 / 下拉里的元素；按 Esc 或点「取消拾取」结束。
+                  </div>
+                </div>
                 <div class="step-editor-actions">
-                  <el-button size="small" type="primary" :loading="editing.saving" @click="saveEdit">保存</el-button>
+                  <el-button size="small" type="primary" :loading="editing.saving" :disabled="editing.picking" @click="saveEdit">保存</el-button>
                   <el-button size="small" @click="cancelEdit">取消</el-button>
                 </div>
               </div>
@@ -1375,7 +1411,7 @@
                 :disabled="!canEdit"
                 :title="FORM_EDIT_TYPES.has(step.type)
                   ? '编辑这一步的配置（参数 / 元素 / 文件）'
-                  : '编辑这一步的值'"
+                  : (step.type === 'click' ? '改定位 / 执行前等待' : '编辑这一步的值')"
                 @click="startEdit(step)"
               />
               <el-button
@@ -4895,6 +4931,17 @@ function applySession(data) {
   if (!planState.value && savedPlan && savedPlan.result) {
     planState.value = { result: savedPlan.result, sig: savedPlan.sig, at: savedPlan.at }
   }
+  // 点击步骤的「重新拾取定位」：拿到新元素就直接落到这一步，不用再点保存。
+  // 先关掉拾取再改，否则改完回来的那一份 snapshot 会再触发一次同样的分支。
+  const clickEdit = editing.value
+  if (clickEdit && clickEdit.picking && data.picks
+      && data.picks.length > clickEdit.pickBaseline) {
+    const latest = data.picks[data.picks.length - 1]
+    clickEdit.picking = false
+    clickEdit.pickBaseline = data.picks.length
+    if (data.pick) togglePick(false, true)
+    applyRepick(latest.target && latest.target.alias)
+  }
   // 拾取模式下，新出现的拾取元素会被草稿自动选中，然后关闭拾取。
   if (draft.value && draft.value.picking && data.picks && data.picks.length > draft.value.pickBaseline) {
     const latest = data.picks[data.picks.length - 1]
@@ -7491,7 +7538,9 @@ async function setStepSettle(step, timeout) {
 const editing = ref(null)
 const EDITABLE = {
   fill: ['value'], select: ['value', 'label'], goto: ['url'], sleep: ['seconds'],
-  press: ['value'], dialog: ['value']
+  press: ['value'], dialog: ['value'],
+  // 点击没有「值」可改，能改的是「点哪个元素」和「点之前等多久」。
+  click: ['settle', 'target_alias']
 }
 // 复杂配置走「步骤表单」：字段多、要拾取、要选文件或读表，行内一行放不下。
 // 简单值（输入内容 / 秒数 / 地址）仍然就地改，不逼用户开表单。
@@ -7519,12 +7568,71 @@ function startEdit(step) {
     value: step.value ?? '',
     label: step.label ?? '',
     url: step.url ?? '',
-    seconds: intent.seconds != null ? Number(intent.seconds) : 1
+    seconds: intent.seconds != null ? Number(intent.seconds) : 1,
+    // 点击：执行前等待（0 = 不等待），以及「重新拾取定位」的进行态。
+    settle: step.settle && step.settle.timeout != null ? Number(step.settle.timeout) : 0,
+    targetLabel: stepTargetLabel(step),
+    picking: false,
+    pickBaseline: 0,
+    repickBusy: false
   }
 }
 
+// 目标元素在界面上叫什么：别名优先（「全部#2」），没有就退回元素文本。
+function stepTargetLabel(step) {
+  const target = (step && step.target) || {}
+  return target.alias || target.text || '元素'
+}
+
 function cancelEdit() {
+  // 取消编辑时如果正等着拾取，必须把浏览器里的拾取模式一起关掉：
+  // 留着的话用户之后每点一下页面都会冒出一个拾取结果。
+  if (editing.value && editing.value.picking) togglePick(false, true)
   editing.value = null
+}
+
+async function startRepick() {
+  const current = editing.value
+  if (!current || current.picking || current.repickBusy) return
+  if (!canInspect.value) {
+    ElMessage.warning('浏览器已关闭，无法拾取')
+    return
+  }
+  // 记下拾取前的条数：轮询只看「有没有新增」，避免把上一轮留下的拾取当成这次的结果。
+  current.pickBaseline = (session.value?.picks || []).length
+  current.picking = true
+  // 停止录制后浏览器还开着时，拾取结果只能靠轮询拿回来。
+  startPolling()
+  await togglePick(true)
+  if (!session.value?.pick && editing.value === current) current.picking = false
+}
+
+function stopRepick() {
+  const current = editing.value
+  if (!current) return
+  current.picking = false
+  togglePick(false, true)
+}
+
+// 拾取到的元素直接落到这一步：换定位是「我现在就要它生效」的动作，
+// 再要求点一次保存只会让人以为没成功。
+async function applyRepick(alias) {
+  const current = editing.value
+  if (!current || !alias) return
+  current.repickBusy = true
+  try {
+    const { data } = await api.updateRecordingStep(current.no, { target_alias: alias })
+    applySession(data)
+    const step = (data.steps || []).find((s) => s.no === current.no)
+    if (editing.value && editing.value.no === current.no) {
+      if (step) editing.value.targetLabel = stepTargetLabel(step)
+      editing.value.repickBusy = false
+    }
+    ElMessage.success('已换成新定位')
+  } catch (error) {
+    current.repickBusy = false
+    ElMessage.error(errorText(error))
+  }
 }
 
 async function saveEdit() {
@@ -7538,6 +7646,11 @@ async function saveEdit() {
   } else if (current.type === 'goto') payload.url = (current.url || '').trim()
   else if (current.type === 'sleep') payload.seconds = current.seconds
   else if (current.type === 'press' || current.type === 'dialog') payload.value = current.value
+  else if (current.type === 'click') {
+    // 0 是「关掉」而不是「等 0 秒」：后者在回放里等于没有保护，语义容易误会。
+    const seconds = Number(current.settle)
+    payload.settle = Number.isFinite(seconds) && seconds > 0 ? { timeout: seconds } : null
+  }
   else {
     editing.value = null
     return
@@ -11342,6 +11455,20 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 
 /* 就地编辑 */
 .step-editor { display:flex; flex-direction:column; gap:8px; }
+/* 点击步骤的编辑卡：两行「标签 + 值 / 控件」，和上面的输入框编辑保持同样的节奏。
+   标签列固定宽度，两个控件起点对齐，扫一眼就知道改的是哪一项。 */
+.step-edit-click { display:flex; flex-direction:column; gap:8px; }
+.step-edit-head { font-size:11.5px; color:var(--muted); letter-spacing:.02em; }
+.step-edit-line { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.step-edit-k { flex:0 0 66px; font-size:12px; color:var(--muted); }
+.step-edit-v { flex:1 1 auto; min-width:0; font-size:13px; color:var(--ink);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.step-edit-settle { width:88px; flex:0 0 auto; }
+.step-edit-unit { font-size:12px; color:var(--muted); }
+.step-edit-hint { font-size:11.5px; color:var(--muted); }
+/* 拾取中：这一行要能一眼看出「现在轮到你在页面上点」，所以用主色而不是灰字。 */
+.step-edit-live { font-size:12px; color:var(--accent); background:var(--accent-soft);
+  border-radius:999px; padding:1px 9px; white-space:nowrap; }
 .step-editor-actions { display:flex; justify-content:flex-end; gap:8px; }
 .kind-tag { flex-shrink:0; display:inline-flex; align-items:center; gap:3px; height:22px; padding:0 9px; border-radius:6px; font-size:12px; font-weight:700; }
 .kind-icon { font-size:12px; }

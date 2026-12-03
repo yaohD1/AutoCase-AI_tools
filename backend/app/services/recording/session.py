@@ -432,8 +432,8 @@ EDITABLE_FIELDS = {
     # intent 是整条替换：改期望值、换类型、行断言改列，都走这一条（validate 统一校验）。
     'assert': ('timeout', 'interval', 'reload', 'intent'),
     'wait': ('timeout', 'interval', 'reload', 'intent'),
-    # 点击的「执行前等待」：先等这一步的元素出现，再点它。空值表示关掉。
-    'click': ('settle',),
+    # 点击：执行前等待（先等元素出现再点），以及换目标元素（点错、定位失效时就地重拾）。
+    'click': ('settle', 'target_alias'),
     # 滑块 / 验证码的参数都在 step 上（不是 target）：改它不碰页面，纯数据。
     'slider': ('selector', 'attempts', 'timeout', 'model'),
     # 提取变量是纯读操作：改取法、改第几个数字、改变量名都不碰页面，停止录制后也能改。
@@ -2159,6 +2159,29 @@ class RecordingSession(object):
         target, frame = self._find_target_with_frame(alias)
         return target, frame, None
 
+    def _retarget_references(self, old_alias, new_alias, new_target, step):
+        """把引用旧别名的断言 / 等待改到新元素上。
+
+        两种引用都在这一个地方：intent.target（断言目标）和 intent.table.alias
+        （行断言「认哪张表」的锚点）。断言的 step['target'] 也要跟着换，否则
+        intent 指向新元素、step 里的定位还是旧的，生成出来的两半对不上。
+        """
+        if not old_alias or not new_alias or old_alias == new_alias:
+            return
+        for other in self._steps:
+            if other is step:
+                continue
+            intent = other.get('intent')
+            if not isinstance(intent, dict):
+                continue
+            if intent.get('target') == old_alias:
+                intent['target'] = new_alias
+                if other.get('type') in ('assert', 'wait'):
+                    other['target'] = copy.deepcopy(new_target)
+            table = intent.get('table')
+            if isinstance(table, dict) and table.get('alias') == old_alias:
+                table['alias'] = new_alias
+
     def _replace_step_target(self, step, alias):
         """换掉这一步的目标元素。alias 只能来自拾取或已录元素的别名。
 
@@ -2173,6 +2196,10 @@ class RecordingSession(object):
             raise RecordingError('没有名为 %r 的元素，请先在浏览器里拾取' % alias)
         old_alias = ((step.get('target') or {}).get('alias') or '').strip()
         step['target'] = copy.deepcopy(target)
+        # 换元素后，引用旧别名的断言 / 等待要一起换到新元素上：
+        # 它们引用的是「这一步点的那个元素」，而用户改的正是这个。
+        # 不跟着换的话，回放时会报「元素不存在」，而界面上看起来什么都没错。
+        self._retarget_references(old_alias, step['target'].get('alias'), step['target'], step)
         if frame is not None:
             step['_frame'] = frame
         # 元素可能在另一个标签页上：拾取时记下的页序号比「当前页」可靠。
