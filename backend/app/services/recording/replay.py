@@ -246,6 +246,12 @@ def _do_capture(step, page, framework, variables):
         raise ReplayError('这一步没有变量名')
     mode = conf.get('mode') or 'number'
     nth = int(conf.get('nth') or 1)
+    # 前置固定等待：刷新之后元素在、内容还是上一轮的，读早了会把旧数值存进变量，
+    # 后面的断言全对但比的是错东西。等的是「数据刷新」，不是「元素出现」，所以不能
+    # 用等可见代替。老步骤没有这个键，按 0 处理。
+    delay = float(conf.get('wait') or 0)
+    if delay > 0:
+        page.wait_for_timeout(int(delay * 1000))
     loc, chosen = _locator(page, step['target'], framework)
     try:
         raw = element_value(loc)

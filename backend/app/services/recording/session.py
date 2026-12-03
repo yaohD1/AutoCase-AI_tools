@@ -437,8 +437,9 @@ EDITABLE_FIELDS = {
     # 滑块 / 验证码的参数都在 step 上（不是 target）：改它不碰页面，纯数据。
     'slider': ('selector', 'attempts', 'timeout', 'model'),
     # 提取变量是纯读操作：改取法、改第几个数字、改变量名都不碰页面，停止录制后也能改。
-    # 换元素走统一的 target_alias。
-    'capture': ('mode', 'nth', 'var', 'target_alias'),
+    # 换元素走统一的 target_alias。wait 是「提取前再等几秒」：页面刷新后元素在、
+    # 内容还是上一轮的，读早了会存到旧数值（实测踩过几次）。
+    'capture': ('mode', 'nth', 'var', 'target_alias', 'wait'),
     'captcha': ('selector', 'input_selector', 'charset', 'length', 'attempts', 'timeout', 'model'),
     # 导入：换文件（path 由前端传资产相对路径），换控件（target_alias）。
     # 下载：换校验条件，换触发按钮。
@@ -455,6 +456,34 @@ DEFAULT_SETTLE_SECONDS = 5
 def default_settle(kind):
     """新录入的步骤要不要带默认等待。只有点击带，别的类型没有「先等可见」这层语义。"""
     return {'timeout': DEFAULT_SETTLE_SECONDS} if kind == 'click' else None
+
+
+CAPTURE_WAIT_MAX = 30
+
+
+def _clamp_capture_wait(value):
+    """提取前的等待秒数：空值当 0，范围 0~30。
+
+    和点击的 settle 不是一回事：settle 等的是「元素出现」，而这里元素早就出现了，
+    只是内容还没被接口刷成新的。所以是固定等待，不是条件等待。
+    """
+    if value in (None, ''):
+        return 0.0
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise RecordingError('等待时间必须是数字')
+    if not 0 <= seconds <= CAPTURE_WAIT_MAX:
+        raise RecordingError('等待时间需在 0 ~ %d 秒之间' % CAPTURE_WAIT_MAX)
+    return seconds
+
+
+def _capture_conf(mode, nth, var, wait):
+    """提取配置。wait 为 0 就不写这个键：生成时不会凭空多一行 Sleep。"""
+    conf = {'mode': mode, 'nth': nth, 'var': var}
+    if wait:
+        conf['wait'] = wait
+    return conf
 # 文本框里这些键只改文本或移光标，结果由紧随其后的 fill 全量表达（见 _press_only_edits_text）。
 TEXT_EDIT_KEYS = frozenset([
     'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
@@ -2016,6 +2045,13 @@ class RecordingSession(object):
                                 patch['right_var'] = var
                             if patch:
                                 other['intent'] = dict(intent, **patch)
+                if 'wait' in changes:
+                    # 0 表示不等：把键摘掉，生成时才不会多出一行 Sleep。
+                    seconds = _clamp_capture_wait(changes.get('wait'))
+                    if seconds > 0:
+                        conf['wait'] = seconds
+                    else:
+                        conf.pop('wait', None)
                 step['capture'] = conf
             elif kind == 'goto':
                 url = (changes.get('url') or '').strip()
@@ -2337,6 +2373,7 @@ class RecordingSession(object):
                 raise RecordingError('取第几个数字必须是整数')
         if not 1 <= nth <= ir.MAX_CAPTURE_INDEX:
             raise RecordingError('取第几个数字需在 1 ~ %d 之间' % ir.MAX_CAPTURE_INDEX)
+        wait = _clamp_capture_wait(config.get('wait'))
         with self._lock:
             after_no = self._after_no_for_manual(after_no)
             target = self._find_target(alias)
@@ -2348,7 +2385,7 @@ class RecordingSession(object):
                     raise RecordingError('变量名 %s 已经用过了，换一个' % var)
             step = ir.make_step('capture', no=0, target=target, source='manual',
                                 page_index=self._page_index_near(after_no),
-                                capture={'mode': mode, 'nth': nth, 'var': var})
+                                capture=_capture_conf(mode, nth, var, wait))
             self._insert_step(step, after_no)
             self._renumber()
         self._schedule_hud()

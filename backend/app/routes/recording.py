@@ -822,6 +822,7 @@ def add_recording_capture():
             'var': body.get('var'),
             'mode': body.get('mode'),
             'nth': body.get('nth'),
+            'wait': body.get('wait'),
         }, after_no=after_no)), 200
     except (RecordingError, TypeError, ValueError) as exc:
         return _error(str(exc), 400)

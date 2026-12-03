@@ -251,6 +251,17 @@
       </template>
     </el-dialog>
 
+    <!-- 拖动落点：挂到 body 上、用视口坐标，才能压在 Sortable 的跟手克隆（body 子节点，
+         z-index 100000）上面。留在列表里会被克隆盖住，落点就看不见了。 -->
+    <Teleport to="body">
+      <div
+        v-show="dropLine.show"
+        class="drop-line"
+        :style="{ top: dropLine.top + 'px', left: dropLine.left + 'px', width: dropLine.width + 'px' }"
+        aria-hidden="true"
+      ></div>
+    </Teleport>
+
     <div
       v-show="!embedMode || !panelCollapsed"
       class="page-col"
@@ -1396,11 +1407,8 @@
                 <el-button text :icon="Plus" title="在这一步之后插入：点击 / 输入 / 断言 / 等待 / 刷新 / 关闭浏览器" />
                 <template #dropdown>
                   <el-dropdown-menu>
-                    <!-- 拖拽的精确兜底：落点被失败卡片挡住、或只差一位时，用这里挪。 -->
-                    <el-dropdown-item command="moveUp" :disabled="!canEdit || step.no <= 1">上移一步</el-dropdown-item>
-                    <el-dropdown-item command="moveDown" :disabled="!canEdit || step.no >= steps.length">下移一步</el-dropdown-item>
                     <!-- 补录排在最前：录完发现漏了一步是最常发生的，不能让用户先滚过一堆断言项。 -->
-                    <el-dropdown-item command="click" divided>插入点击（拾取元素）</el-dropdown-item>
+                    <el-dropdown-item command="click">插入点击（拾取元素）</el-dropdown-item>
                     <el-dropdown-item command="fill">插入输入（拾取输入框）</el-dropdown-item>
                     <el-dropdown-item
                       command="anchor"
@@ -1425,10 +1433,6 @@
                     <el-dropdown-item command="sleep">插入固定等待</el-dropdown-item>
                     <el-dropdown-item command="reload" divided>插入刷新页面</el-dropdown-item>
                     <el-dropdown-item command="close">插入关闭浏览器</el-dropdown-item>
-                    <!-- 滑块/验证码原来只能从工具栏加，永远落在末尾——列表行里没有入口，
-                         用户想插到中间只能加完再拖。这里补上，落点就是这一行之后。 -->
-                    <el-dropdown-item command="slider" divided>插入滑块验证</el-dropdown-item>
-                    <el-dropdown-item command="captcha">插入验证码识别</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
@@ -2116,6 +2120,25 @@
             <div class="slider-field">
               <span class="poll-label">变量名</span>
               <el-input v-model="draft.captureVar" placeholder="如 total" maxlength="24" />
+            </div>
+            <div class="slider-field">
+              <span class="poll-label">提取前等待</span>
+              <div class="wait-inline">
+                <el-input-number
+                  v-model="draft.captureWait"
+                  :min="0"
+                  :max="30"
+                  :step="0.5"
+                  :precision="1"
+                  size="small"
+                  controls-position="right"
+                />
+                <span class="field-suffix">秒</span>
+              </div>
+            </div>
+            <div class="field-hint">
+              页面刷新后数据经常慢一拍，元素在、内容还是旧的。先等这几秒再读，
+              避免提取到上一轮的数值。0 表示不等。
             </div>
             <div class="field-hint">
               回放时现取，不写死当天的值；后面的断言用这个名字引用它
@@ -7469,15 +7492,15 @@ function destroyActionSorter() {
 // 有它在就会整体错一位。所有「按 DOM 下标还原」的地方都得把它剔掉。
 function stepSiblings(root, except) {
   return Array.from(root.children)
-    .filter((el) => el !== except && !el.classList.contains('draft-slot')
-      && !el.classList.contains('group-head'))
+    .filter((el) => el !== except
+      && (el.classList.contains('step') || el.classList.contains('action-step')))
 }
 
 function restoreSortableDom(evt) {
-  const { from, to, item, oldIndex } = evt
+  const { from, to, item, oldDraggableIndex } = evt
   if (!from || !item) return
   const siblings = stepSiblings(from, item)
-  from.insertBefore(item, siblings[oldIndex] || null)
+  from.insertBefore(item, siblings[oldDraggableIndex] || null)
   for (const root of [from, to]) {
     if (!root || !root.querySelectorAll) continue
     root.querySelectorAll('.step-chosen, .step-ghost, .step-drag, .action-step-chosen, .action-step-ghost')
@@ -7487,7 +7510,7 @@ function restoreSortableDom(evt) {
 }
 
 function onDraftActionEnd(evt) {
-  const { from, to, oldIndex, newIndex } = evt
+  const { from, to, oldDraggableIndex: oldIndex, newDraggableIndex: newIndex } = evt
   restoreSortableDom(evt)
   if (oldIndex == null || newIndex == null) return
   if (from === to) {
@@ -7528,7 +7551,7 @@ function onDraftActionEnd(evt) {
 }
 
 function onDraftFlowEnd(evt) {
-  const { from, to, oldIndex, newIndex } = evt
+  const { from, to, oldDraggableIndex: oldIndex, newDraggableIndex: newIndex } = evt
   restoreSortableDom(evt)
   if (oldIndex == null || newIndex == null) return
   if (to === from) {
@@ -7795,6 +7818,8 @@ function dragScrollTick() {
     if (delta) {
       const max = c.scrollHeight - c.clientHeight
       c.scrollTop = Math.max(0, Math.min(max, c.scrollTop + delta))
+      // 列表自己滚了，落点线要跟着重算：指针可能没动，但行已经换了。
+      if (dragStepNo != null && dragScrollState.y >= 0) updateDropAt(dragScrollState.y)
     }
   }
   dragScrollState.raf = requestAnimationFrame(dragScrollTick)
@@ -7830,6 +7855,79 @@ const dragFallbackOptions = {
   scroll: false
 }
 
+// 拖动落点：所有行都不动，只有这条线在列表里移动。坐标用 offsetTop（相对 .timeline），
+// 列表自己滚动时线跟着内容走，不用每帧重算。
+const dropLine = ref({ show: false, top: 0, left: 0, width: 0 })
+let dragStepNo = null
+let dragOldIndex = -1
+let dragDropPos = null
+let dragCancelled = false
+
+function stepRows() {
+  if (!timelineEl.value) return []
+  return Array.from(timelineEl.value.children).filter(el => el.classList.contains('step'))
+}
+
+function resetFlowDrag() {
+  dropLine.value = { show: false, top: 0, left: 0, width: 0 }
+  dragStepNo = null
+  dragOldIndex = -1
+  dragDropPos = null
+}
+
+function updateDropAt(y) {
+  if (dragStepNo == null || !timelineEl.value) return
+  const rows = stepRows()
+  if (!rows.length) return
+  const olRect = timelineEl.value.getBoundingClientRect()
+  // 默认落在末尾：指针在所有可见行下方时，线画在最后一行的底边。
+  let raw = steps.value.length
+  let lineTop = olRect.top
+  for (const el of rows) {
+    const rect = el.getBoundingClientRect()
+    // 折叠段里的步骤 display:none，没有高度，不参与落点。
+    if (rect.height <= 0) continue
+    lineTop = rect.bottom
+    if (y < rect.top + rect.height / 2) {
+      const idx = steps.value.findIndex(step => String(step.no) === el.dataset.stepNo)
+      if (idx >= 0) raw = idx
+      lineTop = rect.top
+      break
+    }
+  }
+  dragDropPos = raw > dragOldIndex ? raw - 1 : raw
+  // 用视口坐标画 fixed 线：它要压在跟手克隆上面，否则克隆一挡就看不见落点了。
+  const next = { show: true, top: lineTop - 2, left: olRect.left, width: olRect.width }
+  const cur = dropLine.value
+  // 边缘自动滚动时每帧都会调到这里：位置没变就别触发重渲染。
+  if (!cur.show || cur.top !== next.top || cur.left !== next.left || cur.width !== next.width) {
+    dropLine.value = next
+  }
+}
+
+// 返回 false 是给 Sortable 的：别动 DOM。落点按指针越过哪一行的中线来算，
+// 再换算成「移除自己之后的下标」（和后端 move_step_to 的 position 一致）。
+function onFlowDragMove(evt) {
+  if (dragStepNo == null) return false
+  const oe = evt.originalEvent || {}
+  const point = oe.touches && oe.touches[0] ? oe.touches[0] : oe
+  if (point && typeof point.clientY === 'number') updateDropAt(point.clientY)
+  return false
+}
+
+// Sortable 自己不处理 Esc：不补这一下，按 Esc 后线还挂着，松手时还会真的排序。
+function onFlowDragKeydown(e) {
+  if (e.key !== 'Escape' || dragStepNo == null) return
+  e.preventDefault()
+  dragCancelled = true
+  resetFlowDrag()
+  // 直接走 Sortable 自己的收尾：它把 mouseup 监听挂在 document 上，合成事件
+  // 不一定能命中，所以这里调它内部的 _onDrop —— 只为移除 ghost / 跟手克隆。
+  const evt = new MouseEvent('mouseup', { bubbles: true })
+  if (sortable && typeof sortable._onDrop === 'function') sortable._onDrop(evt)
+  else document.dispatchEvent(evt)
+}
+
 function initSortable(force = false) {
   if (!timelineEl.value) return
   // `.timeline` 是 v-if 渲染的，元素变化时重建实例；进/出动作编辑态也要重建，
@@ -7858,44 +7956,63 @@ function initSortable(force = false) {
       '.step-main a, .step-main .el-select, .step-main .el-input, .step-editor'
     ].filter(Boolean).join(','),
     preventOnFilter: true,
-    // 默认 swapThreshold=1：指针一进入目标行（哪怕只是碰到它的底边）就整块跳过去。
-    // 收到 0.6 后上下各留 20% 死区，指针要真正压进目标行一段才交换，上下手感对称。
-    // 行被失败卡片撑得越高，这段死区也按比例变长，正好治「一碰底边就多跳一格」。
-    swapThreshold: 0.6,
     ghostClass: 'step-ghost',
     chosenClass: 'step-chosen',
     ...dragFallbackOptions,
     fallbackClass: 'step-fallback',
     disabled: !canEdit.value || selectMode.value,
-    onStart: () => {
-      // 拖动期间给列表挂个标记：鼠标扫过的行不再逐个亮起来，视线只跟蓝线走。
+    // 正常态不让 Sortable 现场挪 DOM：一挪，被拖那一行的高度就腾出来了，下面的卡片
+    // 会塌上来，长列表里根本记不住原来插到哪。落点改用一条绝对定位的线自己算，
+    // 松手才调接口。编辑动作时才需要真实的跨列表移动，保留 Sortable 的原生行为。
+    onMove: (evt) => (actionEdit.open ? true : onFlowDragMove(evt)),
+    onStart: (evt) => {
+      // 拖动期间给列表挂个标记：鼠标扫过的行不再逐个亮起来，视线只跟落点线走。
       timelineEl.value?.classList.add('is-dragging')
+      if (actionEdit.open) {
+        resetFlowDrag()
+      } else {
+        const no = evt.item && evt.item.dataset ? Number(evt.item.dataset.stepNo) : NaN
+        dragStepNo = Number.isFinite(no) ? no : null
+        dragOldIndex = dragStepNo == null
+          ? -1
+          : steps.value.findIndex(step => step.no === dragStepNo)
+        dragDropPos = null
+        dragCancelled = false
+        dropLine.value = { show: false, top: 0, left: 0, width: 0 }
+        document.addEventListener('keydown', onFlowDragKeydown, true)
+      }
       startDragScroll(timelineEl.value)
     },
     onEnd: (evt) => {
       timelineEl.value?.classList.remove('is-dragging')
+      // onMove 一直返回 false，Sortable 内部的 moved 永远是 false，收尾时它不会替我们
+      // 摘 ghostClass——不手动清掉，被拖的那一行会一直停在 .3 透明度上。
+      timelineEl.value?.querySelectorAll('.step-ghost, .step-chosen, .step-drag')
+        .forEach(el => el.classList.remove('step-ghost', 'step-chosen', 'step-drag'))
+      document.removeEventListener('keydown', onFlowDragKeydown, true)
       stopDragScroll()
-      if (actionEdit.open) onDraftFlowEnd(evt)
-      else onFlowSortEnd(evt)
+      if (actionEdit.open) {
+        resetFlowDrag()
+        onDraftFlowEnd(evt)
+      } else {
+        onFlowSortEnd(evt)
+      }
     }
   })
 }
 
-// 正常态：拖完把 DOM 还原，让后端改顺序，再以快照为准重建。
+// 正常态拖拽：列表一帧都不动，只算「松手会插到第几个位置」并画一条线。
 async function onFlowSortEnd(evt) {
-  const { oldIndex, newIndex, from, item } = evt
-  if (oldIndex === newIndex || oldIndex == null || newIndex == null) return
-  // 注意 item 已经被 sortable 移动过，要先把它排除再取 oldIndex 位置，否则会错一位。
-  // 表单落点（.draft-slot）同样不能算进下标。
-  const siblings = stepSiblings(from, item)
-  from.insertBefore(item, siblings[oldIndex] || null)
-  // sortable 加的临时类不会自动清掉，残留会让某一行一直带阴影。
-  from.querySelectorAll('.step-chosen, .step-ghost, .step-drag')
-    .forEach((el) => el.classList.remove('step-chosen', 'step-ghost', 'step-drag'))
-  const moved = steps.value[oldIndex]
-  if (!moved) return
+  const cancelled = dragCancelled
+    || (evt && evt.originalEvent && evt.originalEvent.type === 'keydown')
+  const pos = dragDropPos
+  const no = dragStepNo
+  const old = dragOldIndex
+  dragCancelled = false
+  resetFlowDrag()
+  if (cancelled || no == null || pos == null || pos === old) return
   try {
-    const { data } = await api.reorderRecordingStep(moved.no, newIndex)
+    const { data } = await api.reorderRecordingStep(no, pos)
     applySession(data)
   } catch (error) {
     ElMessage.warning(errorText(error))
@@ -8175,6 +8292,9 @@ function openDraft(kind, afterNo = null, editNo = null) {
     captureMode: 'number',
     captureNth: 1,
     captureVar: '',
+    // 提取前的固定等待：页面刚刷新完，元素还在、内容却是上一轮的，读得太早会存到旧值。
+    // 默认 2 秒，够大多数列表把接口回来的数据渲染出来；填 0 表示不等。
+    captureWait: 2,
     // 手动补的点击 / 输入：动作类型和输入内容。target 复用上面那个字段，
     // 拾取和 capture 走同一条路，不必再开一套拾取状态。
     actionValue: '',
@@ -8293,6 +8413,7 @@ function openDraftForStep(step) {
     d.captureMode = cfg.mode || 'number'
     d.captureNth = Number(cfg.nth) || 1
     d.captureVar = cfg.var || ''
+    d.captureWait = cfg.wait == null ? 2 : Number(cfg.wait)
   } else if (kind === 'ready') {
     d.state = intent.state || 'load'
     d.readyTimeout = intent.timeout == null ? READY_TIMEOUT_DEFAULT : Number(intent.timeout)
@@ -8392,7 +8513,7 @@ function buildDraftEditPayload(current) {
     const name = (current.captureVar || '').trim()
     if (!name) throw new Error('变量名不能为空')
     return { target_alias: current.target, var: name,
-      mode: current.captureMode, nth: current.captureNth }
+      mode: current.captureMode, nth: current.captureNth, wait: current.captureWait }
   }
   // 断言 / 等待：整条意图替换。换类型、改期望值、行断言改列都在里面。
   return { intent: buildFormIntent(current) }
@@ -8616,8 +8737,6 @@ async function expandPanel() {
 // 行内「+」的入口：刷新/关闭走独立通道，就地续录直接改锚点，其余打开草稿卡。
 function onInsertCommand(kind, afterNo) {
   if (actionEditBlocked()) return
-  if (kind === 'moveUp') return moveStep(afterNo, 'up')
-  if (kind === 'moveDown') return moveStep(afterNo, 'down')
   if (kind === 'anchor') return setInsertAnchor(afterNo)
   if (kind === 'anchorOff') return setInsertAnchor(null)
   if (kind === 'replayFrom') return confirmReplayFrom(afterNo)
@@ -8715,17 +8834,6 @@ async function insertClose(afterNo = null) {
     ElMessage.error(errorText(error))
   } finally {
     addingClose.value = false
-  }
-}
-
-// 行菜单的上移 / 下移：拖拽的精确兜底。一次只挪一步，编号重排后跟着滚到新位置。
-async function moveStep(no, direction) {
-  try {
-    const { data } = await api.moveRecordingStep(no, direction)
-    applySession(data)
-    revealStep(direction === 'up' ? Math.max(1, no - 1) : no + 1)
-  } catch (error) {
-    ElMessage.warning(errorText(error))
   }
 }
 
@@ -9011,6 +9119,7 @@ async function insertCaptureStep() {
       var: name,
       mode: current.captureMode,
       nth: current.captureNth,
+      wait: current.captureWait,
     })
     applySession(data)
     closeDraft()
@@ -11019,7 +11128,7 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .steps-empty-cta { margin-top:6px; }
 
 /* 时间线 */
-.timeline { list-style:none; margin:12px 0 0; padding:0; display:flex; flex-direction:column; gap:0; }
+.timeline { list-style:none; margin:12px 0 0; padding:0; display:flex; flex-direction:column; gap:0; position:relative; }
 /* 编辑动作时给列表底部留一块落点：否则拖到最后一个步骤下面的空白处不算「放进流程」，
    Sortable 会把动作步骤弹回动作里（实测）。 */
 .timeline.is-action-editing { padding-bottom:44px; }
@@ -11562,24 +11671,26 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .recording-page .step-actions :deep(.el-button.is-text) { width:24px; height:24px; padding:0; border-radius:6px; }
 .recording-page .step-actions :deep(.el-button.is-text .el-icon) { font-size:14px; }
 
-/* 拖拽排序（sortablejs）：编号或标题都能按住拖 */
+/* 拖拽排序（sortablejs）：编号或标题都能按住拖。
+   正常态不让 Sortable 挪 DOM：被拖那一行原地变淡、继续占着位置，列表一帧都不动，
+   落点由一条绝对定位的线来标。这样长列表里不会「卡片掉下来」，也不会抖。 */
 .step-no { cursor:grab; }
 .step-no:active { cursor:grabbing; }
 .step-main { cursor:grab; }
-/* 占位不再用整块虚框，而是一条蓝线：落点一眼可见，行高在拖动时也不会跟着跳。
-   失败卡片把行撑到 200+ px 时，整块占位根本看不出会插到哪一行。 */
-.step-ghost { height:3px; min-height:0; padding:0; margin:0; border:0; border-radius:2px;
-  background:var(--accent); opacity:1; overflow:hidden; box-shadow:none; }
+.step-ghost { opacity:.3; background:transparent; box-shadow:none; }
 .step-ghost::before { display:none; }
-.step-ghost > * { display:none !important; }
 /* 拖动期间不跟着鼠标给每一行上高亮：整列在动，扫过哪里亮哪里反而看不清落点。 */
 .timeline.is-dragging .step:hover { background:transparent; box-shadow:none; }
+.drop-line { position:fixed; height:3px; border-radius:2px;
+  background:var(--accent); pointer-events:none; z-index:100001; }
 .step-chosen { box-shadow:0 8px 22px rgba(16,24,40,.12); }
 .step-drag { opacity:.95; }
 /* fallback 拖拽的跟手克隆（挂在 body 上，Sortable 内联 opacity:.8 / zIndex:100000）：
    投影 + 描边让「被拎起来的这份」和原地占位的虚线框一眼分开 */
 .step-fallback, .action-step-fallback {
   opacity:.96 !important;
+  /* 卡片必须不透明：半透明时下面的行会透出来，跟手的那张看着像文字叠在旧卡片上。 */
+  background:var(--bg-card);
   box-shadow:0 18px 40px rgba(16,24,40,.26), 0 0 0 1px var(--accent-line) !important;
   border-radius:10px;
 }
@@ -11663,6 +11774,11 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 /* grid 列已经限宽，但 el-input 内部默认 min-width:auto，长 placeholder 会顶破所在列 */
 .slider-field .el-input { min-width:0; }
 /* grid 的第三列是 auto，按钮按内容宽占位，不会被中间列挤掉 */
+/* 等待秒数只占一小格，单位紧跟其后：第三列 auto 会把「秒」推到最右边，
+   中间留一大片空白，看着像输入框没填完。 */
+.slider-field .wait-inline { display:flex; align-items:center; gap:6px; }
+.slider-field .wait-inline .el-input-number { width:118px; }
+.slider-field .field-suffix { font-size:12px; color:var(--muted); }
 .slider-body .poll-row { margin-top:2px; }
 /* 隐藏的原生文件选择器：只用来触发浏览器的选文件，界面上由「选择文件」按钮代劳 */
 .file-hidden { display:none; }

@@ -113,6 +113,9 @@ FRAMEWORK_RULES = {
         '最后匹配不到任何数字，所以数字用 [0-9]、小数点用 [.]。'
         '数量不够时直接 fail，失败信息里带上原文，不要退回第一个数字。\n'
         '  · capture.mode 为 text：${变量}=    Set Variable    ${raw}（保留 trim 后的原文）。\n'
+        '  · capture.wait 大于 0：读之前先写一行 Sleep <capture.wait>s。页面刷新后数据慢一拍，'
+        '元素在、内容还是上一轮的，读早了会把旧数值存进变量，后面的断言全部「通过」但比的是错东西。'
+        'capture.wait 缺省或为 0 就不要加 Sleep。\n'
         '  · 变量名必须用 capture.var，不要改名：values_match 引用的就是它。\n'
         '- 两值比较（intent.type 为 values_match）：左边 intent.left_var 是提取变量步骤存的变量，'
         '右边是 intent.right_var（另一个变量）或这一步的目标元素。\n'
@@ -202,6 +205,9 @@ FRAMEWORK_RULES = {
         '这样两套框架共用同一条正则，Robot 那边也不会被转义吃掉。'
         '数量不够时抛错并带上原文，不要退回第一个数字。\n'
         '  · capture.mode 为 text：直接存 trim 后的字符串。\n'
+        '  · capture.wait 大于 0：读之前先 await page.waitForTimeout(<capture.wait> * 1000)。'
+        '页面刷新后数据慢一拍，元素在、内容还是上一轮的，读早了会把旧数值存进变量，'
+        '后面断言全部「通过」但比的是错东西。capture.wait 缺省或为 0 就不要加等待。\n'
         '  · 变量名必须用 capture.var，不要改名。\n'
         '- 两值比较（intent.type 为 values_match）：左边是 intent.left_var 变量，'
         '右边是 intent.right_var 或这一步的目标元素。\n'
@@ -491,7 +497,7 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
         # 取值只把「取什么、存成什么」交给写手，定位照旧走资源文件变量。
         if step.get('type') == 'capture':
             conf = step.get('capture') or {}
-            item['capture'] = {k: conf.get(k) for k in ('var', 'mode', 'nth')
+            item['capture'] = {k: conf.get(k) for k in ('var', 'mode', 'nth', 'wait')
                                if conf.get(k) is not None}
         # 点击引起的跳转不单独记 goto，但要告诉写手「这一下真的跳走了」，
         # 否则写出来是「点完直接找下一个元素」，站点一慢就扑空。
@@ -853,7 +859,7 @@ def _plan_step(step):
             item[key] = step[key]
     if step.get('type') == 'capture':
         conf = step.get('capture') or {}
-        item['capture'] = {k: conf.get(k) for k in ('var', 'mode', 'nth')
+        item['capture'] = {k: conf.get(k) for k in ('var', 'mode', 'nth', 'wait')
                            if conf.get(k) is not None}
     if step.get('intent'):
         intent = step['intent']
@@ -1969,7 +1975,8 @@ def _resource_libs_for_script(root, target_path, candidates, text):
 
 def _normalize_rf_script(root, target_path, steps, actions=None,
                          slider_lib=None, files_lib=None, teardown=None,
-                         locator_lib=None, locator_libs=None, table_lib=None):
+                         locator_lib=None, locator_libs=None, table_lib=None,
+                         model_vars=None):
     """把 agent 写的 .robot 改成「平台头 + 模型正文」，返回被替换掉的行。
 
     只保留 Test Cases / Keywords / Variables 三段，Settings 整段重写：
@@ -2073,6 +2080,10 @@ def _normalize_rf_script(root, target_path, steps, actions=None,
             libs.append(rel)
     for rel in libs:
         out.append('Resource    ${CURDIR}/%s' % rel)
+    # 模型变量单独导：正文不会直接引用 ${SLIDER_MODEL_*}（是库在 Python 侧读的），
+    # 按「正文引用才导」的规则会漏掉，漏了 Solve Slider 就静默回落到 .env 的旧值。
+    if model_vars:
+        out.append('Resource    ${CURDIR}/%s' % model_vars)
     if teardown_name:
         # 实参由平台写：后置是用户在界面上设的，模型只负责写同名关键字。
         args = [str((teardown.get('args') or {}).get(p.get('key'), ''))
@@ -2160,7 +2171,10 @@ def _write_slider_env(root):
 
     用户明确要求「直接写到 env，如果之前已经加过就不写了」：生成出来的代码要能
     开箱即跑，但同一个项目反复生成不能把 .env 越堆越乱，所以按 key 去重。
-    写的是当前配置里的值，换模型后重新生成不会改已有行——那属于用户自己的环境。
+
+    一个例外：**换 provider 时整组更新**。base 变了说明 .env 里那串 Key 是上一个
+    端点的，拿它请求新端点必然 401（实测：gpt-6-luna 配 ark 的 Key，滑块一步都跑不动）。
+    base 没变就仍然不覆盖，手工改过的模型名不会被冲掉。
     """
     from app.services import models_config
     ref = models_config.slider_model()
@@ -2174,6 +2188,22 @@ def _write_slider_env(root):
         ('SLIDER_MODEL_NAME', resolved.model),
         ('SLIDER_MODEL_API_KEY', resolved.api_key or ''),
     )
+    old = re.search(r'^\s*SLIDER_MODEL_BASE_URL\s*=\s*(.+)$', existing, re.M)
+    old_base = old.group(1).strip().strip('"\'') if old else ''
+    switched = bool(old_base) and old_base.rstrip('/') != resolved.api_base.rstrip('/')
+    if switched:
+        text = existing
+        for key, value in pairs:
+            if key == 'SLIDER_MODEL_API_KEY' and not value:
+                continue
+            line = '%s=%s' % (key, value)
+            pattern = re.compile(r'^[ \t]*%s[ \t]*=.*$' % re.escape(key), re.M)
+            if pattern.search(text):
+                text = pattern.sub(line, text, count=1)
+            else:
+                text += ('' if text.endswith('\n') or not text else '\n') + line + '\n'
+        path.write_text(text, encoding='utf-8')
+        return path
     added = ['%s=%s' % (key, value) for key, value in pairs
              if not re.search(r'^\s*%s\s*=' % re.escape(key), existing, re.M)]
     if not added:
@@ -2182,6 +2212,41 @@ def _write_slider_env(root):
     with open(path, 'a', encoding='utf-8') as fh:
         fh.write(block)
     return path
+
+
+SLIDER_MODEL_VARS = 'slider_model.resource'
+
+
+def _write_slider_model_vars(root, target_path):
+    """把当前滑块模型写成 Robot 变量文件，返回 (相对用例目录的路径, 写入状态)。
+
+    为什么不能只靠 .env：它是「环境」，写进去就不再动。用户在设置里换了模型，
+    生成时看到键已存在就跳过，脚本会一直用第一次那个 —— 实测用 code 模型读图，
+    单次识别要 125 秒，界面看着像滑块根本没被拖动。变量跟着产物走，换模型
+    重新生成就同步，不依赖项目里那份历史 .env。
+
+    只写地址和模型名：项目 .env 往往没进 .gitignore，把 Key 写进脚本等于提交到仓库。
+    Key 继续由 slider_bundle 从环境变量 / .env 读。
+    """
+    from app.services import models_config
+    ref = models_config.slider_model()
+    resolved = models_config.resolve(ref) if ref else None
+    if not resolved or not resolved.api_base or not resolved.model:
+        return None
+    parents = [part for part in Path(target_path).parent.parts if part not in ('', '.')]
+    rel = '/'.join(['..'] * len(parents) + [SHARED_DIR, SLIDER_MODEL_VARS])
+    absolute = (Path(root) / Path(target_path).parent / rel).resolve()
+    absolute.parent.mkdir(parents=True, exist_ok=True)
+    content = (
+        '# 由平台生成，请勿手工修改（下次生成会覆盖）。\n'
+        '# 滑块 / 验证码用的视觉模型。换模型请在平台设置里改，然后重新生成。\n'
+        '# 只放地址和模型名：API Key 仍从项目根的 .env 读，避免随脚本进仓库。\n'
+        '\n'
+        '*** Variables ***\n'
+        '${SLIDER_MODEL_BASE_URL}    ' + resolved.api_base.rstrip('/') + '\n'
+        '${SLIDER_MODEL_NAME}    ' + str(resolved.model) + '\n'
+    )
+    return rel, _write_shared_library(absolute, content)
 
 
 def _settle_rules(payload):
@@ -2631,6 +2696,15 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
     platform_files = []
     slider_utils = _ensure_slider_utils(root, target_path, all_steps, framework, actions,
                                         notes=platform_files)
+    # 用哪个视觉模型也要落到项目里。只写 .env 是不够的：那份文件写进去就不再动，
+    # 平台换了模型、脚本还在用旧的（实测用 code 模型读缺口，一次 125 秒，
+    # 看着就像滑块压根没被拖动）。变量文件每次生成整份覆盖，换模型重新生成即生效。
+    slider_model = None
+    if framework == RF_FRAMEWORK and slider_utils:
+        written = _write_slider_model_vars(root, target_path)
+        if written:
+            slider_model = written[0]
+            _note_platform_file(platform_files, written[0], written[1])
     captcha_utils = _ensure_captcha_utils(root, target_path, all_steps, framework)
     files_utils = _ensure_files_utils(root, target_path, all_steps, framework,
                                       notes=platform_files)
@@ -2679,7 +2753,8 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
             replaced = _normalize_rf_script(root, target_path, steps, actions,
                                             slider_utils, files_utils, teardown,
                                             locator_libs=(locator or {}).get('libs'),
-                                            table_lib=table_utils)
+                                            table_lib=table_utils,
+                                            model_vars=slider_model)
             if replaced:
                 logger.info('录制生成：头部已由平台重写，替换 %s 行：%s',
                             len(replaced), ' / '.join(replaced[:4]))
@@ -2695,7 +2770,8 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
                 _normalize_rf_script(root, target_path, steps, actions,
                                      slider_utils, files_utils, teardown,
                                      locator_libs=(locator or {}).get('libs'),
-                                     table_lib=table_utils)
+                                     table_lib=table_utils,
+                                     model_vars=slider_model)
             elif framework == PW_FRAMEWORK:
                 _normalize_pw_script(root, target_path)
 

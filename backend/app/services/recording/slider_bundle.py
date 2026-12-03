@@ -77,6 +77,22 @@ def _driver():
     return driver
 
 
+def _as_int(value, default):
+    """把 `90s` / `90` / `'2 次'` 都读成整数，读不出来就用默认值。
+
+    Robot 侧写参数习惯带单位：生成的脚本里就出现过 `timeout=90s`，
+    而 int('90s') 直接抛 ValueError —— 关键字还没开始拖就失败，
+    界面上看起来是「滑块根本没动」，很难往参数格式上想。
+    """
+    text = str(value if value is not None else '').strip().lower()
+    if text.endswith('s'):
+        text = text[:-1].strip()
+    try:
+        return int(float(text))
+    except (TypeError, ValueError):
+        return default
+
+
 def _box(el):
     """元素在页面里的位置和尺寸。取不到就返回 None，不要把异常抛给调用方。"""
     try:
@@ -301,11 +317,27 @@ def _read_env():
     return out
 
 
+def _robot_var(name):
+    """读 Robot 变量（平台生成时写进 slider_model.resource 的那三个）。
+
+    非 Robot 上下文（单测、手工调这个库）会抛 RobotNotRunningError，按「没配」处理。
+    """
+    try:
+        from robot.libraries.BuiltIn import BuiltIn
+        value = BuiltIn().get_variable_value('${%s}' % name)
+    except Exception:  # noqa: BLE001 - 没有 Robot 运行时就走环境变量
+        return ''
+    return str(value).strip() if value is not None else ''
+
+
 def _model_config():
     env = _read_env()
 
     def pick(name):
-        return (os.environ.get(name) or env.get(name) or '').strip()
+        # 变量优先。.env 是「写一次就不动」的：平台换模型后它不会跟着变，
+        # 脚本会一直用第一次生成时那个模型（实测卡了两分半才认出缺口）。
+        # 变量文件每次生成都整份覆盖，换模型重新生成就生效。
+        return (_robot_var(name) or os.environ.get(name) or env.get(name) or '').strip()
 
     return {
         'base': (pick('SLIDER_MODEL_BASE_URL') or pick('CAPTCHA_MODEL_BASE_URL')).rstrip('/'),
@@ -466,8 +498,8 @@ class SliderLibrary(object):
         timeout   单次等结果的秒数
         """
         driver = _driver()
-        attempts = max(0, min(int(attempts or 2), 5))
-        timeout = max(5, min(int(timeout or 40), 90))
+        attempts = max(0, min(_as_int(attempts, 2), 5))
+        timeout = max(5, min(_as_int(timeout, 40), 90))
         selector = _css_selector(selector)
 
         started = time.perf_counter()

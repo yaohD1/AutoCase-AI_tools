@@ -576,5 +576,85 @@ class CaptureEditTest(_Base):
         self.assertEqual(capture['target']['alias'], '共 27 条')
 
 
+class CaptureWaitTest(_Base):
+    """提取前的固定等待。
+
+    页面刷新后接口还没回来，元素是在的、文本还是上一轮的。读早了会把旧数字存进变量，
+    后面那条两值比较照样「通过」，但比的是过期数据——比直接报错难查得多。
+    """
+
+    def _capture(self, session):
+        return [s for s in session._steps if s['type'] == 'capture'][0]
+
+    def test_insert_keeps_wait(self):
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total', 'wait': 2})
+        self.assertEqual(self._capture(session)['capture']['wait'], 2)
+
+    def test_insert_without_wait_stays_clean(self):
+        """老客户端不传 wait，配置里就不该凭空多一个 0 —— 生成时才不会冒出 Sleep 0s。"""
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total'})
+        self.assertNotIn('wait', self._capture(session)['capture'])
+
+    def test_edit_sets_and_clears(self):
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total'})
+        step = self._capture(session)
+        session.update_step(step['no'], {'wait': 5})
+        self.assertEqual(step['capture']['wait'], 5)
+        session.update_step(step['no'], {'wait': 0})
+        self.assertNotIn('wait', step['capture'], '0 表示不等，要把键摘掉')
+
+    def test_out_of_range_rejected(self):
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total'})
+        step = self._capture(session)
+        for bad in (-1, 31, 'abc'):
+            with self.assertRaises(RecordingError):
+                session.update_step(step['no'], {'wait': bad})
+
+    def test_payload_carries_wait(self):
+        session = self.session([self.recorded()])
+        session.add_capture_step({'target_alias': '共 27 条', 'var': 'total', 'wait': 2})
+        step = self._capture(session)
+        payload = emit._payload('robot-selenium', session._steps, 'x.robot', 't', {}, [])
+        item = [s for s in payload['steps'] if s.get('type') == 'capture'][0]
+        self.assertEqual(item['capture']['wait'], 2)
+
+
+class CaptureRunWaitTest(unittest.TestCase):
+    """回放侧：先等，再读。等和读的顺序不能反。"""
+
+    def _run(self, wait):
+        events = []
+        step = {'type': 'capture', 'target': {'alias': 't'},
+                'capture': {'var': 'total', 'mode': 'number', 'nth': 1}}
+        if wait is not None:
+            step['capture']['wait'] = wait
+
+        page = mock.Mock()
+        page.wait_for_timeout.side_effect = lambda ms: events.append(('wait', ms))
+
+        def fake_locator(p, t, f):
+            events.append(('read', None))
+            return _Loc('共 27 条'), {'kind': 'x'}
+
+        with mock.patch.object(replay, '_locator', fake_locator):
+            replay._do_capture(step, page, 'playwright-ts', {})
+        return events
+
+    def test_waits_before_reading(self):
+        events = self._run(2)
+        self.assertEqual(events[0], ('wait', 2000))
+        self.assertEqual(events[1][0], 'read')
+
+    def test_missing_wait_does_not_wait(self):
+        self.assertEqual(self._run(None), [('read', None)])
+
+    def test_zero_does_not_wait(self):
+        self.assertEqual(self._run(0), [('read', None)])
+
+
 if __name__ == '__main__':
     unittest.main()
