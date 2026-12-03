@@ -127,8 +127,9 @@ class ReplayHereTest(unittest.TestCase):
         self.assertIn('元素不可见', snap['error'])
         # 失败原因落在步骤上，切走再回来还能看到
         self.assertEqual(s._steps[1]['replay_error']['message'], '元素不可见')
-        # 锚点落到失败步：接下来拾取到的东西插在它后面
-        self.assertIs(s._insert_after, s._steps[1])
+        # 失败不再自动接管锚点：失败步只是跑到了哪儿，不是用户选的续录位置。
+        # 要接着录，界面红卡上有一个显式的「从这里继续录制」。
+        self.assertIsNone(s._insert_after)
         # 停下之后不再往下跑
         with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)) as m:
             s._replay_tick()

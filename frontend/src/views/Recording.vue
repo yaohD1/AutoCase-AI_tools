@@ -214,6 +214,43 @@
       </template>
     </el-dialog>
 
+    <!-- 保存这次录制：先起名，再落库。
+         名字是「录制记录」列表里唯一的辨认依据，也是生成时的用例名称，所以默认带出
+         当前用例名，让人只改需要改的部分。 -->
+    <el-dialog
+      v-model="saveDialog.open"
+      width="min(420px, calc(100vw - 32px))"
+      align-center
+      append-to-body
+      class="dlg save-draft-dialog"
+      :close-on-click-modal="false"
+    >
+      <template #header>
+        <div class="sd-head">
+          <span class="sd-title">{{ saveDialog.updating ? '更新这条录制' : '保存这次录制' }}</span>
+          <span class="sd-sub">{{ saveDialog.steps }} 个步骤<template v-if="saveDialog.host"> · {{ saveDialog.host }}</template></span>
+        </div>
+      </template>
+      <div class="sd-body">
+        <div class="sd-label">录制名称</div>
+        <el-input
+          ref="saveNameInput"
+          v-model="saveDialog.name"
+          maxlength="200"
+          show-word-limit
+          placeholder="例如：终端资产导入导出"
+          @keyup.enter="commitSaveDraft"
+        />
+        <div class="sd-hint">下次在「录制记录」里按这个名字找；生成脚本时也用它作用例名称。</div>
+      </div>
+      <template #footer>
+        <el-button @click="saveDialog.open = false">取消</el-button>
+        <el-button type="primary" :loading="savingDraft" @click="commitSaveDraft">
+          {{ saveDialog.updating ? '更新存档' : '保存存档' }}
+        </el-button>
+      </template>
+    </el-dialog>
+
     <div
       v-show="!embedMode || !panelCollapsed"
       class="page-col"
@@ -284,7 +321,7 @@
           配置
         </el-button>
         <el-button :icon="VideoPlay" :disabled="!config.workspace.trim()" @click="goTestRuns">执行测试</el-button>
-        <el-button :icon="Tickets" @click="$router.push('/recording/records')">生成记录</el-button>
+        <el-button :icon="Tickets" @click="$router.push('/recording/records')">记录</el-button>
         <el-button @click="$router.push('/')">返回首页</el-button>
       </div>
     </div>
@@ -577,7 +614,7 @@
           <div class="section-header">
             <span class="card-title">录制步骤</span>
             <div class="steps-head-right">
-              <!-- 存档入口放标题行：录不完的脚本先存一份，下次从「生成记录」里续录。
+              <!-- 存档入口放标题行：录不完的脚本先存一份，下次从「录制记录」里续录。
                    图标按钮不占高度，但入口必须一直在视线里——放进配置抽屉底部时没人找得到。 -->
               <button
                 v-if="steps.length"
@@ -585,7 +622,7 @@
                 :class="['steps-save', { 'is-saved': session && session.draft_id }]"
                 :disabled="savingDraft"
                 :title="draftTip"
-                @click="saveDraft"
+                @click="openSaveDraft"
               >
                 <span v-if="savingDraft" class="steps-save-spin" aria-hidden="true"></span>
                 <!-- Element Plus 图标库里没有软盘，这里手写一个 24 栅格的 save 图形：
@@ -873,7 +910,7 @@
         <!-- 就地续录的全局提示：锚点步骤可能被滚出视野，退出入口不能只挂在那一行上。 -->
         <div v-if="insertAfterNo !== null" class="insert-scope">
           <span class="insert-scope-dot"></span>
-          <span class="insert-scope-text">就地续录中：接下来录到的步骤会插入到第 {{ insertAfterNo }} 步之后</span>
+          <span class="insert-scope-text">就地续录中：接下来录到 / 插入的步骤都在第 {{ insertAfterNo }} 步之后</span>
           <el-button text size="small" class="insert-scope-off" @click="setInsertAnchor(null)">回到末尾</el-button>
         </div>
 
@@ -1105,6 +1142,14 @@
                   </div>
                   <div class="sre-foot">
                     <el-button text size="small" @click="replayFrom(step.no)">从这步再跑</el-button>
+                    <!-- 失败不自动改锚点：要接着录就显式点这里，锚点只由用户决定。 -->
+                    <el-button
+                      text
+                      size="small"
+                      :disabled="!isRecording"
+                      title="把接下来录到的步骤插到这一步后面"
+                      @click="setInsertAnchor(step.no)"
+                    >{{ insertAfterNo === step.no ? '已从这里继续' : '从这里继续录制' }}</el-button>
                   </div>
                 </div>
                 <div v-if="step.text" class="step-note">{{ step.text }}</div>
@@ -1351,8 +1396,11 @@
                 <el-button text :icon="Plus" title="在这一步之后插入：点击 / 输入 / 断言 / 等待 / 刷新 / 关闭浏览器" />
                 <template #dropdown>
                   <el-dropdown-menu>
+                    <!-- 拖拽的精确兜底：落点被失败卡片挡住、或只差一位时，用这里挪。 -->
+                    <el-dropdown-item command="moveUp" :disabled="!canEdit || step.no <= 1">上移一步</el-dropdown-item>
+                    <el-dropdown-item command="moveDown" :disabled="!canEdit || step.no >= steps.length">下移一步</el-dropdown-item>
                     <!-- 补录排在最前：录完发现漏了一步是最常发生的，不能让用户先滚过一堆断言项。 -->
-                    <el-dropdown-item command="click">插入点击（拾取元素）</el-dropdown-item>
+                    <el-dropdown-item command="click" divided>插入点击（拾取元素）</el-dropdown-item>
                     <el-dropdown-item command="fill">插入输入（拾取输入框）</el-dropdown-item>
                     <el-dropdown-item
                       command="anchor"
@@ -1445,7 +1493,7 @@
                卡片本身只有一份（下面那个 Teleport），靠这个空 li 决定它长在哪。 -->
           <li v-if="draftSlotNo === step.no" id="draft-slot" class="draft-slot"></li>
           </template>
-          <!-- 工具栏「插入」没有锚点：卡片落在列表末尾，和以前一样。 -->
+          <!-- 工具栏「插入」也没有落点时才落到末尾：有锚点时 openDraft 已经把它带上了。 -->
           <li v-if="draft && !draftSlotNo && draft.afterNo !== 0" id="draft-slot" class="draft-slot"></li>
         </ol>
 
@@ -6010,9 +6058,12 @@ async function startRecording(keepSteps = false) {
   }
 }
 
-// ---- 录制存档：录不完先存下来，下次从生成记录里续录 ----
+// ---- 录制存档：录不完先存下来，下次从「录制记录」里续录 ----
 const savingDraft = ref(false)
 const draftSaved = ref(null)
+// 保存弹窗：名字是列表里唯一的辨认依据，落库前必须先有。
+const saveDialog = ref({ open: false, name: '', steps: 0, host: '', updating: false })
+const saveNameInput = ref(null)
 
 function draftTime(value) {
   if (!value) return ''
@@ -6021,22 +6072,50 @@ function draftTime(value) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+function hostOf(value) {
+  try {
+    return new URL(String(value || '')).host || ''
+  } catch {
+    return ''
+  }
+}
+
 // 图标按钮没有文字，说明全在 title 里：没存过说清存到哪、存过说清这是更新。
 const draftTip = computed(() => {
   if (savingDraft.value) return '正在保存…'
   if (!session.value || !session.value.draft_id) {
-    return '保存步骤：存到「生成记录」，下次可以继续录制'
+    return '保存这次录制：起个名字，存到「录制记录」，下次可以接着录'
   }
   const when = draftSaved.value ? draftTime(draftSaved.value.updated_at) : ''
   const count = draftSaved.value ? draftSaved.value.step_count : steps.value.length
-  return `更新存档${count ? ` · ${count} 步` : ''}${when ? ` · ${when}` : ''}`
+  const name = draftSaved.value && draftSaved.value.title ? `「${draftSaved.value.title}」` : '存档'
+  return `更新${name}${count ? ` · ${count} 步` : ''}${when ? ` · ${when}` : ''}`
 })
+
+function openSaveDraft() {
+  if (actionEditBlocked()) return
+  if (savingDraft.value || !steps.value.length) return
+  saveDialog.value = {
+    open: true,
+    // 默认带出用例名称：两者本来就是同一个名字，用户只改需要改的部分。
+    name: (config.title || '').trim(),
+    steps: steps.value.length,
+    host: hostOf(session.value && session.value.base_url ? session.value.base_url : config.baseUrl),
+    updating: !!(session.value && session.value.draft_id)
+  }
+  nextTick(() => {
+    if (saveNameInput.value && saveNameInput.value.focus) saveNameInput.value.focus()
+  })
+}
 
 // 保存只是一次快照：浏览器、暂停状态、录制状态都不动，用户可以接着录。
 // 同一条会话再存一次是更新，不会在记录里堆副本（draft_id 由后端记在会话上）。
-async function saveDraft() {
-  if (actionEditBlocked()) return
-  if (savingDraft.value || !steps.value.length) return
+async function commitSaveDraft() {
+  const name = (saveDialog.value.name || '').trim()
+  if (!name) {
+    ElMessage.warning('给这次录制起个名字')
+    return
+  }
   // 草稿只存步骤和定位（drafts._lean_target 会剥掉 shot / matches）。
   // 还有未确认的步骤时，续录后它们既没有当时的图、也没有候选行文本，
   // 只能按录制时的定位生成或重新框选——这件事必须现在说清楚，不能等续录才发现。
@@ -6055,7 +6134,7 @@ async function saveDraft() {
   savingDraft.value = true
   try {
     const { data } = await api.saveRecordingDraft({
-      title: config.title.trim(),
+      title: name,
       workspace: config.workspace.trim(),
       framework: config.framework,
       target_path: config.targetPath.trim(),
@@ -6063,8 +6142,11 @@ async function saveDraft() {
       python: (config.python || '').trim()
     })
     draftSaved.value = data.draft
+    // 录制名称和用例名称是同一个字段：保存后回填，生成时用的就是它。
+    config.title = name
     if (session.value) session.value = { ...session.value, draft_id: data.draft.id }
-    ElMessage.success(`已存档 ${data.draft.step_count} 步 · 下次在「生成记录」里继续录制`)
+    saveDialog.value = { ...saveDialog.value, open: false }
+    ElMessage.success(`已存档「${name}」· ${data.draft.step_count} 步 · 在「记录 → 录制记录」里查看`)
   } catch (error) {
     ElMessage.error(errorText(error))
   } finally {
@@ -7387,7 +7469,8 @@ function destroyActionSorter() {
 // 有它在就会整体错一位。所有「按 DOM 下标还原」的地方都得把它剔掉。
 function stepSiblings(root, except) {
   return Array.from(root.children)
-    .filter((el) => el !== except && !el.classList.contains('draft-slot'))
+    .filter((el) => el !== except && !el.classList.contains('draft-slot')
+      && !el.classList.contains('group-head'))
 }
 
 function restoreSortableDom(evt) {
@@ -7762,19 +7845,35 @@ function initSortable(force = false) {
   sortableDraft = actionEdit.open
   sortable = Sortable.create(timelineEl.value, {
     animation: 150,
-    handle: '.step-no',
+    // 整行都能按住拖：只认编号那一小圈时，从标题那一片拖完全没反应，
+    // 而失败卡片会把行撑得很高，用户本能是抓标题。
+    handle: '.step-no, .step-main',
     draggable: '.step',
     // 编辑动作时主列表和动作子列表共用一个 group：双向拖拽靠它。
     group: actionEdit.open ? { name: 'rec-steps', pull: true, put: true } : undefined,
-    // 标签页切换和它的前一步绑定，单独拖动没有意义。
-    filter: actionEdit.open ? '.is-tied-step' : undefined,
+    // 行内的按钮 / 输入框 / 下拉是操作，不该成为拖拽起点；preventOnFilter 让它们照常点击。
+    filter: [
+      actionEdit.open ? '.is-tied-step' : '',
+      '.step-main button, .step-main .el-button, .step-main input, .step-main textarea',
+      '.step-main a, .step-main .el-select, .step-main .el-input, .step-editor'
+    ].filter(Boolean).join(','),
+    preventOnFilter: true,
+    // 默认 swapThreshold=1：指针一进入目标行（哪怕只是碰到它的底边）就整块跳过去。
+    // 收到 0.6 后上下各留 20% 死区，指针要真正压进目标行一段才交换，上下手感对称。
+    // 行被失败卡片撑得越高，这段死区也按比例变长，正好治「一碰底边就多跳一格」。
+    swapThreshold: 0.6,
     ghostClass: 'step-ghost',
     chosenClass: 'step-chosen',
     ...dragFallbackOptions,
     fallbackClass: 'step-fallback',
     disabled: !canEdit.value || selectMode.value,
-    onStart: () => startDragScroll(timelineEl.value),
+    onStart: () => {
+      // 拖动期间给列表挂个标记：鼠标扫过的行不再逐个亮起来，视线只跟蓝线走。
+      timelineEl.value?.classList.add('is-dragging')
+      startDragScroll(timelineEl.value)
+    },
     onEnd: (evt) => {
+      timelineEl.value?.classList.remove('is-dragging')
       stopDragScroll()
       if (actionEdit.open) onDraftFlowEnd(evt)
       else onFlowSortEnd(evt)
@@ -7998,8 +8097,9 @@ async function loadVisionModels() {
 // 和「点了从这一步继续录制」都是明确的意图，不该傻乎乎地跑到列表末尾。
 // 返回 0 表示插到第 1 步之前（回放第 1 步就挂了时会用到）。
 function defaultInsertAfter() {
-  if (replayFailed.value && replayFailedNo.value) return Math.max(0, replayFailedNo.value - 1)
+  // 用户显式选的续录点优先：回放失败只是「跑到了哪儿」，不能盖过他刚点的位置。
   if (insertAfterNo.value) return insertAfterNo.value
+  if (replayFailed.value && replayFailedNo.value) return Math.max(0, replayFailedNo.value - 1)
   return null
 }
 
@@ -8516,6 +8616,8 @@ async function expandPanel() {
 // 行内「+」的入口：刷新/关闭走独立通道，就地续录直接改锚点，其余打开草稿卡。
 function onInsertCommand(kind, afterNo) {
   if (actionEditBlocked()) return
+  if (kind === 'moveUp') return moveStep(afterNo, 'up')
+  if (kind === 'moveDown') return moveStep(afterNo, 'down')
   if (kind === 'anchor') return setInsertAnchor(afterNo)
   if (kind === 'anchorOff') return setInsertAnchor(null)
   if (kind === 'replayFrom') return confirmReplayFrom(afterNo)
@@ -8555,8 +8657,8 @@ async function setInsertAnchor(no) {
   try {
     const { data } = await api.setRecordingInsertAfter(no)
     applySession(data)
-    if (no) ElMessage.success(`后续录制会插入到第 ${no} 步之后`)
-    else ElMessage.success('已回到末尾：后续录制追加在最后')
+    if (no) ElMessage.success(`后续录制和手动插入都会落在第 ${no} 步之后`)
+    else ElMessage.success('已回到末尾：后续录制和插入都追加在最后')
   } catch (error) {
     ElMessage.error(errorText(error))
   }
@@ -8585,10 +8687,13 @@ function onMoreTool(kind) {
 async function insertReload(afterNo = null) {
   if (addingReload.value) return
   addingReload.value = true
+  // 工具栏不带落点：跟着「就地续录」锚点（或回放失败的那一步）走，和草稿卡一致。
+  // 显式传过去还有一个用处——插完能滚到真正落地的那一行，而不是列表末尾。
+  const at = afterNo === null || afterNo === undefined ? defaultInsertAfter() : afterNo
   try {
-    const { data } = await api.addRecordingReload(afterNo)
+    const { data } = await api.addRecordingReload(at)
     applySession(data)
-    revealInserted(afterNo)
+    revealInserted(at)
   } catch (error) {
     ElMessage.error(errorText(error))
   } finally {
@@ -8601,14 +8706,26 @@ async function insertReload(afterNo = null) {
 async function insertClose(afterNo = null) {
   if (addingClose.value) return
   addingClose.value = true
+  const at = afterNo === null || afterNo === undefined ? defaultInsertAfter() : afterNo
   try {
-    const { data } = await api.addRecordingClose(afterNo)
+    const { data } = await api.addRecordingClose(at)
     applySession(data)
-    revealInserted(afterNo)
+    revealInserted(at)
   } catch (error) {
     ElMessage.error(errorText(error))
   } finally {
     addingClose.value = false
+  }
+}
+
+// 行菜单的上移 / 下移：拖拽的精确兜底。一次只挪一步，编号重排后跟着滚到新位置。
+async function moveStep(no, direction) {
+  try {
+    const { data } = await api.moveRecordingStep(no, direction)
+    applySession(data)
+    revealStep(direction === 'up' ? Math.max(1, no - 1) : no + 1)
+  } catch (error) {
+    ElMessage.warning(errorText(error))
   }
 }
 
@@ -11263,6 +11380,12 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .sc-desc { margin-top:3px; font-size:12px; line-height:1.55; color:var(--muted); }
 .sc-foot { display:flex; align-items:center; }
 .sc-actions { margin-left:auto; display:flex; gap:8px; }
+/* 保存弹窗：名字是唯一输入，副标题只交代「多少步 / 哪个站点」，不堆说明。 */
+.sd-head { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; }
+.sd-title { font-size:15px; font-weight:500; color:var(--ink); }
+.sd-sub { font-size:12px; color:var(--muted); }
+.sd-label { font-size:12px; color:var(--muted); margin-bottom:6px; }
+.sd-hint { margin-top:7px; font-size:11.5px; line-height:1.55; color:var(--faint); }
 /* 宽窗里给图 1.75 份：1600 宽的帧缩到 ~700 才勉强能读表格；窄了就退回单列。
    写进 min-width 里，否则会盖掉 dialog.css 在 900 以下改成单列的那条。 */
 @media (min-width: 981px) {
@@ -11439,10 +11562,18 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .recording-page .step-actions :deep(.el-button.is-text) { width:24px; height:24px; padding:0; border-radius:6px; }
 .recording-page .step-actions :deep(.el-button.is-text .el-icon) { font-size:14px; }
 
-/* 拖拽排序（sortablejs）：按住编号拖动 */
+/* 拖拽排序（sortablejs）：编号或标题都能按住拖 */
 .step-no { cursor:grab; }
 .step-no:active { cursor:grabbing; }
-.step-ghost { opacity:.45; background:var(--bg-card); border-style:dashed; border-color:var(--accent-line); }
+.step-main { cursor:grab; }
+/* 占位不再用整块虚框，而是一条蓝线：落点一眼可见，行高在拖动时也不会跟着跳。
+   失败卡片把行撑到 200+ px 时，整块占位根本看不出会插到哪一行。 */
+.step-ghost { height:3px; min-height:0; padding:0; margin:0; border:0; border-radius:2px;
+  background:var(--accent); opacity:1; overflow:hidden; box-shadow:none; }
+.step-ghost::before { display:none; }
+.step-ghost > * { display:none !important; }
+/* 拖动期间不跟着鼠标给每一行上高亮：整列在动，扫过哪里亮哪里反而看不清落点。 */
+.timeline.is-dragging .step:hover { background:transparent; box-shadow:none; }
 .step-chosen { box-shadow:0 8px 22px rgba(16,24,40,.12); }
 .step-drag { opacity:.95; }
 /* fallback 拖拽的跟手克隆（挂在 body 上，Sortable 内联 opacity:.8 / zIndex:100000）：

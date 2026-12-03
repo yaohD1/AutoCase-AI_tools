@@ -593,6 +593,9 @@ batchDeleteTestcases(ids) {
   getRecordingDraft(id) {
     return api.get(`/automation/recording/drafts/${id}`)
   },
+  renameRecordingDraft(id, title) {
+    return api.patch(`/automation/recording/drafts/${id}`, { title })
+  },
   deleteRecordingDraft(id) {
     return api.delete(`/automation/recording/drafts/${id}`)
   },

@@ -4,10 +4,15 @@
     <div class="list-head">
       <div class="list-head-main">
         <div class="eyebrow">录制 · RECORDS</div>
-        <h1 class="list-title">生成记录</h1>
+        <h1 class="list-title">记录</h1>
         <p class="list-sub">
-          共 <b>{{ records.length }}</b> 条记录<template v-if="pendingCount">，其中 <b>{{ pendingCount }}</b> 条未提交</template>；
-          可以预览文件内容、提交到 Git，或撤销这次写入。
+          <template v-if="activeTab === 'drafts'">
+            共 <b>{{ draftRows.length }}</b> 条录制记录；可以继续录制、重命名或删除。
+          </template>
+          <template v-else>
+            共 <b>{{ genRows.length }}</b> 条记录<template v-if="pendingCount">，其中 <b>{{ pendingCount }}</b> 条未提交</template>；
+            可以预览文件内容、提交到 Git，或撤销这次写入。
+          </template>
         </p>
       </div>
       <div class="list-head-actions">
@@ -16,16 +21,27 @@
       </div>
     </div>
 
+    <!-- 两类记录分开放：录制存档是还没落文件的原始步骤，生成记录是已经写进仓库的结果，
+         混在一个列表里按时间排，找「上次录到哪儿」要去生成记录里翻。 -->
+    <div class="rec-tabs">
+      <button type="button" :class="['rec-tab', { 'is-on': activeTab === 'drafts' }]" @click="switchTab('drafts')">
+        录制记录 <span class="rec-tab-count">{{ draftRows.length }}</span>
+      </button>
+      <button type="button" :class="['rec-tab', { 'is-on': activeTab === 'generations' }]" @click="switchTab('generations')">
+        生成记录 <span class="rec-tab-count">{{ genRows.length }}</span>
+      </button>
+    </div>
+
     <div class="rec-shell">
       <!-- 左：记录列表。一条记录一行，文件名 + 目录/时间，状态用方片 -->
       <div class="rec-list">
         <div class="rec-list-head">
-          <span>记录</span>
-          <span class="rec-list-count">{{ records.length }}</span>
+          <span>{{ activeTab === 'drafts' ? '录制记录' : '生成记录' }}</span>
+          <span class="rec-list-count">{{ visibleRows.length }}</span>
         </div>
         <div class="rec-list-scroll">
           <button
-            v-for="item in records"
+            v-for="item in visibleRows"
             :key="item.key"
             type="button"
             :class="['rec-item', { 'is-active': selected && selected.key === item.key }]"
@@ -39,7 +55,9 @@
             <span class="rec-path">{{ item.kind === 'draft' ? `${item.step_count} 步 · ${shortUrl(item.base_url)}` : dirName(item.target_path) }}</span>
             <span class="rec-time">{{ formatDate(item.updated_at || item.created_at) }}</span>
           </button>
-          <div v-if="!records.length && !loading" class="rec-empty">还没有记录</div>
+          <div v-if="!visibleRows.length && !loading" class="rec-empty">
+            {{ activeTab === 'drafts' ? '还没有录制记录：录制页点保存图标，起个名字就会出现在这里' : '还没有生成记录' }}
+          </div>
         </div>
       </div>
 
@@ -55,6 +73,7 @@
           <div class="rec-detail-actions">
             <template v-if="selected.kind === 'draft'">
               <span class="chip is-warn">录制存档</span>
+              <button type="button" class="list-act" :disabled="renamingDraft" @click="renameDraft">重命名</button>
               <button type="button" class="list-act is-danger" :disabled="deletingDraft" @click="deleteDraft">删除</button>
               <el-button type="primary" size="small" :loading="resuming" :disabled="!selected.step_count" @click="resumeDraft">
                 继续录制
@@ -94,7 +113,7 @@
           <!-- 草稿：只渲染步骤清单。没有文件可预览、没有提交可做，把生成记录那套搬过来只会误导。 -->
           <template v-if="selected.kind === 'draft'">
             <div class="rec-note">
-              这是一次未完成的录制。点「继续录制」会重新打开浏览器并恢复这些步骤，需要重新登录一次（存档不保存登录态）。
+              这是一次保存下来的录制。点「继续录制」会重新打开浏览器并恢复这些步骤，需要重新登录一次（存档不保存登录态）。
             </div>
             <div v-if="(selected.steps || []).length" class="rec-block">
               <div class="rec-label">已保存的步骤</div>
@@ -174,7 +193,7 @@
 </template>
 
 <script setup>
-import { computed, onActivated, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
@@ -194,7 +213,9 @@ const STEP_LABELS = {
   slider: '滑块验证', captcha: '验证码', pick: '拾取元素'
 }
 
-const records = ref([])
+// 两类记录分开存：切 Tab 不用重新请求，计数也各算各的。
+const draftRows = ref([])
+const genRows = ref([])
 const loading = ref(false)
 const selected = ref(null)
 const commitMessage = ref('')
@@ -202,13 +223,35 @@ const committing = ref(false)
 const reverting = ref(false)
 const resuming = ref(false)
 const deletingDraft = ref(false)
+const renamingDraft = ref(false)
 // 从录制页带 ?id= 跳过来时优先选中那一条
 const route = useRoute()
 const router = useRouter()
 const wantedId = ref(typeof route.query.id === 'string' ? `generation:${route.query.id}` : '')
 
+// 停留的 Tab 记在 localStorage：常来「录制记录」的人不必每次都点一下。
+// 地址上的 ?tab= 优先级更高，方便从别处直接落到某一类。
+const TAB_KEY = 'ac-records-tab'
+const savedTab = (() => {
+  const fromQuery = typeof route.query.tab === 'string' ? route.query.tab : ''
+  if (fromQuery === 'drafts' || fromQuery === 'generations') return fromQuery
+  try {
+    const stored = localStorage.getItem(TAB_KEY)
+    if (stored === 'drafts' || stored === 'generations') return stored
+  } catch {
+    // 隐私模式禁读：按默认走
+  }
+  return ''
+})()
+// 用户显式选过（或地址里带过）就不再自动跳：否则空 Tab 会被反复弹走。
+const tabTouched = ref(!!savedTab || !!wantedId.value)
+const activeTab = ref(wantedId.value ? 'generations' : (savedTab || 'drafts'))
+const visibleRows = computed(() => (activeTab.value === 'drafts' ? draftRows.value : genRows.value))
+
 // 未提交只算生成记录：录制存档还没有文件，谈不上提交。
-const pendingCount = computed(() => records.value.filter(item => item.kind !== 'draft' && item.status === 'generated').length)
+const pendingCount = computed(() => genRows.value.filter(item => item.status === 'generated').length)
+const byUpdated = (a, b) => String(b.updated_at || b.created_at || '')
+  .localeCompare(String(a.updated_at || a.created_at || ''))
 
 onMounted(load)
 // 这一页在 keep-alive 里：从录制页存档后返回，手里还是离开时那份列表和详情。
@@ -222,24 +265,55 @@ onActivated(() => {
   load(true)
 })
 
+// 录制页生成完点「查看生成记录」时，页面已经在 keep-alive 里，组件不会重建；
+// 只靠初始化时读一次 query 会停在上一份详情上。这里跟着 id 再落一次。
+watch(() => route.query.id, (id) => {
+  if (typeof id !== 'string' || !id) return
+  wantedId.value = `generation:${id}`
+  activeTab.value = 'generations'
+  tabTouched.value = true
+  load(true)
+})
+
+function switchTab(tab) {
+  if (tab !== 'drafts' && tab !== 'generations') return
+  activeTab.value = tab
+  tabTouched.value = true
+  try {
+    localStorage.setItem(TAB_KEY, tab)
+  } catch {
+    // 存不了只影响下次默认落点，不影响这次切换
+  }
+  const rows = visibleRows.value
+  // 另一类里没有当前这条：换 Tab 就跟着换详情，别让右边继续显示上一类的东西。
+  if (selected.value && rows.some(item => item.key === selected.value.key)) return
+  selected.value = null
+  if (rows.length) openRecord(rows[0])
+}
+
 async function load(force = false) {
   loading.value = true
   try {
-    // 两个来源合成一个列表：录制存档（没录完的）和生成记录（已写文件的）。
-    // 排序按最后一次动过的时间：刚存过的存档应该排在最上面。
-    const [gens, draftRows] = await Promise.all([
+    const [gens, draftRes] = await Promise.all([
       api.listRecordingGenerations(),
       api.listRecordingDrafts()
     ])
-    const merged = [
-      ...(gens.data.generations || []).map(row => ({ ...row, kind: 'generation', key: `generation:${row.id}` })),
-      ...(draftRows.data.drafts || []).map(row => ({ ...row, kind: 'draft', key: `draft:${row.id}` }))
-    ].sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')))
-    records.value = merged
+    genRows.value = (gens.data.generations || [])
+      .map(row => ({ ...row, kind: 'generation', key: `generation:${row.id}` }))
+      .sort(byUpdated)
+    draftRows.value = (draftRes.data.drafts || [])
+      .map(row => ({ ...row, kind: 'draft', key: `draft:${row.id}` }))
+      .sort(byUpdated)
+    // 第一次进来、也没指定 Tab：一条录制都没有就直接落到生成记录，
+    // 否则用户看到的是一个空列表加一句「还没有录制记录」。
+    if (!tabTouched.value && activeTab.value === 'drafts' && !draftRows.value.length) {
+      activeTab.value = 'generations'
+    }
     // 优先留住你正在看的那条：列表会重排，key 不会。只有它被删掉了才退回第一条，
     // 空列表才给空态——避免右半屏永远是「选择一条记录」。
-    const kept = selected.value && merged.find(item => item.key === selected.value.key)
-    const target = kept || merged.find(item => item.key === wantedId.value) || merged[0]
+    const rows = visibleRows.value
+    const kept = selected.value && rows.find(item => item.key === selected.value.key)
+    const target = kept || rows.find(item => item.key === wantedId.value) || rows[0]
     if (!target) {
       selected.value = null
       return
@@ -302,6 +376,43 @@ async function resumeDraft() {
     }
   } finally {
     resuming.value = false
+  }
+}
+
+// 重命名只改名字：步骤、定位、框架都不动，所以走 PATCH 而不是重新存一份。
+// 名字也是生成时的用例名称——保存弹窗和这里是同一个字段，改哪边都算数。
+async function renameDraft() {
+  const draft = selected.value
+  if (!draft || draft.kind !== 'draft') return
+  let name
+  try {
+    const { value } = await ElMessageBox.prompt(
+      '给这份录制起个名字；生成脚本时也用它作用例名称。',
+      '重命名录制',
+      {
+        inputValue: draft.title || '',
+        inputPlaceholder: '例如：终端资产导入导出',
+        inputValidator: v => (String(v || '').trim() ? true : '名字不能为空'),
+        confirmButtonText: '保存',
+        cancelButtonText: '取消'
+      }
+    )
+    name = String(value || '').trim()
+  } catch {
+    return
+  }
+  renamingDraft.value = true
+  try {
+    const { data } = await api.renameRecordingDraft(draft.id, name)
+    // PATCH 只回存档元信息，不带 steps：合并而不是整体替换，否则右半屏的步骤清单会空掉。
+    selected.value = { ...selected.value, ...data.draft, kind: 'draft', key: `draft:${data.draft.id}` }
+    const row = draftRows.value.find(item => item.id === data.draft.id)
+    if (row) row.title = data.draft.title
+    ElMessage.success('已重命名')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    renamingDraft.value = false
   }
 }
 
@@ -435,6 +546,37 @@ function errorText(error) {
 /* 一屏两栏：左记录（320）右详情。高度锁在视口内，列表和预览各自滚，
    提交盒固定在右下角 —— 文件很长时也不用滚到底才能提交。 */
 .rec-page { height: calc(100dvh - 132px); }
+
+/* ---------- 两类记录的分栏 ----------
+   录制记录和生成记录不是一回事：前者是还没落文件的原始步骤，后者是已经写进仓库的结果。
+   用一条下划线 Tab 分开，页面骨架（左列表 + 右详情）保持不动。 */
+.rec-tabs {
+  flex: none;
+  display: flex;
+  gap: 20px;
+  margin: -4px 0 12px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.rec-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px 8px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  background: none;
+  font: inherit;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .14s ease, border-color .14s ease;
+}
+.rec-tab:hover { color: var(--ink-2); }
+.rec-tab.is-on { color: var(--accent); border-bottom-color: var(--accent); font-weight: 500; }
+.rec-tab-count { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+.rec-tab.is-on .rec-tab-count { color: inherit; opacity: .72; }
+
 .head-link {
   border: 0;
   background: none;

@@ -216,7 +216,7 @@ class ManualInsertAnchorTest(_Base):
     """工具栏加的滑块/验证码：不带 after_no 时也要落到锚点上，别永远堆在末尾。
 
     这两类步骤在列表行里本来没有「+」，只能从工具栏加；工具栏不知道落点，
-    所以只能靠会话里的锚点（「从这一步之后继续录制」/ 回放失败处）兜底。
+    所以只能靠会话里的锚点兜底。锚点只由用户显式设置。
     """
 
     def test_slider_follows_the_recording_anchor(self):
@@ -263,6 +263,95 @@ class ManualInsertAnchorTest(_Base):
         self.assertEqual(session._steps[0]['type'], 'slider')
         self.assertEqual([s['no'] for s in session._steps], [1, 2, 3])
         self.assertEqual([s['type'] for s in session._steps], ['slider', 'click', 'click'])
+
+
+class ToolbarInsertAnchorTest(_Base):
+    """工具栏的一键插入（刷新 / 关闭 / 断言 / 提取 / 动作调用 / 两值比较）。
+
+    这些入口以前只有一部分读锚点，刷新和关闭会直接追加到末尾：用户明明选了
+    「从第 74 步之后继续录制」，点一下刷新，新步骤却掉到第 76 步。落点必须和
+    录制的步骤完全一致，否则「锚点」在界面上就是一句空话。
+    """
+
+    def test_close_follows_the_recording_anchor(self):
+        session = self.fill_session()
+        session.set_insert_after(2)
+        session.add_close_step()
+        self.assertEqual([s['type'] for s in session._steps],
+                         ['click', 'click', 'close', 'click'])
+        # 锚点前移到刚插的这一步，接下来录的才不会跑到它前面去。
+        self.assertEqual(session.insert_after, 3)
+
+    def test_reload_follows_the_recording_anchor(self):
+        session = self.fill_session()
+        session.set_insert_after(1)
+        session._add_reload()
+        self.assertEqual([s['type'] for s in session._steps],
+                         ['click', 'reload', 'click', 'click'])
+        self.assertEqual(session.insert_after, 2)
+
+    def test_intent_follows_the_recording_anchor(self):
+        session = self.fill_session()
+        session.set_insert_after(3)
+        session.add_intent_step({'type': 'sleep', 'value': 2})
+        self.assertEqual([s['type'] for s in session._steps],
+                         ['click', 'click', 'click', 'sleep'])
+        self.assertEqual(session.insert_after, 4)
+
+    def test_capture_follows_the_recording_anchor(self):
+        pick = {'target': _target('保存'), '_frame': None, 'page_index': 0, 'seq': 1}
+        session = self.session([self.step(no=1), self.step(no=2, text='保存')], picks=[pick])
+        session.set_insert_after(1)
+        session.add_capture_step({'target_alias': '保存', 'var': 'n1'})
+        self.assertEqual([s['type'] for s in session._steps],
+                         ['click', 'capture', 'click'])
+        self.assertEqual(session.insert_after, 2)
+
+    def test_call_follows_the_recording_anchor(self):
+        session = self.fill_session()
+        session._actions = {'a1': {'id': 'a1', 'name': '登录', 'desc': '',
+                                   'params': [], 'steps': []}}
+        session.set_insert_after(1)
+        session.insert_call('a1')
+        self.assertEqual([s['type'] for s in session._steps],
+                         ['click', 'call', 'click', 'click'])
+        self.assertEqual(session.insert_after, 2)
+
+    def test_compare_block_lands_after_the_anchor(self):
+        block = [ir.make_step('capture', no=0,
+                              capture={'mode': 'number', 'nth': 1, 'var': 'cmp_1'}),
+                 ir.make_step('capture', no=0,
+                              capture={'mode': 'number', 'nth': 1, 'var': 'cmp_2'}),
+                 ir.make_step('assert', no=0)]
+        session = self.fill_session()
+        session.set_insert_after(2)
+        session._insert_block(block, None)
+        session._renumber()
+        self.assertEqual([s['type'] for s in session._steps],
+                         ['click', 'click', 'capture', 'capture', 'assert', 'click'])
+        # 整块插完，锚点落在块尾。
+        self.assertEqual(session.insert_after, 5)
+
+    def test_block_zero_inserts_at_the_head(self):
+        block = [ir.make_step('capture', no=0), ir.make_step('assert', no=0)]
+        session = self.fill_session()
+        session._insert_block(block, 0)
+        session._renumber()
+        self.assertEqual([s['type'] for s in session._steps][:2], ['capture', 'assert'])
+        self.assertEqual(session._steps[2]['no'], 3)
+
+    def test_replay_failure_does_not_take_over_the_anchor(self):
+        """失败步不是用户选的续录位置：它不能把用户设的第 1 步悄悄换掉。"""
+        import time
+        session = self.session([self.step(no=1), self.step(no=2, text='保存'),
+                                self.step(no=3, text='关闭')])
+        session.set_insert_after(1)
+        st = {'steps': [{'type': 'click'}, {'type': 'click'}, {'type': 'click'}],
+              'index': 1, 'current': 2, 'status': 'running', 'started_at': time.time()}
+        session._replay = st
+        session._replay_fail(st, RecordingError('定位不到'))
+        self.assertEqual(session.insert_after, 1)
+        self.assertTrue(session._steps[1].get('replay_error'))
 
 
 if __name__ == '__main__':

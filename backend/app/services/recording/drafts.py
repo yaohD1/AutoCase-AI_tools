@@ -134,6 +134,23 @@ def get(draft_id):
     return db.session.get(RecordingDraft, draft_id)
 
 
+def rename(draft, title):
+    """只改录制名称，不动步骤。
+
+    名字是列表里唯一的辨认依据，空名字会让它重新掉回「未命名录制」，
+    所以这里不接受空串；超长直接拒绝而不是悄悄截断——用户看到的名字
+    应该就是他输入的那个。
+    """
+    name = _clean(title)
+    if not name:
+        raise ValueError('录制名称不能为空')
+    if len(name) > MAX_TITLE:
+        raise ValueError('录制名称最长 %d 个字' % MAX_TITLE)
+    draft.title = name
+    db.session.commit()
+    return draft
+
+
 def delete(draft):
     db.session.delete(draft)
     db.session.commit()

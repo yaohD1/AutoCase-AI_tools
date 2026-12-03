@@ -382,6 +382,42 @@ class DraftRouteTest(unittest.TestCase):
         res = self.client.post('/api/automation/recording/drafts/nope/resume')
         self.assertEqual(res.status_code, 404)
 
+    def _saved_draft_id(self, title='登录流程'):
+        with self.app.app_context():
+            draft = drafts.save(FakeSession(), {'title': title, 'workspace': 'proj',
+                                                'framework': 'playwright-ts'})
+            return draft.id
+
+    def test_rename_draft(self):
+        """改名只动名字：列表里认错名字时不用重存一份，步骤一步都不能少。"""
+        draft_id = self._saved_draft_id()
+        res = self.client.patch('/api/automation/recording/drafts/%s' % draft_id,
+                                json={'title': '  终端资产导入导出  '})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json()['draft']['title'], '终端资产导入导出')
+        with self.app.app_context():
+            draft = drafts.get(draft_id)
+            self.assertEqual(draft.title, '终端资产导入导出')
+            self.assertEqual(len(draft.steps()), 1)
+
+    def test_rename_rejects_blank_name(self):
+        draft_id = self._saved_draft_id()
+        for bad in ('', '   ', None, 123):
+            res = self.client.patch('/api/automation/recording/drafts/%s' % draft_id,
+                                    json={'title': bad})
+            self.assertEqual(res.status_code, 400)
+
+    def test_rename_rejects_overlong_name(self):
+        draft_id = self._saved_draft_id()
+        res = self.client.patch('/api/automation/recording/drafts/%s' % draft_id,
+                                json={'title': 'x' * 201})
+        self.assertEqual(res.status_code, 400)
+
+    def test_rename_missing_draft(self):
+        res = self.client.patch('/api/automation/recording/drafts/nope',
+                                json={'title': '随便'})
+        self.assertEqual(res.status_code, 404)
+
 
 if __name__ == '__main__':
     unittest.main()

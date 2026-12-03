@@ -1748,6 +1748,7 @@ class RecordingSession(object):
     def insert_call(self, action_id, args=None, after_no=None):
         """插入一次调用。args 缺的键用「第一次调用时的值」补齐，省得每次重填。"""
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
             action = self._actions.get(action_id)
             if action is None:
                 raise RecordingError('动作不存在，可能已被删除')
@@ -2337,6 +2338,7 @@ class RecordingSession(object):
         if not 1 <= nth <= ir.MAX_CAPTURE_INDEX:
             raise RecordingError('取第几个数字需在 1 ~ %d 之间' % ir.MAX_CAPTURE_INDEX)
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
             target = self._find_target(alias)
             if target is None:
                 raise RecordingError('没有名为 %r 的元素' % alias)
@@ -2381,6 +2383,7 @@ class RecordingSession(object):
             if len(value) > MAX_VALUE_LENGTH:
                 raise RecordingError('输入内容最长 %d 个字符' % MAX_VALUE_LENGTH)
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
             target, _, page_index = self._target_for_reuse(alias)
             if target is None:
                 raise RecordingError('没有名为 %r 的元素，请先在浏览器里拾取' % alias)
@@ -2419,6 +2422,7 @@ class RecordingSession(object):
         sides = [self._compare_side(config.get('left'), '左边'),
                  self._compare_side(config.get('right'), '右边')]
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
             used = self._var_names()
             for side in sides:
                 if not side.get('target_alias'):
@@ -2513,14 +2517,26 @@ class RecordingSession(object):
 
         不能复用 _insert_step 循环插：那样每插一条都要重算一次位置，遇到
         「点击 → 新标签页」的挪位规则时会把自己挤散。取值必须排在比较前面。
+
+        和单步插入一样：没给落点就跟着补录锚点，插在锚点后面时锚点前移到块尾。
         """
+        anchor = getattr(self, '_insert_after', None)
+        if after_no is None and anchor is not None and self._identity_index(anchor) is not None:
+            after_no = anchor.get('no')
         if after_no is None:
             self._steps.extend(block)
             return
-        idx = self._index_of(after_no) + 1
+        if int(after_no) == 0:
+            self._steps[0:0] = block
+            return
+        idx = self._index_of(after_no)
+        at_anchor = anchor is not None and self._steps[idx] is anchor
+        idx += 1
         if idx < len(self._steps) and self._steps[idx]['type'] == 'new_page':
             idx += 1
         self._steps[idx:idx] = block
+        if at_anchor and block:
+            self._insert_after = block[-1]
 
     def add_intent_step(self, intent, text=None, after_no=None):
         """插入断言 / 等待 / 睡眠。intent 必须已由 intent.validate 校验过。
@@ -2530,6 +2546,7 @@ class RecordingSession(object):
         """
         step_type = ir.step_type_for_intent(intent['type'], intent)
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
             target = None
             if intent.get('target'):
                 target = self._find_target(intent['target'])
@@ -2546,11 +2563,20 @@ class RecordingSession(object):
         return self.snapshot()
 
     def _insert_step(self, step, after_no):
-        """插到 after_no 之后（None 表示追加到末尾）。调用方需持有 self._lock。
+        """插到 after_no 之后（None 表示跟着补录锚点，没有锚点才追加到末尾）。
+        调用方需持有 self._lock。
 
         `0` 是特殊值：插到最前面。列表里没有「第 0 步」，但「补在第 1 步之前」
         需要一个落点——回放从第 1 步就挂了的时候，补的那一步只能在它前面。
+
+        手动插入一律吃锚点，和录制的步骤走同一个落点：不然「从第 74 步继续录制」
+        之后点工具栏的刷新，新步骤会掉到末尾（第 76 步），和用户看到的锚点对不上。
+        插在锚点后面时锚点前移到新步骤——否则接下来录的那一步会插到这一步**前面**，
+        刚插的刷新就跑到后面去了。
         """
+        anchor = getattr(self, '_insert_after', None)
+        if after_no is None and anchor is not None and self._identity_index(anchor) is not None:
+            after_no = anchor.get('no')
         if after_no is None:
             self._steps.append(step)
             return
@@ -2558,18 +2584,23 @@ class RecordingSession(object):
             self._steps.insert(0, step)
             return
         idx = self._index_of(after_no)
+        at_anchor = anchor is not None and self._steps[idx] is anchor
         # 不能插进「点击 → 标签页切换」之间，否则那一步的绑定就断了。
         if idx + 1 < len(self._steps) and self._steps[idx + 1]['type'] == 'new_page':
             idx += 1
         self._steps.insert(idx + 1, step)
+        if at_anchor:
+            self._insert_after = step
 
     def _after_no_for_manual(self, after_no):
-        """手动插入的落点：显式给了就用，否则跟着「补录锚点」，都没有就追加到末尾。
+        """手动插入的落点：显式给了就用，否则跟着「就地续录锚点」，都没有就追加到末尾。
 
-        为什么需要这条兜底：滑块、验证码、导入、下载在列表行里没有「+」，
-        只能从工具栏加，而工具栏不知道用户想插在哪儿——不带锚点就永远落在末尾，
-        用户只能加完再往上拖。有了这条，「从这一步之后继续录制」和「回放失败停在哪」
-        这两个已经存在的锚点能顺手把手动加的一步也带过去。
+        为什么需要这条兜底：刷新、关闭、滑块、验证码、导入、下载、动作调用在工具栏
+        加的时候不知道用户想插在哪儿——不读锚点就永远落在末尾，用户只能加完再往上拖。
+        锚点只由用户显式设置（回放失败不再自动接管），所以这里读到的一定是他自己选的。
+
+        解析出来的落点还要传给 _page_index_near：新步骤属于哪个标签页得看锚点，
+        不能按「当前页」猜，多标签页录制时那样会把步骤挂到错的页上。
         """
         if after_no is not None:
             return after_no
@@ -2676,6 +2707,7 @@ class RecordingSession(object):
         和停止后都只改列表，没有命令通道。
         """
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
             step = ir.make_step('close', no=0, source='manual',
                                 page_index=self._page_index_near(after_no))
             self._insert_step(step, after_no)
@@ -2930,8 +2962,14 @@ class RecordingSession(object):
     def _add_reload(self, after_no=None):
         page = self._current_page()
         with self._lock:
+            after_no = self._after_no_for_manual(after_no)
+            # 刷的是「你现在看的这页」，但步骤要记在落点那一步的页上：
+            # 在别的标签页的锚点后面插入时，两者本来就可以不是同一页。
+            page_index = self._page_index(page) if page is not None else 0
+            if after_no is not None:
+                page_index = self._page_index_near(after_no)
             step = ir.make_step('reload', no=0, source='manual',
-                                page_index=self._page_index(page) if page is not None else 0)
+                                page_index=page_index)
             self._insert_step(step, after_no)
             self._renumber()
         # 只有录制中才真的刷：停止后插这一步只是编辑列表，没有「当前状态」需要对齐。
@@ -3401,8 +3439,9 @@ class RecordingSession(object):
                     'message': message[:400],
                     'at': time.strftime('%Y-%m-%d %H:%M:%S'),
                 }
-            # 锚点落到失败步：用户接下来拾取到的东西应该插在它后面，而不是列表末尾。
-            self._insert_after = origin
+            # 锚点不在这里动：失败步只是「刚才跑到哪儿」，不是用户选的续录位置。
+            # 以前自动把锚点切到失败步，用户明明选了第 74 步，插一步却落到 75 之后，
+            # 界面上还看不出是谁改的。要在这里继续录，点红卡上的「从这里继续录制」。
         self._touch()
 
     @staticmethod

@@ -90,6 +90,7 @@ def start_recording():
     # 前端在「已经有步骤」时会先问一句：继续就带 keep_steps，覆盖重来就不带。
     restore = None
     restore_groups = None
+    restore_anchor = None
     if body.get('keep_steps'):
         current = RecordingSession.current()
         if current is not None and current.status not in ('starting', 'recording'):
@@ -97,6 +98,9 @@ def start_recording():
             # 组名单独存在会话的 _groups 里，步骤上只有一个 gid。
             # 不一起带过去的话，续录进来每一段都查不到名字，一律显示成「分组」。
             restore_groups = current.groups_snapshot()
+            # 「从第 N 步之后继续录制」这个锚点是会话里的对象，新会话重建步骤后就丢了。
+            # 续录本身就是为了接着那个位置录，不把它带过去，用户会看到锚点凭空消失。
+            restore_anchor = getattr(current, 'insert_after', None)
     # 统一并排：iframe 嵌入已下线，不再探测目标站能不能嵌。
     # 「能嵌的站」和「不能嵌的站」不该有两种录法；被测页面永远是独立顶层窗口，
     # 可以最大化、拖到副屏，DevTools / 弹窗 / 上传也都按正常页面走。
@@ -130,6 +134,13 @@ def start_recording():
         return _error(str(exc), 409)
     except RecordingError as exc:
         return _error('无法启动录制：%s' % exc, 500)
+    # 续录带过来的锚点：步骤编号在恢复时保持不变，直接按编号重新指回去。
+    # 指不上（这一步没恢复出来）就安静地回到末尾，不能为一条提示把录制卡住。
+    if restore_anchor:
+        try:
+            session.set_insert_after(restore_anchor)
+        except RecordingError:
+            pass
     # 新录制 = 新的生成任务：上一条的「已写入 / 失败」不该出现在这一条里。
     progress.PROGRESS.reset()
     # 上一条录制的生成会话也不能继承：规划上下文只对当次录制有效。
@@ -1698,6 +1709,23 @@ def get_recording_draft(draft_id):
     if draft is None:
         return _error('没有这条录制存档', 404)
     return jsonify(draft.to_dict(with_steps=True)), 200
+
+
+@recording_bp.route('/automation/recording/drafts/<draft_id>', methods=['PATCH'])
+def rename_recording_draft(draft_id):
+    """只改录制名称：列表里认错名字时不用重存一份，也不会动已经录好的步骤。"""
+    draft = drafts.get(draft_id)
+    if draft is None:
+        return _error('没有这条录制存档', 404)
+    body = request.get_json(silent=True) or {}
+    title = body.get('title')
+    if not isinstance(title, str):
+        return _error('录制名称必须是字符串', 400)
+    try:
+        drafts.rename(draft, title)
+    except ValueError as exc:
+        return _error(str(exc), 400)
+    return jsonify({'draft': draft.to_dict()}), 200
 
 
 @recording_bp.route('/automation/recording/drafts/<draft_id>', methods=['DELETE'])

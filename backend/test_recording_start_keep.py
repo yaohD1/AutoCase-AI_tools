@@ -32,15 +32,22 @@ STEP = {
 
 
 class FakeStarted(object):
+    def __init__(self):
+        self.anchor = None
+
     def snapshot(self):
         return {'id': 's1', 'status': 'recording', 'steps': []}
+
+    def set_insert_after(self, no=None):
+        self.anchor = no
 
 
 class FakeSession(object):
     status = 'stopped'
 
-    def __init__(self, status='stopped'):
+    def __init__(self, status='stopped', anchor=None):
         self.status = status
+        self.insert_after = anchor
 
     def ir(self):
         return [copy.deepcopy(STEP)]
@@ -79,10 +86,12 @@ class StartKeepStepsTest(unittest.TestCase):
     def _start(self, payload, current):
         RecordingSession._current = current
         started = {}
+        self.started_session = None
 
         def fake_start(base_url, **kwargs):
             started.update(kwargs)
-            return FakeStarted()
+            self.started_session = FakeStarted()
+            return self.started_session
 
         with mock.patch.object(RecordingSession, 'start_new', side_effect=fake_start), \
                 mock.patch('app.routes.recording._prime_project_memory'):
@@ -124,6 +133,22 @@ class StartKeepStepsTest(unittest.TestCase):
         res, started = self._start({'base_url': 'http://x/login', 'keep_steps': True}, None)
         self.assertEqual(res.status_code, 201)
         self.assertIsNone(started.get('restore_steps'))
+
+    def test_keep_steps_carries_the_insert_anchor(self):
+        """「从第 N 步之后继续录制」的锚点也要跟着进新会话。
+
+        锚点是会话里的一个对象，续录会重建步骤；不带过去的话，用户点「继续录制」
+        回来会发现锚点凭空没了，接下来的一切又落回末尾。
+        """
+        res, started = self._start({'base_url': 'http://x/login', 'keep_steps': True},
+                                   FakeSession(anchor=1))
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(self.started_session.anchor, 1)
+
+    def test_without_keep_steps_does_not_carry_the_anchor(self):
+        res, _started = self._start({'base_url': 'http://x/login'}, FakeSession(anchor=1))
+        self.assertEqual(res.status_code, 201)
+        self.assertIsNone(self.started_session.anchor)
 
 
 if __name__ == '__main__':
