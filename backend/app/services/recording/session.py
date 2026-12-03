@@ -785,6 +785,43 @@ class RecordingSession(object):
         return session
 
     @classmethod
+    def restore_only(cls, base_url='', workspace=None, framework=None,
+                     restore_steps=None, draft_id=None,
+                     restore_teardown=None, restore_actions=None, restore_groups=None):
+        """只把存档的步骤装进会话，**不启动浏览器**，直接停在 stopped。
+
+        用途是「只想重新生成一次任务书」：从记录页点一下，步骤就出现在录制页，
+        不用为了看一眼步骤把浏览器打开再关掉。语义上等同「录完已经停止」的会话：
+        生成、改步骤、删除、排序都能用；回放、拾取、继续录这类要碰浏览器的操作
+        会立刻得到「录制已结束」，和停止后的行为一致（`_call` 先看 `_closed`，
+        不会去等一个根本不存在的线程）。
+
+        不传 driver / headless：没有浏览器可开，这些参数没有意义。
+        """
+        with cls._current_lock:
+            current = cls._current
+            if current is not None and current.status in ('starting', 'recording'):
+                raise RecordingBusy('已有正在进行的录制，请先停止或取消')
+        # 上一轮的浏览器（嵌入模式停止后可能还开着）先收掉，和 start_new 一致。
+        if current is not None:
+            current.dispose()
+        session = cls(base_url or '', headless=True, driver=None,
+                      panel_url=None, hud_panel=False, embed_url=None,
+                      # 不启常驻解析进程：它只在录制时有用，这里凭空起一个只会白占内存。
+                      ask_daemon=False,
+                      workspace=workspace, framework=framework,
+                      restore_steps=restore_steps, draft_id=draft_id,
+                      restore_teardown=restore_teardown,
+                      restore_actions=restore_actions, restore_groups=restore_groups)
+        # 线程不启动，但 _thread 对象要留着：_call 用 is_alive() 判断，未启动就是 False。
+        session.status = 'stopped'
+        session._closed = True
+        session._ready.set()
+        with cls._current_lock:
+            cls._current = session
+        return session
+
+    @classmethod
     def current(cls):
         return cls._current
 

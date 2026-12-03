@@ -1804,6 +1804,44 @@ def resume_recording_draft(draft_id):
     return jsonify(data), 201
 
 
+@recording_bp.route('/automation/recording/drafts/<draft_id>/load', methods=['POST'])
+def load_recording_draft(draft_id):
+    """把存档装进会话，但不开浏览器：只想重新生成一次任务书时走这条。
+
+    和 /resume 的差别只有一个：不启动浏览器、不进入录制状态。步骤原样恢复，
+    会话直接是 stopped，录制页上「生成任务书」立刻可点——不必先打开浏览器、
+    再手动关掉。要接着录仍然走 /resume（那条会重开浏览器并重新登录）。
+    """
+    draft = drafts.get(draft_id)
+    if draft is None:
+        return _error('没有这条录制存档', 404)
+    steps = drafts.steps_of(draft)
+    if not steps:
+        return _error('这条存档里没有步骤，无法生成任务书', 400)
+    try:
+        session = RecordingSession.restore_only(
+            base_url=(draft.base_url or '').strip(),
+            workspace=_recording_workspace({'workspace': draft.workspace or ''}),
+            framework=draft.framework or None,
+            restore_steps=steps,
+            draft_id=draft.id,
+            restore_teardown=drafts.teardown_of(draft),
+            restore_actions=drafts.local_actions_of(draft),
+            restore_groups=drafts.groups_of(draft),
+        )
+    except RecordingBusy as exc:
+        return _error(str(exc), 409)
+    except RecordingError as exc:
+        return _error('无法载入存档：%s' % exc, 500)
+    # 载入存档等于开始新一轮生成：上一轮的进度和写手上下文都不能继承，
+    # 否则任务书会沿用上一份会话的关键字命名，改动看起来像「没生效」。
+    progress.PROGRESS.reset()
+    emit_session.REGISTRY.close_all()
+    data = session.snapshot()
+    data['draft'] = draft.to_dict()
+    return jsonify(data), 201
+
+
 @recording_bp.route('/automation/recording/generations', methods=['GET'])
 def list_recording_generations():
     rows = RecordingGeneration.query.order_by(RecordingGeneration.created_at.desc()).limit(50).all()

@@ -1043,6 +1043,37 @@ def stop(run_id):
     return True
 
 
+def reconcile_interrupted():
+    """把上一次进程留下的 running 记录收尾，返回处理条数。
+
+    运行线程活在当前进程里，进程一重启就没了，但数据库里的 running 会永远停在
+    「执行中」：界面按 status 轮询，永远等不到结束；点「停止」也杀不到东西
+    （`_ACTIVE` 里没有这条 handle），于是这条记录谁也关不掉。
+    启动时统一标成 error 并写清原因，用户才知道「这次没有结果，重跑一次」。
+
+    只处理确实没有线程在跑的：同一进程里被重复调用（测试、热重载）时，
+    正在执行的 run 还在 `_ACTIVE` 里，必须跳过。
+    """
+    running = TestRun.query.filter_by(status='running').all()
+    if not running:
+        return 0
+    now = datetime.utcnow()
+    handled = 0
+    for run in running:
+        with _ACTIVE_LOCK:
+            if run.id in _ACTIVE:
+                continue
+        run.status = 'error'
+        run.error = run.error or '服务重启，这次运行被中断，没有结果；请重新执行'
+        run.finished_at = run.finished_at or now
+        # 不补 duration：进程早就不在了，按「现在 - 开始」算会显示成「跑了 26 分钟」，
+        # 比留空更误导。界面看到 0 显示「—」，配合 error 文案已经说清是中断。
+        handled += 1
+    if handled:
+        db.session.commit()
+    return handled
+
+
 def _execute(app, run_id, handle, cases):
     with app.app_context():
         run = db.session.get(TestRun, run_id)

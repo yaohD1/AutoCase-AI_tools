@@ -63,32 +63,55 @@
 
       <!-- 右：详情。头部固定，中间预览自己滚，提交盒钉在底部 -->
       <div v-if="selected" class="rec-detail">
+        <!-- 头部两行：第一行「标题 + 动作」共用一条 32 高的行、垂直居中，
+             路径整行退到下面。以前把路径塞在标题块里，32 高的按钮就跨在
+             标题和路径两行之间，看着永远是歪的。 -->
         <div class="rec-detail-head">
-          <div class="rec-detail-main">
+          <div class="rec-detail-row">
             <div class="rec-title">{{ selected.kind === 'draft' ? (selected.title || '未命名录制') : baseName(selected.target_path) }}</div>
-            <div class="rec-path is-full" :title="selected.kind === 'draft' ? selected.base_url : selected.target_path">
-              {{ selected.kind === 'draft' ? selected.base_url : dirName(selected.target_path) }}
+            <!-- 这一排动作统一成「同高同圆角」：状态片 20、按钮 32、间距 8。
+                 以前「重命名 / 删除 / 撤销写入」是裸文字，和两边 32 高的按钮对不齐，
+                 一排控件高低错开看着就散；现在它们也是 button（文字形态），只是不加框。 -->
+            <div class="rec-detail-actions">
+              <template v-if="selected.kind === 'draft'">
+                <span class="chip is-warn">录制存档</span>
+                <!-- 只载入步骤、不开浏览器：最常见的诉求是「重新生成一次任务书」，
+                     为这个把浏览器开出来再关掉没有意义。要接着录还是走右边那颗。 -->
+                <el-button :loading="loadingDraft" :disabled="!selected.step_count" @click="loadDraft">
+                  去生成任务书
+                </el-button>
+                <el-button text :disabled="renamingDraft" @click="renameDraft">重命名</el-button>
+                <el-button type="danger" text :disabled="deletingDraft" @click="deleteDraft">删除</el-button>
+                <el-button type="primary" :loading="resuming" :disabled="!selected.step_count" @click="resumeDraft">
+                  继续录制
+                </el-button>
+              </template>
+              <template v-else>
+                <span :class="['chip', recordStatusTone(selected.status)]">{{ recordStatusLabel(selected.status) }}</span>
+                <!-- 和任务书里那颗「去执行」同一条路：带上工作区 + 文件跳到执行页，
+                     由执行页定位并勾选这个文件。不在这里直接开跑，登录态还得人看一眼。 -->
+                <el-button
+                  v-if="selected.status !== 'reverted' && selected.file_exists !== false"
+                  type="primary"
+                  @click="runSelected"
+                >
+                  <svg class="rec-run-icon" width="10" height="11" viewBox="0 0 10 11" aria-hidden="true">
+                    <path d="M1 0.9L9 5.5L1 10.1Z" fill="currentColor" />
+                  </svg>
+                  去执行
+                </el-button>
+                <el-button
+                  v-if="selected.status === 'generated' || selected.status === 'committed'"
+                  type="danger"
+                  text
+                  :disabled="reverting"
+                  @click="revertSelected"
+                >{{ selected.status === 'generated' ? '撤销写入' : '回滚提交' }}</el-button>
+              </template>
             </div>
           </div>
-          <div class="rec-detail-actions">
-            <template v-if="selected.kind === 'draft'">
-              <span class="chip is-warn">录制存档</span>
-              <button type="button" class="list-act" :disabled="renamingDraft" @click="renameDraft">重命名</button>
-              <button type="button" class="list-act is-danger" :disabled="deletingDraft" @click="deleteDraft">删除</button>
-              <el-button type="primary" size="small" :loading="resuming" :disabled="!selected.step_count" @click="resumeDraft">
-                继续录制
-              </el-button>
-            </template>
-            <template v-else>
-              <span :class="['chip', recordStatusTone(selected.status)]">{{ recordStatusLabel(selected.status) }}</span>
-              <button
-                v-if="selected.status === 'generated' || selected.status === 'committed'"
-                type="button"
-                class="list-act is-danger"
-                :disabled="reverting"
-                @click="revertSelected"
-              >{{ selected.status === 'generated' ? '撤销写入' : '回滚提交' }}</button>
-            </template>
+          <div class="rec-path is-full" :title="selected.kind === 'draft' ? selected.base_url : selected.target_path">
+            {{ selected.kind === 'draft' ? selected.base_url : dirName(selected.target_path) }}
           </div>
         </div>
 
@@ -113,7 +136,8 @@
           <!-- 草稿：只渲染步骤清单。没有文件可预览、没有提交可做，把生成记录那套搬过来只会误导。 -->
           <template v-if="selected.kind === 'draft'">
             <div class="rec-note">
-              这是一次保存下来的录制。点「继续录制」会重新打开浏览器并恢复这些步骤，需要重新登录一次（存档不保存登录态）。
+              这是一次保存下来的录制。只想重出一次任务书就点「去生成任务书」——只载入步骤，不开浏览器；
+              要接着往下录点「继续录制」，它会重新打开浏览器，需要重新登录一次（存档不保存登录态）。
             </div>
             <div v-if="(selected.steps || []).length" class="rec-block">
               <div class="rec-label">已保存的步骤</div>
@@ -222,6 +246,8 @@ const commitMessage = ref('')
 const committing = ref(false)
 const reverting = ref(false)
 const resuming = ref(false)
+// 只载入步骤（不开浏览器）：按钮转圈用，和「继续录制」分开，两边可以独立点。
+const loadingDraft = ref(false)
 const deletingDraft = ref(false)
 const renamingDraft = ref(false)
 // 从录制页带 ?id= 跳过来时优先选中那一条
@@ -350,6 +376,28 @@ async function openRecord(item) {
   }
 }
 
+// 只载入步骤：不开浏览器、不进录制，直接把这批步骤装进会话，跳到录制页点「生成任务书」。
+// 和「继续录制」的区别就是「不碰浏览器」，所以也不需要确认弹窗——没有副作用。
+async function loadDraft() {
+  const draft = selected.value
+  if (!draft || draft.kind !== 'draft' || loadingDraft.value) return
+  loadingDraft.value = true
+  try {
+    await api.loadRecordingDraft(draft.id)
+    // 带上 draft id：录制页据此把工作区 / 框架 / 目标文件 / 模型一起预填，
+    // 否则步骤是新的、配置还是上次留下的，生成出来会落到别的仓库。
+    router.push({ path: '/recording', query: { draft: draft.id } })
+  } catch (error) {
+    if (error && error.response && error.response.status === 409) {
+      ElMessage.warning('已有正在进行的录制，请先停止再载入')
+    } else {
+      ElMessage.error(errorText(error))
+    }
+  } finally {
+    loadingDraft.value = false
+  }
+}
+
 // 继续录制：按存档重开一次录制，浏览器从起始地址打开、步骤原样恢复。
 // 存档不带登录态，这里要提前说清楚，否则用户会以为打开就是登录后的页面。
 async function resumeDraft() {
@@ -438,6 +486,18 @@ async function deleteDraft() {
   } finally {
     deletingDraft.value = false
   }
+}
+
+// 去执行：和录制页生成完的「去执行」完全同一条路——只跳执行页，带上工作区和文件，
+// 执行页负责定位、勾选这个文件，再由人点「执行所选用例」。
+// 不在这里直接调用执行接口：RF 用不了录制侧的登录态，脚本开头有没有登录要先看一眼。
+function runSelected() {
+  const record = selected.value
+  if (!record || record.kind !== 'generation' || !record.workspace || !record.target_path) return
+  router.push({
+    path: '/recording/runs',
+    query: { workspace: record.workspace, file: record.target_path, from: 'generate' }
+  })
 }
 
 async function copyContent() {
@@ -698,12 +758,20 @@ function errorText(error) {
 .rec-detail-head {
   flex: none;
   display: flex;
-  align-items: flex-start;
+  flex-direction: column;
+  gap: 6px;
+}
+/* 标题与动作同一行：min-height 对齐 32 高的按钮，两边垂直居中共用一条中线 */
+.rec-detail-row {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
+  min-height: 32px;
 }
 .rec-detail-main { min-width: 0; }
 .rec-title {
+  min-width: 0;
   font-size: 15px;
   font-weight: 600;
   letter-spacing: -.01em;
@@ -713,7 +781,7 @@ function errorText(error) {
   white-space: nowrap;
 }
 .rec-path.is-full {
-  margin-top: 2px;
+  margin-top: 0;
   font-family: var(--mono);
   font-size: 11.5px;
   color: var(--faint);
@@ -722,8 +790,14 @@ function errorText(error) {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
+/* Element 自带 .el-button + .el-button 的 12px 左距，和 flex 的 gap 会叠成 20px，
+   这一排靠 gap 控制节奏，把它清零。 */
+.rec-detail-actions .el-button { margin-left: 0; }
+.rec-detail-actions .chip { margin-right: 2px; }
+/* 播放三角按当前字色走：实心蓝底上是白的，换成描边形态也不用改 */
+.rec-run-icon { display: block; flex: none; }
 .rec-detail-actions .list-act:disabled { color: var(--faint); cursor: default; }
 
 .rec-meta {

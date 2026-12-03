@@ -602,6 +602,10 @@ batchDeleteTestcases(ids) {
   resumeRecordingDraft(id, payload = {}) {
     return api.post(`/automation/recording/drafts/${id}/resume`, payload, { timeout: 120000 })
   },
+  // 只载入步骤、不开浏览器：用于「去生成任务书」，步骤直接出现在录制页，生成完不用关窗口。
+  loadRecordingDraft(id) {
+    return api.post(`/automation/recording/drafts/${id}/load`, {}, { timeout: 60000 })
+  },
   // 目录浏览（只读）：工作区路径相对 AUTOMATION_WORKSPACE_ROOT，目标文件路径相对工作区
   browseAutomationDirs(path = '') {
     return api.get('/automation/browse', { params: { path } })

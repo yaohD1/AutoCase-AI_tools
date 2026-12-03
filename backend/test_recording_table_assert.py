@@ -9,6 +9,7 @@ import threading
 import unittest
 import http.server
 from pathlib import Path
+from unittest import mock
 
 from app.services.recording import emit, intent, ir, locator_vars, table_bundle, table_probe
 from app.services.recording.session import RecordingSession
@@ -211,7 +212,14 @@ class TableBundleTest(unittest.TestCase):
         compile(body, 'TableLibrary.py', 'exec')
         self.assertIn('class TableLibrary', body)
         self.assertIn('def assert_table_row', body)
+        self.assertIn('def click_until_visible', body)
         self.assertIn('headerSelector', body)
+
+    def test_click_until_visible_retries_inside_library(self):
+        # 重试必须落在库里：生成的脚本只有一行调用，模型改不了它的行为。
+        body = table_bundle.TABLE_PY
+        self.assertIn("run_keyword_and_return_status(", body)
+        self.assertIn("'Wait Until Element Is Visible'", body)
 
     def test_selenium_call_wraps_arrow_function(self):
         # Selenium 把脚本文本当函数体执行：箭头函数原样传进去只会求值、不调用，
@@ -256,6 +264,32 @@ class EnsureTableUtilsTest(unittest.TestCase):
             self.assertIsNone(emit._ensure_table_utils(
                 self.root, 'tests/a.spec.ts',
                 [{'type': 'assert', 'intent': {'type': 'text_contains'}}], framework))
+
+    def test_menu_click_alone_brings_rf_library(self):
+        # 没有行断言、但要点开下拉菜单时也要带上库：Click Until Visible 在里头
+        rel = emit._ensure_table_utils(
+            self.root, '测试用例层/终端资产/a.robot',
+            [{'type': 'click',
+              'target': {'snap': {'class_raw': 'v-list-item-title px-4'}}}],
+            emit.RF_FRAMEWORK)
+        self.assertEqual(rel, '../../.autocase/libraries/TableLibrary.py')
+        self.assertIn('click_until_visible',
+                      (Path(self.root) / '.autocase/libraries/TableLibrary.py')
+                      .read_text(encoding='utf-8'))
+
+    def test_menu_click_does_not_write_playwright_utils(self):
+        # Playwright 自带 auto-wait，不需要这个库；别在 ts 项目里多写一个没人引用的文件
+        self.assertIsNone(emit._ensure_table_utils(
+            self.root, 'tests/a.spec.ts',
+            [{'type': 'click',
+              'target': {'snap': {'class_raw': 'el-dropdown-menu__item'}}}],
+            emit.PW_FRAMEWORK))
+
+    def test_plain_click_still_skipped(self):
+        self.assertIsNone(emit._ensure_table_utils(
+            self.root, '测试用例层/终端资产/a.robot',
+            [{'type': 'click', 'target': {'snap': {'class_raw': 'plain-btn'}}}],
+            emit.RF_FRAMEWORK))
 
     def test_rewrites_stale_library(self):
         stale = Path(self.root) / '.autocase/libraries/TableLibrary.py'
@@ -618,6 +652,81 @@ class RowMatchOnLivePageTest(unittest.TestCase):
         beyond = session.verify_intent(intent.validate(raw('9'), session.aliases()))
         self.assertFalse(beyond['ok'], beyond)
         self.assertIn('只有 2 行', beyond['detail'])
+
+
+class ClickUntilVisibleTest(unittest.TestCase):
+    """Click Until Visible：点完确认菜单项真的出来，没出来再点。
+
+    真实故障：第 23 步点行内「更多」后等「删除」，Selenium 报 not found；
+    失败截图里下拉根本没弹，而同一元素单独再点一次 0.01 秒菜单就出来了。
+    Selenium 没有 Playwright 的元素稳定性等待，表格刚重渲染那一帧点了会丢。
+    """
+
+    def setUp(self):
+        # 平台环境没装 robot（只装在目标项目的 venv），塞最小替身：被测的是重试逻辑。
+        import sys
+        import types
+        self.builtin = mock.Mock()
+        stubs = {
+            'robot': types.ModuleType('robot'),
+            'robot.api': types.ModuleType('robot.api'),
+            'robot.libraries': types.ModuleType('robot.libraries'),
+            'robot.libraries.BuiltIn': types.ModuleType('robot.libraries.BuiltIn'),
+        }
+        stubs['robot.api'].logger = mock.Mock()
+        stubs['robot.libraries.BuiltIn'].BuiltIn = lambda: self.builtin
+        patcher = mock.patch.dict(sys.modules, stubs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.ns = {'__name__': 'TableLibrary'}
+        exec(compile(table_bundle.TABLE_PY, 'TableLibrary.py', 'exec'), self.ns)
+
+    def _calls(self, keyword):
+        return [c for c in self.builtin.run_keyword.call_args_list if c[0][0] == keyword]
+
+    def test_single_click_when_menu_opens(self):
+        # 触发器在 → 点一下 → 菜单项立刻出现
+        self.builtin.run_keyword_and_return_status.side_effect = [True, True]
+        self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
+        self.assertEqual(len(self._calls('Click Element')), 1)
+        # 成功路径不该再多走兜底等待
+        self.assertEqual(len(self.builtin.run_keyword.call_args_list), 1)
+
+    def test_retries_when_click_is_lost(self):
+        # 触发器在 → 点（丢了）→ 触发器还在 → 再点一次，成功
+        self.builtin.run_keyword_and_return_status.side_effect = [True, False, True, True]
+        self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
+        self.assertEqual(len(self._calls('Click Element')), 2)
+
+    def test_gives_up_with_menu_locator(self):
+        # 触发器一直在，但菜单始终不弹：点两次，最后报菜单项
+        self.builtin.run_keyword_and_return_status.side_effect = [True, False, True, False]
+        self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
+        self.assertEqual(len(self._calls('Click Element')), 2)
+        last = self.builtin.run_keyword.call_args_list[-1][0]
+        self.assertEqual(last, ('Wait Until Element Is Visible', '${删除}', '2s'))
+
+    def test_missing_trigger_reports_trigger(self):
+        # 触发器根本没出来：一次都不该点，报错指向触发器，而不是菜单项
+        self.builtin.run_keyword_and_return_status.return_value = False
+        self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
+        self.assertEqual(len(self._calls('Click Element')), 0)
+        last = self.builtin.run_keyword.call_args_list[-1][0]
+        self.assertEqual(last, ('Wait Until Page Contains Element', '${更多}', '5s'))
+
+    def test_rounds_can_come_from_robot_as_string(self):
+        self.builtin.run_keyword_and_return_status.return_value = False
+        self.ns['TableLibrary']().click_until_visible('${a}', '${b}', rounds='3')
+        self.assertEqual(self.builtin.run_keyword_and_return_status.call_count, 3)
+
+    def test_implicit_wait_is_disabled_then_restored(self):
+        # 脚本头部设的 10 秒隐式等待会把 2 秒 timeout 吃掉：实测一次失败花 10.79 秒。
+        lib = self.builtin.get_library_instance.return_value
+        lib.set_selenium_implicit_wait.return_value = 10
+        self.builtin.run_keyword_and_return_status.return_value = True
+        self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
+        calls = [c[0][0] for c in lib.set_selenium_implicit_wait.call_args_list]
+        self.assertEqual(calls, [0, 10], '先关成 0，结束时恢复原值')
 
 
 if __name__ == '__main__':

@@ -52,6 +52,16 @@ class RecordingGeneration(db.Model):
             'commit_message': self.commit_message,
             'steps': steps,
             'platform_files': platform_files,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
-            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+            'created_at': _iso(self.created_at),
+            'updated_at': _iso(self.updated_at),
         }
+
+
+def _iso(value):
+    """库里存的是 naive UTC，必须带 Z 再给前端。
+
+    不带时区标记时浏览器会把 '2026-12-03T10:56:28' 当成本地时间，
+    北京时间就整整早 8 小时——生成记录列表里「10:56 生成」其实是 18:56。
+    录制存档（recording_draft）早就这么处理了，这里跟上。
+    """
+    return value.isoformat() + 'Z' if value else None

@@ -418,6 +418,101 @@ class DraftRouteTest(unittest.TestCase):
                                 json={'title': '随便'})
         self.assertEqual(res.status_code, 404)
 
+    def test_load_restores_steps_without_browser(self):
+        with self.app.app_context():
+            draft = drafts.save(FakeSession(), {'title': '登录流程', 'workspace': 'proj',
+                                                'framework': 'playwright-ts'})
+            draft_id = draft.id
+        captured = {}
+
+        class FakeLoaded(object):
+            def snapshot(self):
+                return {'id': 's2', 'status': 'stopped', 'steps': draft.steps(),
+                        'browser_open': False}
+
+        def fake_restore(**kwargs):
+            captured.update(kwargs)
+            return FakeLoaded()
+
+        with mock.patch.object(RecordingSession, 'restore_only', side_effect=fake_restore):
+            res = self.client.post('/api/automation/recording/drafts/%s/load' % draft_id)
+        self.assertEqual(res.status_code, 201)
+        data = res.get_json()
+        # 会话直接是 stopped：前端据此把「生成任务书」当可用状态，不显示录制中。
+        self.assertEqual(data['status'], 'stopped')
+        self.assertFalse(data['browser_open'])
+        # 步骤随会话一起给，前端不用再取一次。
+        self.assertEqual(len(data['steps']), 1)
+        self.assertEqual(data['steps'][0]['target']['alias'], '登录按钮')
+        # 配置跟着回给前端，录制页据此预填工作区 / 框架 / 目标文件。
+        self.assertEqual(data['draft']['id'], draft_id)
+        self.assertEqual(captured['restore_steps'][0]['target']['alias'], '登录按钮')
+        self.assertEqual(captured['draft_id'], draft_id)
+        self.assertEqual(captured['framework'], 'playwright-ts')
+
+    def test_load_missing_draft(self):
+        res = self.client.post('/api/automation/recording/drafts/nope/load')
+        self.assertEqual(res.status_code, 404)
+
+    def test_load_rejects_when_recording(self):
+        """正在录的时候不许把存档塞进来：会把当前会话换掉，录到一半的步骤就没了。"""
+        RecordingSession._current = FakeSession()  # status = 'recording'
+        with self.app.app_context():
+            draft = drafts.save(FakeSession(), {'title': '登录流程'})
+            draft_id = draft.id
+        res = self.client.post('/api/automation/recording/drafts/%s/load' % draft_id)
+        self.assertEqual(res.status_code, 409)
+
+
+class RestoreOnlyTest(unittest.TestCase):
+    """`restore_only` 要造出「停止后的会话」：能生成、能改步骤，但不碰浏览器。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_app()
+        cls.app.config['TESTING'] = True
+
+    def setUp(self):
+        RecordingSession._current = None
+
+    def tearDown(self):
+        RecordingSession._current = None
+
+    def _restore(self):
+        return RecordingSession.restore_only(
+            base_url='http://x/login',
+            workspace=str(Path(os.environ['AUTOMATION_WORKSPACE_ROOT'], 'proj')),
+            framework='playwright-ts',
+            restore_steps=[copy.deepcopy(STEP)],
+            draft_id='d1',
+        )
+
+    def test_session_is_stopped_and_has_steps(self):
+        session = self._restore()
+        self.assertEqual(session.status, 'stopped')
+        self.assertFalse(session._thread.is_alive(), '不该起录制线程')
+        self.assertEqual(len(session.ir()), 1)
+        self.assertEqual(session.ir()[0]['target']['alias'], '登录按钮')
+        self.assertTrue(session.snapshot()['steps'])
+        self.assertFalse(session.snapshot()['browser_open'])
+
+    def test_browser_commands_refuse_instead_of_hanging(self):
+        """拾取 / 回放要碰浏览器：必须立刻说「录制已结束」，不能排进队列等超时。"""
+        session = self._restore()
+        with self.assertRaises(Exception) as caught:
+            session.set_pick(True)
+        self.assertIn('录制已结束', str(caught.exception))
+
+    def test_stop_is_idempotent(self):
+        session = self._restore()
+        self.assertEqual(session.stop()['status'], 'stopped')
+
+    def test_replaces_previous_session(self):
+        first = self._restore()
+        second = self._restore()
+        self.assertIs(RecordingSession.current(), second)
+        self.assertIsNot(first, second)
+
 
 if __name__ == '__main__':
     unittest.main()

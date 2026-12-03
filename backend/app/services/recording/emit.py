@@ -90,6 +90,11 @@ FRAMEWORK_RULES = {
         '- 打开页面 Go To；点击 Click Element；输入 Input Text / Input Password；'
         '下拉用 Select From List By Label（或 By Value），不要用 Click Element 点原生 select。\n'
         '- 任何交互前先 Wait Until Element Is Visible（超时 10s），不要用 Sleep 代替等待。\n'
+        '- 点开下拉菜单（行内「更多」、操作列的三点）再点菜单项时，不要写成两次交互，'
+        '写成一行 Click Until Visible    ${触发器}    ${菜单项}。\n'
+        '  它点完会确认菜单项真的出现，没出现就再点一次。Selenium 没有 Playwright 的元素'
+        '稳定性等待：表格刚查询完、刚切完页签的那一帧，DOM 里已经有图标但事件还没挂上，'
+        '点一下会丢，下拉根本不弹。实测同一份脚本：回放通过，脚本报菜单项找不到。\n'
         '- 断言/等待映射：visible → Wait Until Element Is Visible；hidden → Wait Until Element Is Not Visible；'
         'text_contains → Wait Until Element Contains；text_equals → Wait Until Keyword Succeeds | 10x | 500ms | '
         'Element Text Should Be；value_equals → Wait Until Keyword Succeeds + Textfield Value Should Be；'
@@ -112,6 +117,10 @@ FRAMEWORK_RULES = {
         '**正则里一律不要出现反斜杠**：Robot 的数据格式把反斜杠当转义符，写 \\d 会被吃成 d，'
         '最后匹配不到任何数字，所以数字用 [0-9]、小数点用 [.]。'
         '数量不够时直接 fail，失败信息里带上原文，不要退回第一个数字。\n'
+        '  · 取第 n 个元素**必须写成 $numbers[int($index) - 1]**（$ 开头的 Python 变量语法）。'
+        '不要写 ${numbers}[${index} - 1]：Robot 会先把它当「变量的下标」解析，'
+        '把 `1 - 1` 原样当成下标字符串，直接报 List ... used with invalid index \'1 - 1\'，'
+        'Evaluate 里的算术根本没机会执行。\n'
         '  · capture.mode 为 text：${变量}=    Set Variable    ${raw}（保留 trim 后的原文）。\n'
         '  · capture.wait 大于 0：读之前先写一行 Sleep <capture.wait>s。页面刷新后数据慢一拍，'
         '元素在、内容还是上一轮的，读早了会把旧数值存进变量，后面的断言全部「通过」但比的是错东西。'
@@ -1692,20 +1701,46 @@ def _has_row_match(steps):
     return any((step.get('intent') or {}).get('type') == 'row_match' for step in (steps or []))
 
 
+# 菜单项的类名各家不一样：v-list-item-title / el-dropdown-menu__item /
+# ant-dropdown-menu-item / MUI 的 MenuItem……统一按关键词认，认宽一点只会多生成一个库。
+_MENU_CLASS = re.compile(r'menu|dropdown|list-?item|popover|menuitem', re.I)
+
+
+def _has_menu_click(steps):
+    """有没有「点开下拉再点里面的项」这种步骤。
+
+    Click Until Visible 定义在 TableLibrary 里，用到它就必须引用这个库；而
+    「只有行断言才生成 TableLibrary」的老规则会漏掉这类脚本，所以这里单独认一遍。
+    命中不要求准确，宁可多写一个库文件，也不能让生成的脚本引用了不存在的关键字。
+    """
+    for step in steps or []:
+        if step.get('type') != 'click':
+            continue
+        snap = ((step.get('target') or {}).get('snap') or {})
+        blob = ' '.join(str(snap.get(k) or '') for k in ('class_raw', 'role_attr', 'role'))
+        if _MENU_CLASS.search(blob):
+            return True
+    return False
+
+
 def _ensure_table_utils(root, target_path, steps, framework, notes=None):
-    """把表格行断言的辅助库写进目标项目，返回相对路径；没有行断言就返回 None。
+    """把表格辅助库写进目标项目，返回相对路径；两样都用不上就返回 None。
 
     和 FilesLibrary 同一个位置与同一个理由：必须在 guard.snapshot 之前落盘，
     写完才算「项目原有文件」，既不进 diff，也不会被越界检查当成乱写。
     """
-    if not _has_row_match(steps):
-        return None
     target = Path(target_path)
     if framework == RF_FRAMEWORK:
+        # RF 侧这个库里有两个关键字：Assert Table Row 和 Click Until Visible（菜单点击重试），
+        # 任一被用到都得把库带上。Playwright 自带 auto-wait，不需要后者。
+        if not (_has_row_match(steps) or _has_menu_click(steps)):
+            return None
         rel = _shared_lib_rel(target_path, 'TableLibrary.py')
         absolute = (Path(root) / target.parent / rel).resolve()
         _note_platform_file(notes, rel, _write_shared_library(absolute, TABLE_PY))
         return rel
+    if not _has_row_match(steps):
+        return None
     folder = Path(root) / target.parent / 'utils'
     folder.mkdir(parents=True, exist_ok=True)
     (folder / 'table.ts').write_text(TABLE_TS, encoding='utf-8')
@@ -1973,6 +2008,29 @@ def _resource_libs_for_script(root, target_path, candidates, text):
     return picked
 
 
+# Evaluate 里的「变量下标 + 算术」是坑：Robot 会在交给 Python 之前先把
+# ${list}[${i} - 1] 解析成「变量 list 的下标」，下标值原样是字符串 '1 - 1'，
+# 于是抛 List ... used with invalid index '1 - 1'，expression 根本没执行。
+# 模型很爱这么写，生成后统一改写成 $list[int($i) - 1]（Evaluate 的 Python 变量语法）。
+_EVAL_INDEX_RE = re.compile(
+    r'\$\{([A-Za-z_]\w*)\}\[\s*\$\{([A-Za-z_]\w*)\}\s*([-+])\s*(\d+)\s*\]')
+
+
+def _fix_evaluate_index(text):
+    """改写 Evaluate 行里的 ${x}[${i} ± n]，返回 (新文本, 改写条数)。"""
+    fixed = 0
+    out = []
+    for line in text.splitlines():
+        if 'Evaluate' in line and _EVAL_INDEX_RE.search(line):
+            line, count = _EVAL_INDEX_RE.subn(
+                lambda m: '$%s[int($%s) %s %s]' % (
+                    m.group(1), m.group(2), m.group(3), m.group(4)),
+                line)
+            fixed += count
+        out.append(line)
+    return '\n'.join(out), fixed
+
+
 def _normalize_rf_script(root, target_path, steps, actions=None,
                          slider_lib=None, files_lib=None, teardown=None,
                          locator_lib=None, locator_libs=None, table_lib=None,
@@ -2108,6 +2166,9 @@ def _normalize_rf_script(root, target_path, steps, actions=None,
         out.extend(keywords)
 
     text = '\n'.join(out).rstrip() + '\n'
+    text, eval_fixed = _fix_evaluate_index(text)
+    if eval_fixed:
+        notes.append('修正 Evaluate 下标写法 %d 处' % eval_fixed)
     if text == raw:
         return notes
     path.write_text(text, encoding='utf-8')

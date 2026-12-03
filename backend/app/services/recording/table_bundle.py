@@ -57,6 +57,53 @@ class TableLibrary(object):
             self._selenium = BuiltIn().get_library_instance('SeleniumLibrary')
         return self._selenium
 
+    def click_until_visible(self, trigger, expect, timeout='2s', rounds=2):
+        """点一下 trigger，直到 expect 真的出现；出现就停，不再多点。
+
+        为什么需要它：Selenium 的 Click Element 没有 Playwright 的 actionability——
+        Playwright 会等元素连续两帧不动、确认可交互才点，Selenium 找到就点。表格刚
+        查询完/切完页签的那一帧，DOM 里已经有这行和图标，但事件还没挂上，点一下会
+        丢掉，页面看起来毫无反应，后面只能等到超时。
+
+        实测（同一份脚本、同一个元素）：回放走 Playwright 通过，生成的 Selenium
+        脚本在第 23 步报「删除」找不到；失败截图里下拉菜单根本没展开，而单独再点
+        一次 0.01 秒菜单就出来了。所以这里补一层“点完确认结果”，没出现就再点。
+
+        默认只给一次重试（首点 + 1 次），每次最多等 2 秒：正常情况点完 0.01 秒
+        就命中，不产生额外耗时；最坏 2×2 + 2 秒兜底 ≈ 6 秒。
+
+        注意这里必须临时关掉隐式等待：脚本头部一般设了 10 秒，`find_element`
+        找不到会先干等满 10 秒才返回，2 秒的轮询完全被它盖掉（实测一次失败
+        就吃掉 10.79 秒）。关掉后 timeout 才是真的 timeout，等完再恢复。
+        """
+        bi = BuiltIn()
+        sel = self.selenium
+        previous = sel.set_selenium_implicit_wait(0)
+        try:
+            tries = max(1, int(rounds or 1))
+            seen = False
+            for _ in range(tries):
+                # 触发器自己也可能是异步渲染出来的（查询完表格还在刷）。隐式等待关掉后，
+                # 直接 Click 会在它还没出现时立刻失败——原来那 10 秒隐式等待其实一直
+                # 在充当「等元素出现」。这里用不持有元素引用的等待补回来，也顺手避开
+                # 「找到元素后节点被替换」的 stale 引用。
+                if not bi.run_keyword_and_return_status(
+                        'Wait Until Page Contains Element', trigger, timeout):
+                    continue
+                seen = True
+                bi.run_keyword('Click Element', trigger)
+                if bi.run_keyword_and_return_status(
+                        'Wait Until Element Is Visible', expect, timeout):
+                    return
+            # 全部落空：按真实原因给报错——触发器没出来就报触发器，
+            # 触发器出来了但菜单没弹才报菜单项。两者只能走一个。
+            if not seen:
+                bi.run_keyword('Wait Until Page Contains Element', trigger, '5s')
+            else:
+                bi.run_keyword('Wait Until Element Is Visible', expect, '2s')
+        finally:
+            sel.set_selenium_implicit_wait(previous)
+
     def assert_table_row(self, rows, conditions, scope='any', timeout=0, row_range=''):
         """断言表格里有一行同时满足全部列条件。
 

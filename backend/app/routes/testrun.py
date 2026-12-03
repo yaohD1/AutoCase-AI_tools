@@ -5,6 +5,7 @@
 """
 import logging
 import time
+from datetime import datetime
 from pathlib import Path
 
 from flask import Blueprint, Response, current_app, jsonify, request, send_file
@@ -172,6 +173,14 @@ def stop_run(run_id):
     if run is None:
         return jsonify({'error': '运行记录不存在'}), 404
     stopped = runner.stop(run_id)
+    if not stopped and run.status == 'running':
+        # 进程已经不在了（后端重启过、或线程崩了），记录却还挂着 running：
+        # 这时「停止」就是替它收尾，否则界面永远停在「执行中」，谁也关不掉。
+        run.status = 'stopped'
+        run.finished_at = run.finished_at or datetime.utcnow()
+        # 进程已经没了，算不出真实耗时；留 0（界面显示「—」），别编一个出来。
+        run.error = run.error or '这次运行已被中断，没有结果'
+        db.session.commit()
     # 进程可能刚好自己结束了：这时 stop 返回 False，但状态本来就该是「跑完了」，
     # 不该回一个 409 让用户以为操作失败。
     return jsonify({'stopped': bool(stopped), 'status': run.status})

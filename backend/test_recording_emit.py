@@ -793,5 +793,40 @@ class SettlePromptTest(unittest.TestCase):
             }), '')
 
 
+class EvaluateIndexRewriteTest(unittest.TestCase):
+    """模型爱写 ${list}[${i} - 1]，Robot 会把它当变量下标解析后直接报错。
+
+    实测报错：List '${numbers}' used with invalid index '1 - 1'。
+    表达式里的算术根本没执行，所以必须在生成后改写成 $list[int($i) - 1]。
+    """
+
+    def test_minus_one_is_rewritten(self):
+        text = "    ${number}=    Evaluate    ${numbers}[${index} - 1].replace(',', '')"
+        out, count = emit._fix_evaluate_index(text)
+        self.assertEqual(count, 1)
+        self.assertEqual(
+            out, "    ${number}=    Evaluate    $numbers[int($index) - 1].replace(',', '')")
+
+    def test_any_offset_and_sign(self):
+        text = ('    ${a}=    Evaluate    ${rows}[${i} - 2]\n'
+                '    ${b}=    Evaluate    ${rows}[${i}+1]')
+        out, count = emit._fix_evaluate_index(text)
+        self.assertEqual(count, 2)
+        self.assertIn('$rows[int($i) - 2]', out)
+        self.assertIn('$rows[int($i) + 1]', out)
+
+    def test_other_lines_untouched(self):
+        text = ('    ${alive}=    Wait Until Keyword Succeeds    10s    1s    Check\n'
+                '    Input Text    ${定位变量}    ${numbers}[${index} - 1]')
+        out, count = emit._fix_evaluate_index(text)
+        self.assertEqual(count, 0)
+        self.assertEqual(out, text)
+
+    def test_idempotent_after_rewrite(self):
+        text = "    ${n}=    Evaluate    $numbers[int($index) - 1]"
+        out, count = emit._fix_evaluate_index(text)
+        self.assertEqual((out, count), (text, 0))
+
+
 if __name__ == '__main__':
     unittest.main()

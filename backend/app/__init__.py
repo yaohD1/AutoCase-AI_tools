@@ -97,6 +97,13 @@ def create_app():
             generation.event_log = json.dumps(events[-500:], ensure_ascii=False)
         if stale:
             db.session.commit()
+
+        # 「执行测试」的运行线程也活在这个进程里：重启后 DB 里会留下 running，
+        # 界面永远显示「执行中」，停止按钮也杀不到东西。启动时统一收尾。
+        from app.services.recording import runner as test_runner
+        interrupted = test_runner.reconcile_interrupted()
+        if interrupted:
+            app.logger.warning('已把 %d 条中断的测试运行标记为 error', interrupted)
     
     from app.routes.upload import upload_bp
     from app.routes.testcase import testcase_bp

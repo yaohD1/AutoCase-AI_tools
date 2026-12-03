@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -288,6 +289,25 @@ class RecordRouteTest(unittest.TestCase):
             'model': 'p/m', 'workspace_path': 'proj', 'framework': 'robot-selenium',
             'target_path': '../outside.robot'})
         self.assertEqual(r.status_code, 400)
+
+
+class GenerationTimeTest(unittest.TestCase):
+    """生成记录的时间必须带 UTC 标记。
+
+    库里是 naive UTC；不带 Z 的话前端 new Date() 会按本地时区解析，
+    北京时间显示成比实际早 8 小时（曾经「10:56 生成」其实是 18:56）。
+    """
+
+    def test_timestamps_carry_utc_marker(self):
+        record = RecordingGeneration(
+            workspace='C:/ws', target_path='t.robot', framework='robot-selenium',
+            generated_sha256='x',
+            created_at=datetime(2026, 12, 3, 10, 56, 28),
+            updated_at=datetime(2026, 12, 3, 10, 56, 28),
+        )
+        data = record.to_dict()
+        self.assertEqual(data['created_at'], '2026-12-03T10:56:28Z')
+        self.assertEqual(data['updated_at'], '2026-12-03T10:56:28Z')
 
 
 if __name__ == '__main__':

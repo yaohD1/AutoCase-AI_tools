@@ -332,7 +332,7 @@
           配置
         </el-button>
         <el-button :icon="VideoPlay" :disabled="!config.workspace.trim()" @click="goTestRuns">执行测试</el-button>
-        <el-button :icon="Tickets" @click="$router.push('/recording/records')">记录</el-button>
+        <el-button :icon="Tickets" @click="$router.push('/recording/records')">生成记录</el-button>
         <el-button @click="$router.push('/')">返回首页</el-button>
       </div>
     </div>
@@ -3903,6 +3903,36 @@ function applyPanelQuery() {
   if (filled) config.baseUrl = filled
 }
 applyPanelQuery()
+
+/**
+ * 从记录页「去生成任务书」过来时，把存档里的配置补进来。
+ *
+ * 步骤本身由后端 `restore_only` 装好了（别名预占、分组、定位 spec 重建都在那边），
+ * 前端只补「生成要用到的输入」：工作区、框架、目标文件、模型、名称。
+ * 少了这一段，步骤是新的、配置还是上一轮的，生成会写到别的仓库去。
+ */
+async function applyLoadedDraft() {
+  const id = typeof route.query.draft === 'string' ? route.query.draft : ''
+  if (!id) return
+  try {
+    const { data } = await api.getRecordingDraft(id)
+    if (data.workspace) config.workspace = data.workspace
+    if (data.framework && FRAMEWORKS.some(item => item.value === data.framework)) {
+      config.framework = data.framework
+      // 存档里的框架是「录制时选的那个」，属于用户意志：别让挂载后的工作区检测改掉。
+      config.frameworkSource = 'user'
+    }
+    config.targetPath = data.target_path || ''
+    if (data.title) config.title = data.title
+    if (data.model) config.model = data.model
+    if (data.python) config.python = data.python
+    if (data.base_url) config.baseUrl = data.base_url
+  } catch {
+    // 拿不到配置就用手上这份：步骤已经在了，至少还能点生成。
+  }
+  // 清掉地址栏参数：刷新时不该再按 ?draft= 覆盖一次用户随后的修改。
+  router.replace({ path: '/recording' })
+}
 
 const session = ref(null)
 const starting = ref(false)
@@ -10456,6 +10486,9 @@ function clampPanelWidth() {
 
 onMounted(async () => {
   loadCurrent()
+  // 配置要在 loadCurrent 之后、工作区检测之前补：检测会按工作区回填框架，
+  // 顺序反了会把存档里的框架覆盖掉。
+  await applyLoadedDraft()
   clampPanelWidth()
   nextTick(initSortable)
   // 进度条只在生成中需要动：250ms 一跳够顺，平时空转不做事。

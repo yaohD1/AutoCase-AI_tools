@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -300,6 +301,64 @@ class RouteTest(unittest.TestCase):
     def test_stop_unknown_run(self):
         r = self.client.post('/api/automation/testrun/runs/nope/stop')
         self.assertEqual(r.status_code, 404)
+
+    def test_stop_orphaned_run_finalizes_record(self):
+        """进程没了、记录还挂着 running：停止要能收尾，否则界面永远「执行中」。"""
+        with self.app.app_context():
+            run = TestRun(workspace='/ws', framework='robot-selenium', status='running',
+                          total=1, started_at=datetime.utcnow() - timedelta(seconds=90))
+            db.session.add(run)
+            db.session.commit()
+            run_id = run.id
+        r = self.client.post('/api/automation/testrun/runs/%s/stop' % run_id)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()['status'], 'stopped')
+        with self.app.app_context():
+            run = db.session.get(TestRun, run_id)
+            self.assertEqual(run.status, 'stopped')
+            self.assertIsNotNone(run.finished_at)
+            # 进程早就没了，算不出真实耗时：必须留空，不能显示成「跑了 90 秒」。
+            self.assertEqual(run.duration_ms, 0)
+            self.assertIn('中断', run.error)
+
+    def test_reconcile_marks_orphans_error(self):
+        with self.app.app_context():
+            orphan = TestRun(workspace='/ws', framework='robot-selenium', status='running',
+                             total=1, started_at=datetime.utcnow() - timedelta(seconds=30))
+            done = TestRun(workspace='/ws', framework='robot-selenium', status='passed')
+            db.session.add_all([orphan, done])
+            db.session.commit()
+            orphan_id = orphan.id
+            done_id = done.id
+        with self.app.app_context():
+            self.assertEqual(runner.reconcile_interrupted(), 1)
+        with self.app.app_context():
+            run = db.session.get(TestRun, orphan_id)
+            self.assertEqual(run.status, 'error')
+            self.assertEqual(run.finished_at is None, False)
+            self.assertIn('服务重启', run.error)
+            self.assertEqual(db.session.get(TestRun, done_id).status, 'passed')
+        # 幂等：第二次没有东西可收
+        with self.app.app_context():
+            self.assertEqual(runner.reconcile_interrupted(), 0)
+
+    def test_reconcile_skips_active_run(self):
+        """同一进程里正在跑的不能再被标成中断（热重载 / 重复调用会走到这里）。"""
+        with self.app.app_context():
+            run = TestRun(workspace='/ws', framework='robot-selenium', status='running')
+            db.session.add(run)
+            db.session.commit()
+            run_id = run.id
+        with runner._ACTIVE_LOCK:
+            runner._ACTIVE[run_id] = object()
+        try:
+            with self.app.app_context():
+                self.assertEqual(runner.reconcile_interrupted(), 0)
+        finally:
+            with runner._ACTIVE_LOCK:
+                runner._ACTIVE.pop(run_id, None)
+        with self.app.app_context():
+            self.assertEqual(db.session.get(TestRun, run_id).status, 'running')
 
     def test_list_runs_filters_by_workspace(self):
         with self.app.app_context():
