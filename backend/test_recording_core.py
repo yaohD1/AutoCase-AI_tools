@@ -255,6 +255,57 @@ class HudTest(unittest.TestCase):
         self.assertEqual(item['title'], 'http://example.test/login')
         self.assertEqual(item['status'], 'none')
 
+    @staticmethod
+    def _badge(session, **kwargs):
+        """跑一次 _push_badge，返回推给页面的 payload。"""
+        seen = {}
+
+        def evaluate(js):
+            seen.update(json.loads(js[js.index('(') + 1:js.rindex(')')]))
+
+        frame = MagicMock()
+        frame.evaluate.side_effect = evaluate
+        session._push_badge(frame, **kwargs)
+        return seen
+
+    def test_collapsed_badge_says_recorded(self):
+        """面板收起时没有步骤列表，徽标要说「已录制」并且停留更久、字更大。"""
+        session = self._session()
+        session._panel_hidden = True
+        payload = self._badge(session, status='unique', kind='click',
+                              alias='未分类', no=33)
+        self.assertEqual(payload['text'], '已录制 · 点击「未分类」')
+        self.assertEqual(payload['tone'], 'ok')
+        self.assertEqual(payload['hold'], 2600)
+        self.assertTrue(payload['big'])
+
+    def test_collapsed_badge_flags_weak_locator(self):
+        """收起态也要说清定位问题，否则要展开面板才发现录了一堆脆定位。"""
+        session = self._session()
+        session._panel_hidden = True
+        payload = self._badge(session, status='ambiguous', kind='click',
+                              alias='更多', no=7)
+        self.assertEqual(payload['text'], '已录制 · 点击「更多」 · 定位不唯一')
+        self.assertEqual(payload['tone'], 'bad')
+
+    def test_expanded_badge_keeps_step_number(self):
+        """展开时步骤列表就在旁边，徽标保持原来的「#编号 … 定位状态」。"""
+        session = self._session()
+        session._panel_hidden = False
+        payload = self._badge(session, status='fragile', kind='fill',
+                              alias='IMEI', no=37)
+        self.assertEqual(payload['text'], '#37 输入「IMEI」 · 结构定位')
+        self.assertNotIn('hold', payload)
+        self.assertNotIn('big', payload)
+
+    def test_pick_badge_ignores_collapsed_state(self):
+        """拾取是用户主动进模式的反馈，跟面板收没收起无关。"""
+        session = self._session()
+        session._panel_hidden = True
+        payload = self._badge(session, status='unique', kind='pick', alias='查询')
+        self.assertEqual(payload['text'], '已拾取「查询」 · 唯一定位')
+        self.assertNotIn('hold', payload)
+
     def test_undo_drops_last_step(self):
         session = self._session()
         session._steps = [

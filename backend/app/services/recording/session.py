@@ -4676,10 +4676,17 @@ class RecordingSession(object):
         }
 
     @staticmethod
-    def _push_badge_frame(frame, tone, text):
-        payload = json.dumps({'tone': tone, 'text': text}, ensure_ascii=False)
+    def _push_badge_frame(frame, tone, text, hold=None, big=False):
+        payload = {'tone': tone, 'text': text}
+        # hold / big 只在需要更醒目的场合带：收起面板后这是唯一的「录进去了」反馈，
+        # 默认那 1.7 秒 + 11.5px 容易被当成误触忽略掉。
+        if hold:
+            payload['hold'] = int(hold)
+        if big:
+            payload['big'] = True
         try:
-            frame.evaluate('window.__pwHudBadge(%s)' % payload)
+            frame.evaluate('window.__pwHudBadge(%s)'
+                           % json.dumps(payload, ensure_ascii=False))
         except Exception:
             pass
 
@@ -4690,15 +4697,26 @@ class RecordingSession(object):
             pass
 
     def _push_badge(self, frame, status, kind, alias=None, no=None):
-        """在某一步被记录后，于操作点弹一个 1.7 秒的小徽标说明定位结果。"""
+        """在某一步被记录后，于操作点弹一个短徽标说明结果。
+
+        面板收起时换成「已录制 · 点击「X」」并停留更久：那时界面上没有任何
+        步骤列表，用户只有这一下能确认自己的操作被记下来了。定位不唯一 /
+        只是结构定位也必须在这里说清，不然要等展开面板才发现录了一堆脆定位。
+        """
         tone = STATUS_TONES.get(status, 'warn')
         label = STATUS_LABELS.get(status) or ''
         name = ('「%s」' % alias[:12]) if alias else ''
+        title = STEP_TITLES.get(kind, kind)
         if kind == 'pick':
-            text = '已拾取%s · %s' % (name or '元素', label)
-        else:
-            text = '#%s %s%s · %s' % (no, STEP_TITLES.get(kind, kind), name, label)
-        self._push_badge_frame(frame, tone, text)
+            self._push_badge_frame(frame, tone, '已拾取%s · %s' % (name or '元素', label))
+            return
+        if getattr(self, '_panel_hidden', False):
+            text = '已录制 · %s%s' % (title, name)
+            if status in ('fragile', 'ambiguous', 'stale'):
+                text += ' · ' + label
+            self._push_badge_frame(frame, tone, text, hold=2600, big=True)
+            return
+        self._push_badge_frame(frame, tone, '#%s %s%s · %s' % (no, title, name, label))
 
     def _on_hud_action(self, source, payload):
         # binding 回调：只入队。

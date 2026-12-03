@@ -8,7 +8,7 @@
 import unittest
 from unittest.mock import patch
 
-from app.services.recording import emit
+from app.services.recording import emit, replay
 from app.services.recording.session import RecordingSession
 
 
@@ -236,6 +236,79 @@ class ManualPickTest(unittest.TestCase):
         cand, _, mode = emit._pick_locator(target, 'robot-selenium')
         self.assertEqual(cand['kind'], 'rf_xpath')
         self.assertEqual(mode, 'unique')
+
+
+class ReplayUsesChosenTest(unittest.TestCase):
+    """回放必须和生成选同一条候选。
+
+    真实故障：第 60 步界面显示「node-stats 第 2 个」，回放却还跑录制时的
+    `getByText('8/27')`——8/27 是会变的统计值，页面刷新后再也找不到，于是
+    「明明换了定位还是报错」。根因是 choose_locator 只读 primary，从不看 chosen。
+    """
+
+    @staticmethod
+    def _target(cands, chosen=None, primary=None):
+        target = {'candidates': cands}
+        if chosen is not None:
+            target['chosen'] = chosen
+        if primary is not None:
+            target['primary'] = primary
+        return target
+
+    def test_replay_uses_chosen_multi_candidate(self):
+        target = self._target([text_candidate(29)],
+                              chosen={'desc': "getByText('登录')", 'index': 1},
+                              primary=role_candidate(1))
+        picked = replay.choose_locator(target, 'playwright-ts')
+        self.assertEqual(picked['desc'], "getByText('登录')")
+        self.assertEqual(picked['index'], 1)
+
+    def test_replay_uses_chosen_unique_candidate(self):
+        target = self._target([role_candidate(1)],
+                              chosen={'desc': "getByRole('button', { name: '登录' })",
+                                      'index': None})
+        picked = replay.choose_locator(target, 'playwright-ts')
+        self.assertEqual(picked['kind'], 'role')
+        self.assertIsNone(picked['index'])
+
+    def test_replay_falls_back_to_primary_without_chosen(self):
+        target = self._target([role_candidate(1), text_candidate(3)],
+                              primary=role_candidate(1))
+        picked = replay.choose_locator(target, 'playwright-ts')
+        self.assertEqual(picked['kind'], 'role')
+
+    def test_replay_ignores_dead_chosen(self):
+        """手选的那条 count=0 说明元素已经不在了，照用只会必错。"""
+        target = self._target([role_candidate(1), text_candidate(0)],
+                              chosen={'desc': "getByText('登录')", 'index': None},
+                              primary=role_candidate(1))
+        picked = replay.choose_locator(target, 'playwright-ts')
+        self.assertEqual(picked['kind'], 'role')
+
+    def test_replay_ignores_chosen_from_other_framework(self):
+        target = self._target([rf_candidate()],
+                              chosen={'desc': "getByRole('button', { name: '登录' })",
+                                      'index': None})
+        picked = replay.choose_locator(target, 'robot-selenium')
+        self.assertEqual(picked['kind'], 'rf_xpath')
+
+    def test_replay_and_emit_pick_the_same(self):
+        """同一个 target，两条路必须落到同一条——这是「界面显示 A、回放跑 B」的护栏。"""
+        cases = [
+            ([text_candidate(29)], {'desc': "getByText('登录')", 'index': 1}, None),
+            ([role_candidate(1)],
+             {'desc': "getByRole('button', { name: '登录' })", 'index': None}, None),
+            ([role_candidate(1), text_candidate(0)],
+             {'desc': "getByText('登录')", 'index': None}, role_candidate(1)),
+        ]
+        for cands, chosen, primary in cases:
+            target = self._target(cands, chosen, primary)
+            picked = replay.choose_locator(target, 'playwright-ts')
+            cand, index, _mode = emit._pick_locator(target, 'playwright-ts')
+            self.assertEqual(picked['desc'], cand['desc'])
+            # 唯一匹配时序号不参与定位（count==1 不会 .nth()），报告里 0 和 None 等价。
+            if (picked.get('count') or 0) > 1:
+                self.assertEqual(picked.get('index'), index)
 
 
 class ClearChosenTest(unittest.TestCase):

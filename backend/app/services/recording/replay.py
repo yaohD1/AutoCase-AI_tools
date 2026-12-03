@@ -17,7 +17,8 @@ from app.services.recording import (assets, captcha, files, slider, table_probe,
 # 重新导出：取值规则是 values.py 定的，但回放调用点（含测试）一直按 replay 的名字用。
 from app.services.recording.values import extract_numbers, to_number
 from app.services.recording.ir import PAGE_READY
-from app.services.recording.locators import best_effort, build_locator, pick_for
+from app.services.recording.locators import (best_effort, build_locator, pick_for,
+                                             picked_candidate)
 
 ASSERT_TIMEOUT_MS = 5000
 # 刷新轮询里单次判断的窗口：只等渲染，不等结果。结果要靠下一轮刷新。
@@ -88,8 +89,14 @@ def choose_locator(target, framework=PW_FRAMEWORK):
     Playwright 用录制时判定的主定位；Robot 必须换成 RF 组的候选 —— 两组是不同写法，
     PW 的 getByRole 在 SeleniumLibrary 里没有对应物，拿主定位去回放 RF 等于没验证。
     都不唯一时和生成保持一致：降级到最窄候选 + 录制时的序号。
+
+    用户亲手在「定位详情」里选过的候选排在最前，和生成侧共用 locators.picked_candidate。
+    界面显示「node-stats 第 2 个」、回放却还跑录制时的动态文本（8/27），等于改了没改。
     """
     candidates = target.get('candidates') or []
+    picked = picked_candidate(target, framework)
+    if picked is not None:
+        return picked
     if framework == RF_FRAMEWORK:
         chosen = pick_for(framework, candidates) or best_effort(framework, candidates)
     else:
@@ -326,6 +333,33 @@ def _match_values(intent, target, page, framework, timeout, variables):
     raise ReplayError(_mismatch_text(left_name, shown, right_name, op, element_side=True))
 
 
+# 只有「期望元素存在」的断言才按文本收敛：hidden 类如果收敛成 0 个匹配，
+# expect(...).to_be_hidden 反而会通过，等于把失败改成假绿。
+_NARROW_KINDS = ('visible', 'wait_visible', 'enabled', 'text_contains',
+                 'text_equals', 'value_equals')
+
+
+def _narrow_by_target(loc, want):
+    """定位匹配到多行时，用断言里的目标文本收敛成一行。返回 (locator, 是否收敛)。
+
+    表格里的 `tr > td:nth-of-type(2)` 天生匹配每一行。strict 模式在「旧数据还没刷掉」
+    的那一瞬间就抛错——实测 timeout=15s 也只用了 0.02 秒——等待根本没机会生效。
+    按文本过滤后，目标不在页面上是 0 个匹配，expect 才会老实等到它出现。
+    """
+    want = (want or '').strip()
+    if not want:
+        return loc, False
+    try:
+        if loc.count() <= 1:
+            return loc, False
+    except Exception:  # noqa: BLE001 - 数不出来就按原样走，别把断言本身搞挂
+        return loc, False
+    try:
+        return loc.filter(has_text=want), True
+    except Exception:  # noqa: BLE001
+        return loc, False
+
+
 def _assert_once(intent, target, page, framework, timeout, variables=None):
     kind = intent['type']
     value = intent.get('value')
@@ -345,6 +379,11 @@ def _assert_once(intent, target, page, framework, timeout, variables=None):
         # 放在解析目标之前：右值可能是另一个变量，那种情况下这一步根本没有元素。
         return _match_values(intent, target, page, framework, timeout, variables)
     loc, chosen = _locator(page, target, framework)
+    if kind in _NARROW_KINDS:
+        loc, narrowed = _narrow_by_target(loc, intent.get('target'))
+        if narrowed and isinstance(chosen, dict):
+            # 报告里能看出这条不是原生单匹配，而是按文本收敛过的。
+            chosen = dict(chosen, narrowed=True)
     if kind in ('visible', 'wait_visible'):
         expect(loc).to_be_visible(timeout=timeout)
     elif kind in ('hidden', 'wait_hidden'):

@@ -957,3 +957,32 @@ def stale_check(previous_desc, primary, previous=None):
             return status_of(primary)
         return 'stale'
     return status_of(primary)
+
+
+def picked_candidate(target, framework):
+    """用户在「定位详情」里亲手选过的那条候选；没选过或用不了时返回 None。
+
+    生成和回放必须共用这一份判断。真实故障：界面显示「node-stats 第 2 个」，
+    回放却还在用录制时的主定位 `getByText('8/27')`——而 8/27 是会变的统计值，
+    页面刷新后就再也找不到，改了像没改。
+
+    count == 1 却选了「第 3 个」不能采用：匹配数变少了，那个序号已经指向别人；
+    count == 0 也不能用，选它必然失败。这两种都落回自动选择。
+    """
+    picked = target.get('chosen')
+    if not picked:
+        return None
+    counted = target.get('candidates') or []
+    allowed = {c['kind'] for c in pool_for(framework, counted)}
+    hit = next((c for c in counted if c['desc'] == picked.get('desc')), None)
+    if hit is None or hit['kind'] not in allowed:
+        return None
+    hit_count = hit.get('count') or 0
+    index = picked.get('index')
+    if hit_count > 1:
+        return dict(hit, index=index)
+    if hit_count == 1 and index is None:
+        # 手动选了一条本来就唯一的候选：没有「第几个」可言，index 必须留空，
+        # 否则生成侧会写出 .nth(0)——对唯一匹配既多余，又可能把语义改掉。
+        return dict(hit, index=None)
+    return None

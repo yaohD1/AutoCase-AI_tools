@@ -15,7 +15,7 @@ from pathlib import Path
 
 from app.services.recording import detect, guard, locator_vars, toolchain
 from app.services.recording.locators import (best_effort, false_positive, inline_nth,
-                                            pick_for, pool_for)
+                                            pick_for, picked_candidate, pool_for)
 from app.services.recording.captcha_ts import CAPTCHA_TS
 from app.services.recording.files_bundle import FILES_PY, FILES_TS
 from app.services.recording.slider_bundle import SLIDER_PY
@@ -696,24 +696,11 @@ def _pick_locator(target, framework):
     两边各写一份判断迟早会「弹窗说 A、生成写 B」。
     """
     counted = target.get('candidates') or []
-    # 用户看过框、亲手挑过的，优先于任何自动选择：他选的是这条候选的第 index 个，
-    # 换一条候选就不是同一个元素（不同选择器的匹配顺序不一样）。
-    picked = target.get('chosen')
-    if picked:
-        allowed = {c['kind'] for c in pool_for(framework, counted)}
-        hit = next((c for c in counted if c['desc'] == picked.get('desc')), None)
-        if hit is not None and hit['kind'] in allowed:
-            hit_count = hit.get('count') or 0
-            if hit_count > 1:
-                return hit, picked.get('index'), 'chosen'
-            if hit_count == 1 and picked.get('index') is None:
-                # 手动选了一条本来就唯一的候选：没有「第几个」可言，index 必须留空，
-                # 否则会写出 .nth(0) —— 对唯一匹配来说既多余，又可能把语义改掉。
-                return hit, None, 'chosen'
-            # 剩下两种都不采用：
-            #   count == 1 但当初选的是「第 3 个」——匹配数变少了，那个序号已经指向别人；
-            #   count == 0——选它必然失败。
-            # 都落回自动选择，界面上的「存在·唯一」和真正写进脚本的才是同一个东西。
+    # 用户看过框、亲手挑过的，优先于任何自动选择。规则统一放在 locators 里，
+    # 回放走的是同一个函数——否则会出现「界面显示 A、回放跑 B」。
+    picked = picked_candidate(target, framework)
+    if picked is not None:
+        return picked, picked.get('index'), 'chosen'
     chosen = pick_for(framework, counted)
     if chosen is not None:
         return chosen, None, 'unique'

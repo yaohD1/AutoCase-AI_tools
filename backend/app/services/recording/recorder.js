@@ -484,6 +484,7 @@
     .ac-badge.ok { background: rgba(28,138,74,.96); }
     .ac-badge.warn { background: rgba(190,103,0,.96); }
     .ac-badge.bad { background: rgba(196,42,35,.96); }
+    .ac-badge.is-big { padding: 9px 13px; border-radius: 9px; font-size: 13px; letter-spacing: .2px; }
   `;
 
   const isHudEvent = (e) => {
@@ -511,17 +512,18 @@
       badge.className = 'ac-badge';
       hudRoot.appendChild(badge);
     }
-    badge.className = 'ac-badge ' + (payload.tone || 'ok');
+    badge.className = 'ac-badge ' + (payload.tone || 'ok') + (payload.big ? ' is-big' : '');
     badge.textContent = payload.text || '';
     const point = lastPoint || { x: 24, y: 96 };
-    const x = Math.min(Math.max(8, point.x + 14), window.innerWidth - 280);
+    // 收起面板后弹的是加粗版，文案更长；右边留够宽度，别让它在屏幕边缘被裁掉。
+    const x = Math.min(Math.max(8, point.x + 14), Math.max(8, window.innerWidth - 320));
     const y = Math.max(8, point.y - 38);
     badge.style.left = x + 'px';
     badge.style.top = y + 'px';
     badge.style.opacity = '1';
     if (lastEl) flash(lastEl, payload.tone || 'ok');
     clearTimeout(badgeTimer);
-    badgeTimer = setTimeout(() => { badge.style.opacity = '0'; }, 1700);
+    badgeTimer = setTimeout(() => { badge.style.opacity = '0'; }, payload.hold || 1700);
   };
 
   const renderHud = () => {
