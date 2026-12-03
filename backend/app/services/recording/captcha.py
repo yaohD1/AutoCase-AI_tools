@@ -36,7 +36,7 @@ from PIL import Image
 from app.services import models_config
 from app.services.recording import yieldpoint
 # 超时与「拒答特征」跟滑块共用一份：两边问的是同一个视觉模型，判法不该有两个版本。
-from app.services.recording.slider import MODEL_TIMEOUT, REFUSAL_WORDS
+from app.services.recording.slider import STEP_TIMEOUT, REFUSAL_WORDS
 
 logger = logging.getLogger(__name__)
 
@@ -260,11 +260,13 @@ def enlarge(png, scale=SCALE):
     return buf.getvalue(), width, height
 
 
-def ask_model(png, charset='digits', length=0, ref=None, stop=None, pump=None):
+def ask_model(png, charset='digits', length=0, ref=None, stop=None, pump=None, timeout=None):
     """问视觉模型要验证码，返回 (code, 说明)。失败抛 CaptchaError。
 
-    `stop` / `pump` 透传给 yieldpoint：等模型的这 25 秒里，界面上的收起/停止还能生效。
+    `timeout` 是这一步的剩余预算，空则用 STEP_TIMEOUT。
+    `stop` / `pump` 透传给 yieldpoint：等模型的时间里，界面上的收起/停止还能生效。
     """
+    timeout = int(timeout or STEP_TIMEOUT)
     ref = ref or models_config.slider_model()
     if not ref:
         raise CaptchaError('没有配置视觉模型。请到录制回放页的设置里选一个能看图的模型。')
@@ -287,14 +289,14 @@ def ask_model(png, charset='digits', length=0, ref=None, stop=None, pump=None):
                'Content-Type': 'application/json'}
     try:
         resp = yieldpoint.call(lambda: requests.post(url, headers=headers, json=body,
-                                                     timeout=MODEL_TIMEOUT),
-                               stop=stop, pump=pump, deadline=MODEL_TIMEOUT + 8)
+                                                     timeout=timeout),
+                               stop=stop, pump=pump, deadline=timeout + 8)
     except yieldpoint.WaitTimeout as exc:
         raise CaptchaError('视觉模型 %g 秒没有响应（%s）。到设置里换一个能看图的模型，或稍后再试。'
-                           % (MODEL_TIMEOUT, ref)) from exc
+                           % (timeout, ref)) from exc
     except requests.Timeout as exc:
         raise CaptchaError('视觉模型 %g 秒没有响应（%s）。到设置里换一个能看图的模型，或稍后再试。'
-                           % (MODEL_TIMEOUT, ref)) from exc
+                           % (timeout, ref)) from exc
     except requests.RequestException as exc:
         raise CaptchaError('调用视觉模型失败（%s）：%s' % (ref, _short(exc))) from exc
     if resp.status_code != 200:
@@ -418,7 +420,7 @@ def solve(page, config=None, on_tick=None, should_stop=None, pump=None):
       charset         digits | alnum | any，解析模型回话时用
       length          期望位数，0 = 不校验
       attempts        识别失败后最多刷新重试几次（默认 2）
-      timeout         单次等图片就绪的秒数（默认 20，目前只影响等待上限）
+      timeout         整步超时（默认 60）：识别、等图、刷新重试共用这一个预算
 
     **重试只覆盖识别失败**（返回空、位数不符）。「看错一位但位数正确」步骤自己
     发现不了 —— 那需要提交后看服务端提示，属于后续断言或提交闭环的职责。
@@ -432,16 +434,27 @@ def solve(page, config=None, on_tick=None, should_stop=None, pump=None):
     if charset not in CHARSETS:
         charset = 'digits'
     length = max(0, min(int(config.get('length') or 0), 12))
+    timeout = max(5, min(int(config.get('timeout') or STEP_TIMEOUT), 90))
     # 这一步指定的视觉模型；空表示用设置里的那个。
     model = str(config.get('model') or '').strip()[:200]
 
     started = time.perf_counter()
+    deadline = started + timeout
+
+    def left():
+        return deadline - time.perf_counter()
+
     reads = []
     reason = ''
 
     for attempt in range(1, attempts + 2):
         if should_stop:
             should_stop()
+        # 预算用完就别再开下一轮：重试只会把失败时间拖得更长。
+        if left() <= 0:
+            raise CaptchaError('这一步 %g 秒超时，验证码还没识别出来%s。'
+                               '到步骤里把「超时」调大，或换一个更快的模型。'
+                               % (timeout, '（%s）' % reason if reason else ''))
         # 识别一次要几秒，期间顺手把「收起面板 / 停止回放」这类命令做掉。
         if pump:
             pump()
@@ -455,11 +468,11 @@ def solve(page, config=None, on_tick=None, should_stop=None, pump=None):
                 raise CaptchaError('当前页面上没有找到验证码图片。请拾取一次验证码元素再试。')
             raise CaptchaError('按选择器没找到验证码元素：%s（页面可能还没加载完）' % selector)
 
-        if not wait_ready(page, item['el']):
+        if not wait_ready(page, item['el'], min(4.0, max(1.0, left()))):
             reason = '验证码图片没有加载出来'
             reads.append({'attempt': attempt, 'code': '', 'via': 'not-ready'})
             if attempt <= attempts:
-                fresh, _ = refresh(page, item, b'')
+                fresh, _ = refresh(page, item, b'', min(5.0, max(1.0, left())))
                 if fresh is None:
                     break
                 item = fresh
@@ -474,8 +487,17 @@ def solve(page, config=None, on_tick=None, should_stop=None, pump=None):
             continue
 
         big, width, height = enlarge(png)
-        code, note = ask_model(big, charset, length, ref=model or None,
-                               stop=should_stop, pump=pump)
+        try:
+            code, note = ask_model(big, charset, length, ref=model or None,
+                                   stop=should_stop, pump=pump,
+                                   timeout=max(1, left()))
+        except CaptchaError as exc:
+            # 预算被模型吃完了：报整步超时，别让人以为「配置是 89 秒」。
+            if left() <= 1:
+                raise CaptchaError(
+                    '这一步 %g 秒超时，验证码还没识别出来。到步骤里把「超时」调大，'
+                    '或换一个更快的模型。' % timeout) from exc
+            raise
         reads.append({'attempt': attempt, 'code': code, 'via': note})
         logger.info('验证码第 %d 次识别：%r（%s）', attempt, code, note)
 
@@ -505,7 +527,7 @@ def solve(page, config=None, on_tick=None, should_stop=None, pump=None):
         if attempt > attempts:
             break
         # 识别失败：刷新换一张再认。旧图上的答案可能本来就没认全，重试同图无意义。
-        fresh, _ = refresh(page, item, png)
+        fresh, _ = refresh(page, item, png, min(5.0, max(1.0, left())))
         if fresh is None:
             reason += '；刷新验证码失败'
             break

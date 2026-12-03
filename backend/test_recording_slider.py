@@ -244,6 +244,8 @@ class RetryTest(unittest.TestCase):
         with mock.patch.object(slider, 'find_scene', side_effect=[first, second]) as find, \
                 mock.patch.object(slider, 'ask_model',
                                   side_effect=[(120.0, 'm1'), (205.0, 'm2')]) as ask, \
+                mock.patch.object(slider, '_wait_result',
+                                  side_effect=[('fail', 0.2), ('pass', 0.2)]), \
                 mock.patch.object(slider.time, 'sleep', lambda *_: None):
             result = slider.solve(page, {'attempts': 1, 'timeout': 5})
 
@@ -263,15 +265,40 @@ class RetryTest(unittest.TestCase):
         page = _FakePage(self._png())
         with mock.patch.object(slider, 'find_scene', return_value=_scene()), \
                 mock.patch.object(slider, 'ask_model', return_value=(120.0, 'm')) as ask, \
+                mock.patch.object(slider, '_wait_result', return_value=('pass', 0.1)), \
                 mock.patch.object(slider.time, 'sleep', lambda *_: None):
             slider.solve(page, {'attempts': 0, 'timeout': 5, 'model': 'p/vision'})
         # 步骤上指定的模型要一路传到识别那一跳
         self.assertEqual(ask.call_args.kwargs.get('ref'), 'p/vision')
 
+    def test_one_budget_covers_model_and_judge(self):
+        """70 秒是整步预算：问模型和等判定都从这一个数里扣，不是各给一次。"""
+        page = _FakePage(self._png())
+        with mock.patch.object(slider, 'find_scene', return_value=_scene()), \
+                mock.patch.object(slider, 'ask_model', return_value=(120.0, 'm')) as ask, \
+                mock.patch.object(slider, '_wait_result',
+                                  return_value=('pass', 0.1)) as wait, \
+                mock.patch.object(slider.time, 'sleep', lambda *_: None):
+            slider.solve(page, {'attempts': 0, 'timeout': 70})
+        model_left = ask.call_args.kwargs.get('timeout')
+        judge_left = wait.call_args[0][2]
+        self.assertLessEqual(model_left, 70)
+        self.assertGreater(model_left, 60)
+        # 判定拿到的是扣掉识别之后的剩余，不会重新从 70 开始
+        self.assertLessEqual(judge_left, model_left)
+        self.assertGreater(judge_left, 60)
+
+    def test_budget_text_uses_the_configured_number(self):
+        """报错里的秒数要等于步骤里设的值，否则用户会以为配置没生效。"""
+        text = slider._budget_text(90, {'model': 89, 'judge': 0})
+        self.assertIn('90 秒超时', text)
+        self.assertIn('问模型 89 秒', text)
+
     def test_empty_step_model_falls_back_to_the_setting(self):
         page = _FakePage(self._png())
         with mock.patch.object(slider, 'find_scene', return_value=_scene()), \
                 mock.patch.object(slider, 'ask_model', return_value=(120.0, 'm')) as ask, \
+                mock.patch.object(slider, '_wait_result', return_value=('pass', 0.1)), \
                 mock.patch.object(slider.time, 'sleep', lambda *_: None):
             slider.solve(page, {'attempts': 0, 'timeout': 5})
         # 不指定就交给 ask_model 自己兜底（ref=None → 设置里的滑块模型）
@@ -284,6 +311,7 @@ class RetryTest(unittest.TestCase):
         with mock.patch.object(slider, 'find_scene',
                                side_effect=[_scene()] + [None] * 6), \
                 mock.patch.object(slider, 'ask_model', return_value=(120.0, 'm')), \
+                mock.patch.object(slider, '_wait_result', return_value=('fail', 0.1)), \
                 mock.patch.object(slider.time, 'sleep', lambda *_: None):
             with self.assertRaises(slider.SliderError) as ctx:
                 slider.solve(page, {'attempts': 2, 'timeout': 5})
@@ -295,6 +323,8 @@ class RetryTest(unittest.TestCase):
                                side_effect=[_scene(), _scene(connected=False)]), \
                 mock.patch.object(slider, 'ask_model',
                                   side_effect=[(120.0, 'm'), slider.SliderError('模型炸了')]), \
+                mock.patch.object(slider, '_wait_result',
+                                  side_effect=[('fail', 0.2), ('pass', 0.2)]), \
                 mock.patch.object(slider.time, 'sleep', lambda *_: None):
             result = slider.solve(page, {'attempts': 1, 'timeout': 5})
         self.assertTrue(result['ok'])

@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from app.services.recording import replay as replay_mod
-from app.services.recording.session import RecordingSession
+from app.services.recording.session import RecordingError, RecordingSession
 
 
 class FakePage:
@@ -50,6 +50,10 @@ def _session(steps):
     s.framework = 'playwright-ts'
     s.workspace = None
     s._last_activity = time.time()
+    # 面板默认展开；摆窗口要 win32，状态机测试里换成记录调用就够。
+    s._panel_hidden = False
+    s._replay_panel_auto = False
+    s._set_panel_mode_now = lambda hidden: {'panel_hidden': hidden}
     # 真的 _set_paused 会去 page.evaluate 开关注入脚本，这里只看标志位。
     s._set_paused = lambda on: setattr(s, '_paused', bool(on))
     # 接口层回给前端的是完整快照；状态机测试只关心 replay 那一块。
@@ -70,6 +74,39 @@ class ReplayHereTest(unittest.TestCase):
         self.assertFalse(snap['running'])
         # 回放期间必须停收步骤，否则系统自己的点击会被录成新步骤
         self.assertTrue(s._paused)
+
+    def test_panel_collapses_during_replay_and_restores(self):
+        """并排时页面只剩半屏，会掉进响应式断点把断言带偏：回放期间要收起来。"""
+        s = _session([_step(1)])
+        calls = []
+        s._set_panel_mode_now = lambda hidden: calls.append(hidden) or {'panel_hidden': hidden}
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)):
+            s._start_replay_now()
+            self.assertEqual(calls, [True])
+            s._replay_tick()
+        self.assertEqual(calls, [True, False])
+
+    def test_panel_restores_on_failure(self):
+        """失败时用户要看原因、要改定位，面板必须回来。"""
+        s = _session([_step(1)])
+        calls = []
+        s._set_panel_mode_now = lambda hidden: calls.append(hidden) or {'panel_hidden': hidden}
+        with mock.patch.object(replay_mod, '_run_step', side_effect=RuntimeError('挂了')):
+            s._start_replay_now()
+            s._replay_tick()
+        self.assertEqual(calls, [True, False])
+        self.assertEqual(s.replay_snapshot()['status'], 'failed')
+
+    def test_panel_already_hidden_is_left_alone(self):
+        """开始前就是收着的，那是用户自己的选择，结束后不该被我们撑开。"""
+        s = _session([_step(1)])
+        s._panel_hidden = True
+        calls = []
+        s._set_panel_mode_now = lambda hidden: calls.append(hidden) or {'panel_hidden': hidden}
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)):
+            s._start_replay_now()
+            s._replay_tick()
+        self.assertEqual(calls, [])
 
     def test_failure_stays_on_step(self):
         s = _session([_step(1), _step(2), _step(3)])
@@ -111,6 +148,20 @@ class ReplayHereTest(unittest.TestCase):
 
         self.assertEqual(ran, [2])
         self.assertEqual(s.replay_snapshot()['from_no'], 2)
+
+    def test_unknown_from_no_raises(self):
+        """起点编号不存在时必须报错，不能静默从第 1 步跑。
+
+        静默回退是最坏的结果：界面说「从第 30 步开始」，实际跑的是第 1 步，
+        用户会以为改的那一处没生效，白等一整轮。
+        """
+        s = _session([_step(1), _step(2)])
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)) as m:
+            with self.assertRaises(RecordingError) as ctx:
+                s._start_replay_now(from_no=99)
+            m.assert_not_called()
+        self.assertIn('第 99 步', str(ctx.exception))
+        self.assertIsNone(s._replay)
 
     def test_call_expanded_still_reports_origin_no(self):
         s = _session([_step(1), _step(2, 'call', action='a1'), _step(3)])

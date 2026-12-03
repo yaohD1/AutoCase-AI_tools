@@ -605,6 +605,8 @@ class RecordingSession(object):
         # 摆窗口时再乘显示器缩放比折成物理像素，两种模式看起来才一样宽。
         self._panel_width = int(panel_width) if isinstance(panel_width, int) else 520
         self._panel_hidden = False
+        # 回放期间自动收起面板的标记：只有「是我们收的」才由我们展开。
+        self._replay_panel_auto = False
         self._panel_context = None
         self._panel_page = None
         # 面板的「无壳窗口」形态（Windows + 有头）：独立 Chromium 实例跑 --app，
@@ -2711,7 +2713,9 @@ class RecordingSession(object):
                     # 拾取给的是绝对路径，200 字容易截断成非法选择器，放宽到 500。
                     'selector': str(config.get('selector') or '').strip()[:500],
                     'attempts': max(0, min(int(config.get('attempts') or 2), 5)),
-                    'timeout': max(5, min(int(config.get('timeout') or 20), 90)),
+                    # 整步超时：问模型 + 拖动 + 等判定 + 重试共用这一个预算。
+                    # 用户设 70，这一步就最多 70 秒（不是每段各 70）。
+                    'timeout': max(5, min(int(config.get('timeout') or 60), 90)),
                     # 这一步单独用的视觉模型（provider/model）。空 = 跟设置里的。
                     # 有的模型偶尔不响应，用户不想为了换一次模型去改全局设置。
                     'model': str(config.get('model') or '').strip()[:200],
@@ -2744,7 +2748,9 @@ class RecordingSession(object):
                     'charset': str(config.get('charset') or 'digits').strip()[:10],
                     'length': max(0, min(int(config.get('length') or 0), 12)),
                     'attempts': max(0, min(int(config.get('attempts') or 2), 5)),
-                    'timeout': max(5, min(int(config.get('timeout') or 20), 90)),
+                    # 整步超时：问模型 + 拖动 + 等判定 + 重试共用这一个预算。
+                    # 用户设 70，这一步就最多 70 秒（不是每段各 70）。
+                    'timeout': max(5, min(int(config.get('timeout') or 60), 90)),
                 },
             )
             self._insert_step(step, after_no)
@@ -3175,14 +3181,32 @@ class RecordingSession(object):
             raise RecordingError('还没有可回放的步骤')
         start = 0
         if from_no is not None and not fresh:
+            start = None
             for i, step in enumerate(steps):
                 if self._replay_origin_no(step) == int(from_no):
                     start = i
                     break
+            if start is None:
+                # 找不到就从第 1 步跑是最坏的结果：界面说「从第 30 步开始」，
+                # 实际跑的是第 1 步，用户会以为改的那一处没生效，白等一轮。
+                # 起点可能刚被删除，或者编号在插入/拖动后变了——直接说清楚。
+                raise RecordingError('找不到第 %s 步，可能刚被删除或编号变了' % from_no)
         # 回放期间必须停收步骤：系统自己的点击同样会走 expose_binding，
         # 不停的话就跑一步往列表里插一步。暂停态仍然允许拾取（见 _on_event），
         # 失败后改定位正好用得上。
         self._set_paused(True)
+        # 回放一开始把面板收起来，把整块宽度还给被测页面。
+        # 并排时页面只剩半屏，会掉进响应式断点：表格藏列、虚拟列表只渲染可见行、
+        # 同名节点多出来，断言就按「压缩后的页面」判断了（实测第 59 步的
+        # strict mode violation 就是这么来的）。跑完或失败再放回来——那时候
+        # 用户要看的是失败原因，不是页面。
+        self._replay_panel_auto = not bool(getattr(self, '_panel_hidden', False))
+        if self._replay_panel_auto:
+            try:
+                self._set_panel_mode_now(True)
+            except Exception:  # noqa: BLE001 - 收不起来也要继续跑，最多还是原来的宽度
+                logger.warning('回放开始时收起面板失败', exc_info=True)
+                self._replay_panel_auto = False
         self._replay = {
             'running': True,
             'status': 'running',
@@ -3240,14 +3264,26 @@ class RecordingSession(object):
             pass
 
     def _replay_restore_timeout(self):
-        if self._context is None:
+        if self._context is not None:
+            for page in list(self._context.pages):
+                try:
+                    page.set_default_timeout(DEFAULT_TIMEOUT)
+                    page.set_default_navigation_timeout(DEFAULT_TIMEOUT)
+                except Exception:  # noqa: BLE001
+                    pass
+        # 顺带收尾面板：这个方法在通过 / 失败 / 停止三条出口上都会走到，
+        # 放这里就不用每个出口各写一遍（少一个出口漏写，面板就永远收着）。
+        self._replay_panel_end()
+
+    def _replay_panel_end(self):
+        """回放结束把面板放回来。开始前就收着的不动——那是用户自己的选择。"""
+        if not getattr(self, '_replay_panel_auto', False):
             return
-        for page in list(self._context.pages):
-            try:
-                page.set_default_timeout(DEFAULT_TIMEOUT)
-                page.set_default_navigation_timeout(DEFAULT_TIMEOUT)
-            except Exception:  # noqa: BLE001
-                pass
+        self._replay_panel_auto = False
+        try:
+            self._set_panel_mode_now(False)
+        except Exception:  # noqa: BLE001 - 放不回来不该影响回放结论
+            logger.warning('回放结束后展开面板失败', exc_info=True)
 
     def _replay_tick(self):
         st = getattr(self, '_replay', None)

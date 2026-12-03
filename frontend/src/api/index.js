@@ -356,7 +356,7 @@ batchDeleteTestcases(ids) {
   moveRecordingStep(no, direction) {
     return api.post(`/automation/recording/steps/${no}/move`, { direction })
   },
-  // 就地回放：在录制用的浏览器里跑，不新开窗口。from_no 给了就是从这步接着跑。
+  // 即时回放：在录制用的浏览器里跑，不新开窗口。from_no 给了就是从这步接着跑。
   // 请求本身只负责「开始」，跑的过程靠轮询 snapshot.replay 看进度。
   startRecordingReplay({ from_no = null, fresh = false } = {}) {
     return api.post('/automation/recording/replay/start', { from_no, fresh })

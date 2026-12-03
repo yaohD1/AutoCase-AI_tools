@@ -55,10 +55,10 @@ HANDLE_SELECTORS = (
 # 特别注意别把「拖动滑块完成验证」这类**初始提示**收进来——它一直在页面上，
 # 收进来会让每次松手都立刻判失败。
 FAIL_WORDS = ('验证失败', '验证不通过')
-# 问模型最多等多久。原来是 180 秒：模型一旦不响应，这一步就卡三分钟，
-# 而命令队列跟着一起堵住（那时点「收起面板」「停止」都没反应）。
-# 实测可用的模型 5~10 秒就答完，25 秒足够，还不至于让人以为死机。
-MODEL_TIMEOUT = 30
+# 一步滑块的默认超时（秒）。这是**整步预算**：问模型、拖动、等判定、失败重试
+# 全算在这一个数里，不是每段各给一次。用户把步骤超时设成 70，意思就是「这一步
+# 最多 70 秒」，所以报错里的秒数必须和设置里的一致。
+STEP_TIMEOUT = 60
 # 安全策略拒答的常见说法。模型不肯答时 HTTP 是 200，正文是一句话，
 # 以前被当成「没解析出坐标」，报错看起来像定位失败。
 REFUSAL_WORDS = ('不能帮助', '不能提供', '无法帮助', '无法提供', '不能协助', '无法协助',
@@ -248,14 +248,17 @@ def _parse_x(text):
     return int(match.group(1)) if match else None
 
 
-def ask_model(png, width, height, ref=None, stop=None, pump=None):
+def ask_model(png, width, height, ref=None, stop=None, pump=None, timeout=None):
     """把截图发给视觉模型，要缺口左边缘的 x（原图坐标系）。
 
     返回 (x, 说明)。失败抛 SliderError。
 
+    `timeout` 是这一步的剩余预算，空则用 STEP_TIMEOUT。
+
     `stop` / `pump` 透传给 yieldpoint：请求期间每 200ms 让出一次，
-    这样等模型的这 25 秒里，界面上的收起面板 / 停止回放还能生效。
+    这样等模型的这段时间里，界面上的收起面板 / 停止回放还能生效。
     """
+    timeout = int(timeout or STEP_TIMEOUT)
     ref = ref or models_config.slider_model()
     if not ref:
         raise SliderError('没有配置滑块模型。请到录制回放页的设置里选一个能看图的模型。')
@@ -278,14 +281,14 @@ def ask_model(png, width, height, ref=None, stop=None, pump=None):
                'Content-Type': 'application/json'}
     try:
         resp = yieldpoint.call(lambda: requests.post(url, headers=headers, json=body,
-                                                     timeout=MODEL_TIMEOUT),
-                               stop=stop, pump=pump, deadline=MODEL_TIMEOUT + 8)
+                                                     timeout=timeout),
+                               stop=stop, pump=pump, deadline=timeout + 8)
     except yieldpoint.WaitTimeout as exc:
         raise SliderError('滑块模型 %g 秒没有响应（%s）。到设置里换一个能看图的模型，或稍后再试。'
-                          % (MODEL_TIMEOUT, ref)) from exc
+                          % (timeout, ref)) from exc
     except requests.Timeout as exc:
         raise SliderError('滑块模型 %g 秒没有响应（%s）。到设置里换一个能看图的模型，或稍后再试。'
-                          % (MODEL_TIMEOUT, ref)) from exc
+                          % (timeout, ref)) from exc
     except requests.RequestException as exc:
         raise SliderError('调用滑块模型失败（%s）：%s' % (ref, _short(exc))) from exc
     if resp.status_code != 200:
@@ -336,13 +339,14 @@ def _capture(page, scene):
     return png, clip
 
 
-def _read_gap(page, scene, model=None, stop=None, pump=None):
+def _read_gap(page, scene, model=None, stop=None, pump=None, model_timeout=None):
     """截图 + 问模型，返回 (缺口 x, 说明, 原图宽, clip)。
 
     单独抽出来是因为重试也要走一遍：失败后组件会重新出题，缺口位置已经变了。
 
     `model` 是这一步单独指定的视觉模型（`provider/model`）。空表示用设置里那个——
-    有些模型偶尔不响应，等到 20 秒超时才失败，用户希望能就地换一个重试。
+    有些模型偶尔不响应，用户希望能就地换一个重试。
+    `model_timeout` 是这一步配的「模型超时」，透传给 ask_model。
     """
     png, clip = _capture(page, scene)
     big, width, height = _enlarge(png)
@@ -352,7 +356,8 @@ def _read_gap(page, scene, model=None, stop=None, pump=None):
     logger.info('滑块识别：容器 %s×%s dpr=%s 图 %s×%s',
                 round(clip['width']), round(clip['height']),
                 _dpr(page), width, height)
-    x, note = ask_model(big, width, height, ref=model or None, stop=stop, pump=pump)
+    x, note = ask_model(big, width, height, ref=model or None, stop=stop, pump=pump,
+                        timeout=model_timeout)
     logger.info('滑块识别：模型给 x=%s（%s），耗时 %.1fs', round(x, 1), note,
                 time.perf_counter() - started)
     return x, note, width, clip
@@ -417,7 +422,22 @@ def _drag(page, scene, piece_offset, target):
     time.sleep(random.uniform(0.1, 0.16))
 
     _glide(page, start_x, start_y, start_x + PROBE_PX, start_y, steps=8)
+    time.sleep(0.06)
     moved = _piece_dx(scene['piece'], piece_start) if piece_start is not None else None
+    if moved is not None and abs(moved) < 2:
+        # 按住拖了 24px，拼图块一动没动：这不是「比例不对」，是拖动根本没被组件接收。
+        # 实测有的站点把按钮设成 pointer-events:none，鼠标命中的是下层图片，
+        # mousedown 到不了绑事件的那个元素。继续拖只会白等一整个预算，
+        # 最后报「模型没响应」——把方向指错到模型上，所以这里立刻停。
+        try:
+            page.mouse.up()
+        except Exception:  # noqa: BLE001 - 释放失败不影响报错
+            pass
+        raise SliderError(
+            '按住了滑块但拼图块没有移动：这个组件的拖动按钮没有接收模拟鼠标'
+            '（常见原因是按钮 pointer-events:none，事件被下层元素挡住）。'
+            '这不是模型的问题——模型给的坐标是 %s。可以先手工过一次滑块再继续回放。'
+            % round(target))
     ratio = 1.0
     if moved and moved > 4:
         ratio = moved / float(PROBE_PX)
@@ -466,41 +486,78 @@ def _wait_result(page, bg_el, timeout, should_stop=None, pump=None):
     return 'timeout', round(time.time() - started, 1)
 
 
+def _budget_text(budget, spent):
+    """整步预算用完时的说明。
+
+    秒数必须和用户在步骤里设的那个一致，否则又会回到「我设 70，为什么报 30」。
+    括号里的分解只是这个预算花到哪了，不是三个各自独立的超时。
+    """
+    parts = []
+    if spent.get('model', 0) >= 1:
+        parts.append('问模型 %.0f 秒' % spent['model'])
+    if spent.get('judge', 0) >= 1:
+        parts.append('等判定 %.0f 秒' % spent['judge'])
+    detail = '（%s）' % '、'.join(parts) if parts else ''
+    return ('这一步 %g 秒超时%s。到步骤里把「超时」调大，或换一个更快的模型。'
+            % (budget, detail))
+
+
 def solve(page, config=None, on_tick=None, should_stop=None, pump=None):
     """在当前页面过滑块。返回结果字典，不抛异常（除了真没找到滑块）。
 
     `config` 来自步骤里的 slider 字段：
       selector  手填的容器选择器，空则自动识别
       attempts  失败后最多重试几次（默认 2，即最多拖 3 次）
-      timeout   单次等结果的秒数（默认 20）
+      timeout   整步超时（默认 60）：问模型 + 拖动 + 等判定 + 重新识别，
+                所有环节共用这一个预算。用户设 70，这一步就最多花 70 秒。
 
     重试会重新出题、重新识别：组件复位后缺口位置变了，拿旧坐标再拖一次没有意义。
-    所以 attempts 同时也决定了最多问几次模型（每次 20 秒量级）。
+    预算耗尽就直接收工，不会为了走完重试次数硬撑。
 
     `on_tick` 在每次真正拖完、等结果前调用一次，供调用方出帧——
-    这个动作要 30 秒量级，中间不刷新画面用户会以为卡死。
+    这个动作要几十秒量级，中间不刷新画面用户会以为卡死。
     """
     config = config or {}
     attempts = max(0, min(int(config.get('attempts') or 2), 5))
-    timeout = max(5, min(int(config.get('timeout') or 20), 90))
+    budget = max(5, min(int(config.get('timeout') or STEP_TIMEOUT), 90))
     selector = str(config.get('selector') or '').strip()
     # 这一步指定的模型；空就是设置里那个。只在识别那一跳用得上。
     model = str(config.get('model') or '').strip()[:200]
 
     started = time.perf_counter()
+    deadline = started + budget
+    spent = {'model': 0.0, 'judge': 0.0}
+
+    def left():
+        return deadline - time.perf_counter()
+
     # 用户指定了选择器就以它为准：页面上有多个验证码时，「自动识别」挑最大的那个
     # 经常不是他想要的。选择器失效（元素暂时不在、写错了）才退回全局自动识别。
     scene = _locate(page, selector)
     if scene is None:
         raise SliderError('当前页面上没有找到滑块（没找到符合尺寸的 canvas 和拖动手柄）。')
 
-    ai_x, model_note, width, clip = _read_gap(page, scene, model, should_stop, pump)
+    read_started = time.perf_counter()
+    try:
+        ai_x, model_note, width, clip = _read_gap(page, scene, model, should_stop, pump,
+                                                  model_timeout=max(1, left()))
+    except SliderError as exc:
+        spent['model'] += time.perf_counter() - read_started
+        # 预算被模型这一跳吃完了：报「这一步 90 秒超时」，而不是「模型 89 秒没响应」。
+        # 后者会让人以为配置是 89，其实 89 只是扣掉定位/截图后剩下的。
+        if left() <= 1:
+            raise SliderError(_budget_text(budget, spent)) from exc
+        raise
+    spent['model'] += time.perf_counter() - read_started
     reads = [{'attempt': 1, 'x': round(ai_x, 1), 'via': 'model'}]
 
     last = {'verdict': 'timeout', 'wait': 0, 'ratio': 1.0, 'distance': 0, 'attempt': 0}
     for attempt in range(1, attempts + 2):
         if should_stop:
             should_stop()
+        # 预算用完了就别再开下一轮：剩下的重试只会把失败时间拖得更长。
+        if left() <= 0:
+            raise SliderError(_budget_text(budget, spent))
         if attempt > 1:
             # 失败后组件会重新出题：缺口位置已经变了，照旧坐标再拖一次只是
             # 把同一段轨迹交给它复判，白等一个超时。
@@ -521,14 +578,24 @@ def solve(page, config=None, on_tick=None, should_stop=None, pump=None):
                     '滑块没有通过，重试时组件已经从页面上消失了（可能被关掉或页面跳走）。'
                     '上一次识别的缺口坐标是 %s。' % round(ai_x))
             scene = fresh
+            read_started = time.perf_counter()
+            reread_error = None
             try:
-                ai_x, model_note, width, clip = _read_gap(page, scene, model, should_stop, pump)
+                ai_x, model_note, width, clip = _read_gap(page, scene, model, should_stop, pump,
+                                                          model_timeout=max(1, left()))
                 reads.append({'attempt': attempt, 'x': round(ai_x, 1), 'via': 'model'})
             except SliderError as exc:
+                reread_error = exc
+            spent['model'] += time.perf_counter() - read_started
+            if reread_error is not None:
+                # 预算已经见底就别退回旧坐标硬拖了，直接报整步超时。
+                if left() <= 1:
+                    raise SliderError(_budget_text(budget, spent)) from reread_error
                 ai_x = _nudge(ai_x, width)
                 reads.append({'attempt': attempt, 'x': round(ai_x, 1),
-                              'via': 'fallback', 'why': _short(exc, 60)})
-                logger.warning('第 %d 次重试重新识别失败，沿用上次坐标：%s', attempt, exc)
+                              'via': 'fallback', 'why': _short(reread_error, 60)})
+                logger.warning('第 %d 次重试重新识别失败，沿用上次坐标：%s',
+                               attempt, reread_error)
         bg_box = scene['bg']['box']
         clip = {'x': bg_box['x'], 'y': bg_box['y'],
                 'width': bg_box['width'], 'height': bg_box['height']}
@@ -539,7 +606,9 @@ def solve(page, config=None, on_tick=None, should_stop=None, pump=None):
                 on_tick()
             except Exception:  # noqa: BLE001 - 出帧失败不该打断求解
                 pass
-        verdict, wait = _wait_result(page, scene['bg']['el'], timeout, should_stop, pump)
+        judge_started = time.perf_counter()
+        verdict, wait = _wait_result(page, scene['bg']['el'], max(1, left()), should_stop, pump)
+        spent['judge'] += time.perf_counter() - judge_started
         last = {'verdict': verdict, 'wait': wait, 'ratio': round(ratio, 4),
                 'distance': round(distance), 'attempt': attempt}
         if verdict == 'pass':
@@ -560,7 +629,8 @@ def solve(page, config=None, on_tick=None, should_stop=None, pump=None):
         result['error'] = {
             'fail': '拖到了位置但组件判定不对（缺口坐标 %s，实测比例 %s）。'
                     % (result['ai_x'], result['ratio']),
-            'timeout': '拖完 %s 秒仍没有结果，可能组件没接收这次拖动。' % timeout,
+            'timeout': '这一步 %s 秒的超时用完了，组件还没给结论（拖完等了 %s 秒）。'
+                       % (budget, last['wait']),
         }.get(last['verdict'], '滑块没有通过。')
     return result
 

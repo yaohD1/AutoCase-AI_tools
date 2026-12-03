@@ -664,7 +664,7 @@
             >
               {{ paused ? '继续' : '暂停' }}
             </el-button>
-            <!-- 就地回放：在同一个录制窗口里跑，失败停在那一步、不关浏览器。
+            <!-- 即时回放：在同一个录制窗口里跑，失败停在那一步、不关浏览器。
                  这是和「调试回放」页的根本区别——那边另起浏览器出报告，这边留着现场改。 -->
             <el-button
               v-if="isRecording && !panelFloat"
@@ -680,7 +680,7 @@
                     : '在当前录制窗口里从第 1 步跑一遍；失败停在原地，可以直接改定位或补一步')"
               @click="replayRunning ? stopReplay() : replayFresh()"
             >
-              {{ replayStopping ? '正在停止…' : (replayRunning ? '停止回放' : '就地回放') }}
+              {{ replayStopping ? '正在停止…' : (replayRunning ? '停止回放' : '即时回放') }}
             </el-button>
             <!-- 拾取元素从这一排拿掉了：换元素走步骤行里的「编辑」，顶部「更多」菜单里
                  也还留着一个入口。工具栏少一格，按钮正好排成三列。 -->
@@ -894,6 +894,7 @@
               第 {{ replayFailedNo }} 步失败：{{ shortError(replay.error) }}
             </span>
             <span class="replay-scope-actions">
+              <el-button text size="small" @click="focusStep(replayFailedNo)">定位</el-button>
               <el-button text size="small" @click="replayFrom(replayFailedNo)">从这步再跑</el-button>
               <el-button text size="small" @click="replayFresh">从头再跑</el-button>
             </span>
@@ -1326,6 +1327,16 @@
                       v-if="insertAfterNo !== null"
                       command="anchorOff"
                     >结束就地续录，回到末尾</el-dropdown-item>
+                    <!-- 从任意一步起步：失败之后最常见的诉求不是「重跑失败那一步」，
+                         而是「退回到前几步、把页面自己调好、从那里往后跑」。
+                         浏览器不动，所以起点靠用户自己摆——不预判、不自动导航。 -->
+                    <el-dropdown-item
+                      command="replayFrom"
+                      :disabled="!canReplayHere || replayRunning || replayStopping"
+                      :title="canReplayHere
+                        ? '浏览器保持当前页面，从这一步往后跑；需要它已经是上一步跑完的样子'
+                        : '需要录制中且浏览器开着'"
+                    >从这一步开始回放</el-dropdown-item>
                     <el-dropdown-item command="assert" divided>插入断言</el-dropdown-item>
                     <el-dropdown-item command="sleep">插入固定等待</el-dropdown-item>
                     <el-dropdown-item command="reload" divided>插入刷新页面</el-dropdown-item>
@@ -1623,7 +1634,7 @@
                 size="small"
               />
               <span class="poll-unit">次</span>
-              <span class="poll-label" style="margin-left: 14px">单次超时</span>
+              <span class="poll-label" style="margin-left: 14px">超时</span>
               <el-input-number
                 v-model="draft.sliderTimeout"
                 :min="5"
@@ -1635,7 +1646,7 @@
               <span class="poll-unit">秒</span>
             </div>
             <div class="field-hint">
-              单次 20–40 秒 · 重试 2 次，上限约 2 分钟
+              整步上限：问模型、拖动、等判定、重试都算在这一个时间里，超了就停。
             </div>
             <!-- 模型单独放在这一步上：有的模型偶尔不响应，等 20 秒超时才报错，
                  为了换一次模型去改全局设置太绕。空 = 跟设置里的滑块模型。 -->
@@ -1732,7 +1743,7 @@
                 style="width: 92px"
               />
               <span class="poll-unit">次</span>
-              <span class="poll-label" style="margin-left: 14px">单次超时</span>
+              <span class="poll-label" style="margin-left: 14px">超时</span>
               <el-input-number
                 v-model="draft.captchaTimeout"
                 :min="5"
@@ -1745,7 +1756,7 @@
               <span class="poll-unit">秒</span>
             </div>
             <div class="field-hint">
-              位数 0 为不校验；不符则刷新重试 · 单次 6–10 秒 · <b>仅填码，不提交</b>
+              位数 0 为不校验；不符则刷新重试 · 识别和重试共用这一个时长 · <b>仅填码，不提交</b>
             </div>
             <div class="slider-field">
               <span class="poll-label">识别模型</span>
@@ -3454,6 +3465,7 @@
               size="small"
               :placeholder="field.placeholder || ''"
               :disabled="!!actionStepEdit.hints[field.key]"
+              @blur="field.kind === 'number' ? clampActionNumber(field) : null"
             />
             <div v-if="actionStepEdit.hints[field.key]" class="field-hint">{{ actionStepEdit.hints[field.key] }}</div>
             <div v-else-if="field.hint" class="field-hint">{{ field.hint }}</div>
@@ -4328,6 +4340,30 @@ watch(() => replay.value?.current, (no) => {
     const el = timelineEl.value?.querySelector(`[data-step-no="${no}"]`)
     if (el) el.scrollIntoView({ block: 'nearest' })
   })
+})
+
+// 把某一步滚到视野中间。失败定位和顶部条的「定位」都走这里：
+// 段折叠着就先展开——元素不在 DOM 里时 querySelector 什么也拿不到。
+function focusStep(no) {
+  const target = Number(no)
+  if (!target) return
+  const step = steps.value.find((s) => s.no === target)
+  if (!step) return
+  if (step.group && collapsedGroups.value.has(step.group)) {
+    collapsedGroups.value.delete(step.group)
+  }
+  nextTick(() => {
+    const el = timelineEl.value?.querySelector(`[data-step-no="${target}"]`)
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  })
+}
+
+// 回放一失败，面板才刚从屏幕右缘移回来，用户第一眼应该看到断在哪里，
+// 而不是列表顶部。监听「状态变成 failed」而不是单看 failed_no：
+// 同一步第二次失败编号没变，只盯编号不会触发。
+watch(() => [replay.value?.status, replay.value?.failed_no], ([status, no], [prevStatus]) => {
+  if (status !== 'failed' || prevStatus === 'failed') return
+  focusStep(no)
 })
 
 // 不 await：回放正在执行的这一步要跑完才会轮到这条命令（最长 10s）。
@@ -6916,22 +6952,37 @@ const ACTION_STEP_FIELDS = {
   assert: ACTION_POLL_FIELDS,
   wait: ACTION_POLL_FIELDS,
   slider: [
-    { key: 'attempts', label: '失败重试次数', kind: 'number' },
-    { key: 'timeout', label: '单次超时（秒）', kind: 'number' },
+    { key: 'attempts', label: '失败重试次数', kind: 'number', min: 0, max: 5 },
+    { key: 'timeout', label: '整步超时（秒）', kind: 'number', min: 5, max: 90 },
     { key: 'model', label: '识别模型', kind: 'model' }
   ],
   captcha: [
     { key: 'charset', label: '字符集', kind: 'select', options: ['digits', 'alnum', 'any'],
       optionLabels: { digits: '纯数字', alnum: '数字+字母', any: '任意字符' } },
-    { key: 'length', label: '位数（0 = 不校验）', kind: 'number' },
-    { key: 'attempts', label: '失败重试次数', kind: 'number' },
-    { key: 'timeout', label: '单次超时（秒）', kind: 'number' },
+    { key: 'length', label: '位数（0 = 不校验）', kind: 'number', min: 0, max: 12 },
+    { key: 'attempts', label: '失败重试次数', kind: 'number', min: 0, max: 5 },
+    { key: 'timeout', label: '整步超时（秒）', kind: 'number', min: 5, max: 90 },
     { key: 'model', label: '识别模型', kind: 'model' }
   ]
 }
 const actionStepEdit = reactive({
   visible: false, index: -1, fields: [], values: {}, hints: {}, title: ''
 })
+
+// 动作里的数字字段是普通输入框（没有 max）。失焦时自己夹一次并提示，
+// 否则填 180 会先存进动作定义，再被后端静默改成 90——用户以为设成了 180。
+function clampActionNumber(field) {
+  if (field.max == null) return
+  const raw = actionStepEdit.values[field.key]
+  if (raw === '' || raw == null) return
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return
+  const min = field.min ?? 0
+  const fixed = Math.min(Math.max(num, min), field.max)
+  if (fixed === num) return
+  actionStepEdit.values[field.key] = fixed
+  ElMessage.info(`${field.label.replace(/（.*?）/g, '')} 的范围是 ${min}~${field.max}，已调整为 ${fixed}`)
+}
 
 function actionStepFields(step) {
   return ACTION_STEP_FIELDS[(step && step.type) || ''] || []
@@ -7012,7 +7063,13 @@ function submitActionStepEdit() {
         ElMessage.warning(field.label + ' 必须是数字')
         return
       }
-      if (num !== Number(now)) changes[field.key] = num
+      // 兜底：blur 没触发时（比如程序化关闭弹窗）也要夹住，别把超限值交给后端
+      const low = field.min ?? 0
+      const fixed = field.max == null ? num : Math.min(Math.max(num, low), field.max)
+      if (fixed !== num) {
+        ElMessage.info(`${field.label.replace(/（.*?）/g, '')} 的范围是 ${low}~${field.max}，已调整为 ${fixed}`)
+      }
+      if (fixed !== Number(now)) changes[field.key] = fixed
       continue
     }
     const text = String(next == null ? '' : next).trim()
@@ -7867,10 +7924,10 @@ function openDraft(kind, afterNo = null, editNo = null) {
     state: 'load',
     readyTimeout: READY_TIMEOUT_DEFAULT,
     // 滑块验证：留空 = 运行时按 canvas 尺寸自动识别；拾取后填的是「验证码在哪」。
-    // 重试 2 次、单次 20 秒是实测够用的组合（一次约 30 秒）。
+    // 重试 2 次、模型超时 60 秒是实测够用的组合（模型一般 5~10 秒答完）。
     sliderSelector: '',
     sliderAttempts: 2,
-    sliderTimeout: 20,
+    sliderTimeout: 60,
     // 空 = 跟设置里的滑块模型；非空是这一步专用的（解决「那个模型今天不响应」）
     sliderModel: '',
     sliderPicked: '',
@@ -7881,7 +7938,7 @@ function openDraft(kind, afterNo = null, editNo = null) {
     captchaCharset: 'digits',
     captchaLength: 0,
     captchaAttempts: 2,
-    captchaTimeout: 20,
+    captchaTimeout: 60,
     // 空 = 跟设置里的滑块模型（验证码和滑块共用同一个视觉模型配置）
     captchaModel: '',
     captchaPicked: '',
@@ -7988,7 +8045,7 @@ function openDraftForStep(step) {
     const cfg = step.slider || {}
     d.sliderSelector = cfg.selector || ''
     d.sliderAttempts = cfg.attempts == null ? 2 : Number(cfg.attempts)
-    d.sliderTimeout = cfg.timeout == null ? 20 : Number(cfg.timeout)
+    d.sliderTimeout = cfg.timeout == null ? 60 : Number(cfg.timeout)
     d.sliderModel = cfg.model || ''
   } else if (kind === 'captcha') {
     const cfg = step.captcha || {}
@@ -7997,7 +8054,7 @@ function openDraftForStep(step) {
     d.captchaCharset = cfg.charset || 'digits'
     d.captchaLength = cfg.length == null ? 0 : Number(cfg.length)
     d.captchaAttempts = cfg.attempts == null ? 2 : Number(cfg.attempts)
-    d.captchaTimeout = cfg.timeout == null ? 20 : Number(cfg.timeout)
+    d.captchaTimeout = cfg.timeout == null ? 60 : Number(cfg.timeout)
     d.captchaModel = cfg.model || ''
   } else if (kind === 'upload') {
     const file = step.file || {}
@@ -8348,9 +8405,34 @@ function onInsertCommand(kind, afterNo) {
   if (actionEditBlocked()) return
   if (kind === 'anchor') return setInsertAnchor(afterNo)
   if (kind === 'anchorOff') return setInsertAnchor(null)
+  if (kind === 'replayFrom') return confirmReplayFrom(afterNo)
   if (kind === 'reload') return insertReload(afterNo)
   if (kind === 'close') return insertClose(afterNo)
   openDraft(kind, afterNo)
+}
+
+// 从任意一步起步。确认只占一行，不预判变量和页面状态——起点太靠后会缺变量
+// （前面的「提取变量」不执行），第 52 步的断言会报一个只有变量名的错，
+// 看到那个就往后退几步，别当成定位失效。
+async function confirmReplayFrom(no) {
+  const tail = steps.value.filter((s) => s.no >= no).length
+  const hint = no > 1
+    ? `需要它已经是第 ${no - 1} 步跑完的样子——不对就先用页面自己调。`
+    : '会先清成空白页，再按第 1 步重新打开起始地址。'
+  try {
+    await ElMessageBox.confirm(
+      `从这里往后跑 ${tail} 步，浏览器保持当前页面。${hint}`,
+      `从第 ${no} 步开始回放？`,
+      { confirmButtonText: '开始', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch {
+    return
+  }
+  if (!canReplayHere.value) {
+    ElMessage.warning('浏览器已关闭，没法在这个窗口里回放')
+    return
+  }
+  return replayFrom(no)
 }
 
 

@@ -220,6 +220,7 @@ def make_step(step_type, no, target=None, value=None, label=None, url=None, page
     dialog 用 dialog 存 {'kind', 'message', 'action'}，value 另存一遍 action 便于前端直接读。
     call 是「调用一个具名动作」：action 指向动作 id，args 是这次调用的实参。
     slider 是滑块验证的配置：{'selector', 'attempts', 'timeout'}，selector 空表示自动识别。
+    timeout 是整步预算：问模型、拖动、等判定、重试共用这一个上限。
     captcha 是图形验证码的配置：{'selector', 'input_selector', 'charset', 'length', ...}，
     selector 空表示按常见图片命名猜一遍（猜不到会报错让人拾取，不静默跳过）。
     upload 的 file 是 {'path', 'name', 'size', 'sha256', 'selector'}：path 是工作区相对路径，
