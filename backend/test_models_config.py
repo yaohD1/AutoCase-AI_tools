@@ -145,6 +145,39 @@ class ModelsConfigTest(unittest.TestCase):
         self.assertEqual('Luna Pro', model['name'])
         self.assertEqual('gpt-6-luna', model['id'])
 
+    # ---------- 改名 ----------
+
+    def test_rename_global_model_writes_whitelist(self):
+        # 全局带的模型：删掉本地键会被深合并回来，只能靠 whitelist 裁掉旧 ID
+        moved = mc.rename_model('glob', 'gpt-6-sol', 'gpt-6-sol-v2')
+        self.assertEqual([], moved)
+        provider = next(p for p in mc.merged_view()['providers'] if p['id'] == 'glob')
+        ids = [m['id'] for m in provider['models']]
+        self.assertIn('gpt-6-sol-v2', ids)
+        self.assertNotIn('gpt-6-sol', ids)
+        self.assertIn('gpt-6-sol-v2', provider['whitelist'])
+        self.assertNotIn('gpt-6-sol', provider['whitelist'])
+
+    def test_rename_moves_default_ref(self):
+        mc.add_model('glob', 'gpt-6-mini')
+        mc.set_default('glob/gpt-6-mini')
+        moved = mc.rename_model('glob', 'gpt-6-mini', 'gpt-6-mini-v2')
+        self.assertIn('默认模型', moved)
+        view = mc.merged_view()
+        self.assertEqual('glob/gpt-6-mini-v2', view['default'])
+        ids = [m['id'] for p in view['providers'] if p['id'] == 'glob'
+               for m in p['models']]
+        self.assertIn('gpt-6-mini-v2', ids)
+        self.assertNotIn('gpt-6-mini', ids)
+
+    def test_rename_rejects_conflict_slash_and_missing(self):
+        with self.assertRaises(mc.ModelConfigError):
+            mc.rename_model('glob', 'gpt-6-luna', 'gpt-6-sol')
+        with self.assertRaises(mc.ModelConfigError):
+            mc.rename_model('glob', 'gpt-6-luna', 'a/b')
+        with self.assertRaises(mc.ModelConfigError):
+            mc.rename_model('glob', 'no-such-model', 'whatever')
+
     # ---------- 默认模型 / 解析 ----------
 
     def test_set_default_rejects_unknown(self):

@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from flask import Blueprint, current_app, jsonify, request, send_file
 
 from app.models import AutomationConfig, AutomationGeneration, Project, TestCase, db
+from app.services import models_config
 from app.services.opencode_runner import OpenCodeRunner, WorkspaceBusyError
 from app.utils.case_markdown import parse_cases, render_cases
 
@@ -398,7 +399,9 @@ def get_automation_config():
 
 
 _MODELS_CACHE = {'items': [], 'fetched_at': 0.0}
-_MODELS_CACHE_TTL = 300
+# 缓存只用来省下每次打开面板 1~2 秒的命令启动开销。原来 300 秒太长：设置页刚加的
+# 模型要等五分钟才出现在下拉里，看着就像「没加上」。
+_MODELS_CACHE_TTL = 60
 
 
 def _parse_model_lines(stdout):
@@ -418,6 +421,22 @@ def _parse_model_lines(stdout):
     return models
 
 
+def _models_env():
+    """跑 `opencode models` 时用的环境。
+
+    不传 OPENCODE_CONFIG 时 opencode 只读全局配置（~/.config/opencode/opencode.json），
+    设置页里添加的自定义服务一个都不会出现——它们只写在项目级的 opencode.models.json，
+    要靠这份合成配置才被认到。这里用和生成时同一个文件，两边的模型清单才对得上。
+    合成失败就退回默认查找：配置坏了不该让整页模型列表变空。
+    """
+    env = dict(os.environ)
+    try:
+        env['OPENCODE_CONFIG'] = str(models_config.runtime_config())
+    except Exception:  # noqa: BLE001
+        pass
+    return env
+
+
 @automation_bp.route('/automation/models', methods=['GET'])
 def list_automation_models():
     refresh = request.args.get('refresh') in ('1', 'true', 'yes')
@@ -427,7 +446,7 @@ def list_automation_models():
     binary = current_app.config.get('OPENCODE_BIN') or 'opencode'
     try:
         result = subprocess.run(
-            [binary, 'models'], capture_output=True, text=True,
+            [binary, 'models'], capture_output=True, text=True, env=_models_env(),
             encoding='utf-8', errors='replace', timeout=30
         )
     except (OSError, subprocess.SubprocessError) as exc:

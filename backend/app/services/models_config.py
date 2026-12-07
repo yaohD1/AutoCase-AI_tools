@@ -502,6 +502,103 @@ def update_model(pid, model_id, name=None, temperature=None, max_tokens=None,
         return merged_view()
 
 
+def _global_model_ids(pid):
+    """全局配置里这个服务带了哪些模型 ID。用来判断「删掉本地键会不会被合并回来」。"""
+    try:
+        glob = _read_json(global_path())
+    except ModelConfigError:
+        return set()
+    prov = ((glob.get('provider') or {}).get(pid) or {})
+    return set((prov.get('models') or {}).keys())
+
+
+def rename_model(pid, model_id, new_id, name=None, temperature=None,
+                 max_tokens=None, vision=None):
+    """把模型改成另一个 ID，并把引用一起搬过去。
+
+    `provider/model` 这个字符串不只存在于 models 的键上，还被默认模型、healer、
+    滑块模型三处引用。只改键会留下三个指向废墟的引用，opencode 那边直接报
+    「模型不存在」，而且要等下一次生成才暴露。所以改名和搬引用在同一把锁里做完。
+
+    返回被一起改写的引用名（给界面提示用），没改到任何引用就是空列表。
+    """
+    new_id = (new_id or '').strip()
+    old_id = (model_id or '').strip()
+    if not new_id or '/' in new_id or len(new_id) > 128:
+        raise ModelConfigError('模型 ID 不能为空、不能带 /，最长 128 字符')
+    if new_id == old_id:
+        update_model(pid, old_id, name=name, temperature=temperature,
+                     max_tokens=max_tokens, vision=vision)
+        return []
+    with _LOCK:
+        data = load_local()
+        provider = _require_local_provider(data, pid, allow_global_shadow=True)
+        models = provider.setdefault('models', {})
+        if old_id not in models:
+            raise ModelConfigError('模型「%s」不在本项目配置里，无法改名' % old_id)
+        if new_id in models:
+            raise ModelConfigError('这个服务下已经有模型「%s」了' % new_id)
+
+        entry = models.pop(old_id)
+        if isinstance(entry, dict):
+            # 显示名还是旧 ID 时跟着改；用户自己起过名字就别动，那是他写的。
+            current = str(entry.get('name') or '').strip()
+            if name is not None:
+                entry['name'] = (name or new_id).strip()
+            elif not current or current == old_id:
+                entry['name'] = new_id
+        else:
+            entry = {'name': (name or new_id).strip()}
+        models[new_id] = entry
+
+        # 全局配置里也有同名模型时，删掉本地键它马上会被深合并回来，旧 ID 还留在
+        # 列表里。这种情况只能改用 whitelist 裁剪（opencode 只认名单里的）：把当前
+        # 全部模型列进去、把旧 ID 换掉。没写 whitelist 就不动，免得平白收窄可用集合。
+        glob_ids = _global_model_ids(pid)
+        legacy = provider.get('whitelist')
+        if old_id in glob_ids:
+            current = [m['id'] for p in merged_view()['providers'] if p['id'] == pid
+                       for m in p['models']]
+            keep = [mid for mid in current if mid != old_id]
+            if new_id not in keep:
+                keep.append(new_id)
+            provider['whitelist'] = keep
+        elif isinstance(legacy, list):
+            if old_id in legacy:
+                legacy[legacy.index(old_id)] = new_id
+            elif new_id not in legacy:
+                legacy.append(new_id)
+
+        old_key = '%s/%s' % (pid, old_id)
+        new_key = '%s/%s' % (pid, new_id)
+        meta = data.setdefault('autocase', {}).setdefault('models', {})
+        row = meta.pop(old_key, None)
+        if not isinstance(row, dict):
+            row = {}
+        if temperature is not None:
+            row['temperature'] = temperature
+        if max_tokens is not None:
+            row['maxTokens'] = max_tokens
+        if vision is not None:
+            row['vision'] = bool(vision)
+        row.setdefault('vision', True)
+        meta[new_key] = row
+
+        moved = []
+        if str(data.get('model') or '').strip() == old_key:
+            data['model'] = new_key
+            moved.append('默认模型')
+        autocase = data.setdefault('autocase', {})
+        if str(autocase.get('healer_model') or '').strip() == old_key:
+            autocase['healer_model'] = new_key
+            moved.append('自愈模型')
+        if str(autocase.get('slider_model') or '').strip() == old_key:
+            autocase['slider_model'] = new_key
+            moved.append('滑块模型')
+        save_local(data)
+        return moved
+
+
 def remove_model(pid, model_id):
     """删模型。
 
@@ -665,8 +762,21 @@ def _connect_hint(status, code):
     if not status:
         return '请求未到达服务端：检查主机名是否可达、代理与 TLS 设置。'
     if status in (401, 403):
+        # 403 不一定是鉴权：DashScope 把「免费额度用完 / 仅免费额度模式」也报成 403
+        # （AllocationQuota.FreeTierOnly）。说成「密钥失效」会让人去重填一个本来就对的 Key。
+        code_text = str(code or '').lower()
+        if 'quota' in code_text or 'freetier' in code_text or 'balance' in code_text:
+            return '额度不足：这个模型不在免费额度内或额度已用完，需在服务商控制台充值，或关掉「仅免费额度」。'
         return '密钥未通过鉴权：可能已失效、被撤销，或与服务所在区域不匹配。'
     if status == 404:
+        # 404 有两种，含义完全不同：
+        #   1) 路径不对 —— Base URL 少了 /v1 或指到了别的端点；
+        #   2) 路径对、但没有这个模型 —— DashScope 这类网管把模型名错误报成
+        #      404 + model_not_found。
+        # 以前一律按「路径不存在」提示，实测填产品名（Qwen2.5-VL）时会被引去改
+        # 一个本来就对的 Base URL，越改越远。
+        if 'model' in str(code or '').lower():
+            return '模型名不存在：要填服务商接口里的 model ID（如 qwen-vl-plus），不是产品名。'
         return '接口路径不存在：Base URL 应指向 OpenAI 兼容接口的根路径，通常以 /v1 结尾。'
     if status == 429:
         return '请求被限流：稍后重试；持续出现时检查账号配额。'
@@ -897,14 +1007,18 @@ def test_connection(provider_id, model_id=None, api_key=None, base_url=None):
     # opencode 自带的免费模型（如 opencode/beam-free）不出现在任何一份配置里，
     # 它们由 opencode 自己的网关托管。这里必须单独说清：否则会报「尚未填写
     # API Key」，让人去翻一个根本没有 Key 字段的服务。
-    if not raw:
+    #
+    # 但「还没保存的新服务」是另一回事：弹窗里把 baseURL / Key 一起带过来时，
+    # 就该按临时配置发一次请求。以前这里一律按「配置里查不到」拒绝，等于把
+    # 新增服务的测试堵死——而新增时恰恰最需要先测一次。
+    if not raw and not (base and key):
         return bail('该服务不在本地或全局配置中，可能由 opencode 内置托管，无法直接测试。')
     if not key:
         return bail('尚未填写 API Key。')
     if not base:
         return bail('尚未填写 Base URL。')
     if not model:
-        return bail('该服务下没有可测试的模型。')
+        return bail('请填写要测试的模型名，例如 qwen-vl-plus。')
 
     url = base if base.endswith('/chat/completions') else base + '/chat/completions'
     out = _stream_once(url, key, model, with_usage=True)
@@ -917,6 +1031,79 @@ def test_connection(provider_id, model_id=None, api_key=None, base_url=None):
         if out.get('ok'):
             note = '服务端未接受 stream_options，已省略该参数重试；本次无 token 用量。'
     return _connect_result(out.get('ok'), provider_id or '', model, url, out, note)
+
+
+# 模型名里的这些词几乎总意味着「能读图」。只用来给下拉列表打个标、
+# 勾选加模型时预置「多模态」开关，判错了用户自己改一下就行，不参与任何校验。
+_VISION_WORDS = ('vl', 'vision', 'omni', 'image', 'multimodal')
+
+
+def _guess_vision(model_id):
+    parts = [p for p in model_id.lower().replace('_', '-').replace('.', '-').split('-') if p]
+    return any(word in parts for word in _VISION_WORDS)
+
+
+def list_remote_models(provider_id, api_key=None, base_url=None):
+    """拉服务商的 `GET {base}/models` 目录。
+
+    纯只读，不产生 token 消耗。存在的意义是：OpenAI 兼容网关的模型名无法靠猜
+    （同一家的 `Qwen2.5-VL` 是产品名、`qwen3.5-omni-flash` 才是请求名），
+    而不带模型的请求一律 400/404。把目录拉回来让人选，比反复试错便宜得多。
+    """
+    raw = _raw_provider(provider_id) if provider_id else {}
+    options = raw.get('options') or {}
+    key = api_key or options.get('apiKey')
+    base = (base_url or options.get('baseURL') or '').rstrip('/')
+
+    def bail(message, status=0, code='', hint=''):
+        return {'success': False, 'models': [], 'count': 0, 'status': status,
+                'code': code, 'error': message, 'hint': hint}
+
+    if not key:
+        return bail('尚未填写 API Key。')
+    if not base:
+        return bail('尚未填写 Base URL。')
+
+    url = base if base.endswith('/models') else base + '/models'
+    try:
+        resp = requests.get(url, headers={'Authorization': 'Bearer %s' % key,
+                                          'Accept': 'application/json'},
+                            timeout=_CONNECT_TIMEOUT)
+    except requests.RequestException as exc:
+        return bail('%s：%s' % (type(exc).__name__, str(exc)[:300]),
+                    hint=_connect_hint(0, ''))
+
+    if resp.status_code != 200:
+        out = _split_error(resp)
+        return bail(out['error'], out['status'], out['code'],
+                    _connect_hint(out['status'], out['code']))
+
+    try:
+        data = resp.json()
+    except ValueError:
+        return bail('服务端返回的不是 JSON，可能不是 OpenAI 兼容接口。')
+
+    items = data.get('data') if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        items = []
+    seen = set()
+    models = []
+    for item in items:
+        if isinstance(item, dict):
+            mid = item.get('id') or item.get('model') or ''
+        elif isinstance(item, str):
+            mid = item
+        else:
+            mid = ''
+        mid = str(mid).strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        models.append({'id': mid, 'vision': _guess_vision(mid)})
+    # 能读图的排前面：滑块/验证码这类场景要的就是它们，195 条里翻找太费劲。
+    models.sort(key=lambda m: (not m['vision'], m['id']))
+    return {'success': True, 'models': models, 'count': len(models),
+            'status': 200, 'code': '', 'error': '', 'hint': ''}
 
 
 # ---------------------------------------------------------------- 运行时配置

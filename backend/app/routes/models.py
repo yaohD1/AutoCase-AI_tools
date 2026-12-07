@@ -16,10 +16,12 @@ def _fail(exc):
     return jsonify({'error': str(exc)}), 400
 
 
-def _view():
+def _view(extra=None):
     view = models_config.merged_view()
     view['models'] = models_config.flat_models()
     view['refs'] = models_config.model_refs()
+    if extra:
+        view.update(extra)
     return jsonify(view), 200
 
 
@@ -117,6 +119,24 @@ def update_model(provider, model):
             vision=data.get('vision'),
         )
         return _view()
+    except ModelConfigError as exc:
+        return _fail(exc)
+
+
+@models_bp.route('/models/providers/<provider>/models/<path:model>/rename', methods=['POST'])
+def rename_model(provider, model):
+    """改模型 ID，连带默认模型 / 自愈 / 滑块三处引用一起搬。"""
+    data = request.get_json(silent=True) or {}
+    try:
+        moved = models_config.rename_model(
+            provider, model,
+            data.get('model') or '',
+            name=data.get('name'),
+            temperature=data.get('temperature'),
+            max_tokens=data.get('max_tokens'),
+            vision=data.get('vision'),
+        )
+        return _view({'renamed_refs': moved})
     except ModelConfigError as exc:
         return _fail(exc)
 
@@ -225,6 +245,26 @@ def test_model():
         result = models_config.test_connection(
             provider,
             model_id=(data.get('model') or '').strip() or None,
+            api_key=(data.get('api_key') or '').strip() or None,
+            base_url=(data.get('base_url') or '').strip() or None,
+        )
+        return jsonify(result), 200
+    except ModelConfigError as exc:
+        return _fail(exc)
+
+
+@models_bp.route('/models/remote', methods=['POST'])
+def remote_models():
+    """拉服务商的模型目录（只读，不消耗 token）。
+
+    和 /models/test 一样接受 `base_url` / `api_key` 临时覆盖，所以新增服务
+    在保存之前就能先看看这个网关到底挂了哪些模型。
+    """
+    data = request.get_json(silent=True) or {}
+    provider = (data.get('provider') or '').strip()
+    try:
+        result = models_config.list_remote_models(
+            provider,
             api_key=(data.get('api_key') or '').strip() or None,
             base_url=(data.get('base_url') or '').strip() or None,
         )

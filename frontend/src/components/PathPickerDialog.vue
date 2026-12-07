@@ -8,6 +8,7 @@
     destroy-on-close
     class="path-picker-dialog"
     modal-class="path-picker-modal"
+    :z-index="zIndex"
     :close-on-press-escape="!creating"
     @update:model-value="close"
     @open="onOpen"
@@ -145,7 +146,12 @@ const props = defineProps({
   workspace: { type: String, default: '' },
   framework: { type: String, default: 'robot-selenium' },
   startPath: { type: String, default: '' },
-  defaultName: { type: String, default: '' }
+  defaultName: { type: String, default: '' },
+  // 打开时预填的「新建文件名」。用来「换个目录但保持同名」：
+  // 不预填的话，用户要改的只是目录，却得把整个文件名再敲一遍。
+  initialName: { type: String, default: '' },
+  // 调用方可能处在自己的全屏浮层里（例如任务书），需要把弹窗压到它上面
+  zIndex: { type: Number, default: undefined }
 })
 const emit = defineEmits(['update:modelValue', 'select', 'loaded'])
 
@@ -257,7 +263,7 @@ async function submitDir() {
 function onOpen() {
   error.value = ''
   selectedFile.value = ''
-  newName.value = ''
+  newName.value = String(props.initialName || '').trim()
   go(props.startPath || '')
 }
 

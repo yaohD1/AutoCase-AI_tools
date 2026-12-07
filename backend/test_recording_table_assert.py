@@ -680,6 +680,12 @@ class ClickUntilVisibleTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.ns = {'__name__': 'TableLibrary'}
         exec(compile(table_bundle.TABLE_PY, 'TableLibrary.py', 'exec'), self.ns)
+        # 库里现在是直接拿 WebElement 点（为了接住 stale），不再走 Click Element 关键字，
+        # 所以点击次数要数在元素上。
+        self.element = mock.Mock()
+        self.lib = self.builtin.get_library_instance.return_value
+        self.lib.find_elements.return_value = [self.element]
+        self.lib.set_selenium_implicit_wait.return_value = 10
 
     def _calls(self, keyword):
         return [c for c in self.builtin.run_keyword.call_args_list if c[0][0] == keyword]
@@ -688,21 +694,22 @@ class ClickUntilVisibleTest(unittest.TestCase):
         # 触发器在 → 点一下 → 菜单项立刻出现
         self.builtin.run_keyword_and_return_status.side_effect = [True, True]
         self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
-        self.assertEqual(len(self._calls('Click Element')), 1)
-        # 成功路径不该再多走兜底等待
-        self.assertEqual(len(self.builtin.run_keyword.call_args_list), 1)
+        self.assertEqual(self.element.click.call_count, 1)
+        # 点击现在是直接调 WebElement，不走关键字；成功路径也不该走到兜底等待，
+        # 所以这里一次 run_keyword 都不该有。
+        self.assertEqual(len(self.builtin.run_keyword.call_args_list), 0)
 
     def test_retries_when_click_is_lost(self):
         # 触发器在 → 点（丢了）→ 触发器还在 → 再点一次，成功
         self.builtin.run_keyword_and_return_status.side_effect = [True, False, True, True]
         self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
-        self.assertEqual(len(self._calls('Click Element')), 2)
+        self.assertEqual(self.element.click.call_count, 2)
 
     def test_gives_up_with_menu_locator(self):
         # 触发器一直在，但菜单始终不弹：点两次，最后报菜单项
-        self.builtin.run_keyword_and_return_status.side_effect = [True, False, True, False]
+        self.builtin.run_keyword_and_return_status.side_effect = [True, False, False]
         self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
-        self.assertEqual(len(self._calls('Click Element')), 2)
+        self.assertEqual(self.element.click.call_count, 2)
         last = self.builtin.run_keyword.call_args_list[-1][0]
         self.assertEqual(last, ('Wait Until Element Is Visible', '${删除}', '2s'))
 
@@ -710,14 +717,36 @@ class ClickUntilVisibleTest(unittest.TestCase):
         # 触发器根本没出来：一次都不该点，报错指向触发器，而不是菜单项
         self.builtin.run_keyword_and_return_status.return_value = False
         self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
-        self.assertEqual(len(self._calls('Click Element')), 0)
+        self.assertEqual(self.element.click.call_count, 0)
+        self.assertEqual(self.lib.find_elements.call_count, 0)
         last = self.builtin.run_keyword.call_args_list[-1][0]
-        self.assertEqual(last, ('Wait Until Page Contains Element', '${更多}', '5s'))
+        self.assertEqual(last, ('Wait Until Page Contains Element', '${更多}', '0.5s'))
 
-    def test_rounds_can_come_from_robot_as_string(self):
+    def test_stale_click_is_retried_without_burning_rounds(self):
+        # 第一次点击时元素已被表格重绘换掉：这一下没点出去，应重找再点，
+        # 而且它不算「点了没反应」，不占 rounds 的次数。
+        from selenium.common.exceptions import StaleElementReferenceException
+        self.element.click.side_effect = [StaleElementReferenceException('stale'), None]
+        self.builtin.run_keyword_and_return_status.side_effect = [True, True, True]
+        self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
+        self.assertEqual(self.element.click.call_count, 2)
+        self.assertEqual(self.lib.find_elements.call_count, 2)
+
+    def test_stale_retries_have_a_cap(self):
+        # 页面一直重绘、每次都 stale：不能无限重试，补两次之后把异常抛出去。
+        from selenium.common.exceptions import StaleElementReferenceException
+        self.element.click.side_effect = StaleElementReferenceException('stale')
+        self.builtin.run_keyword_and_return_status.return_value = True
+        with self.assertRaises(StaleElementReferenceException):
+            self.ns['TableLibrary']().click_until_visible('${更多}', '${删除}')
+        self.assertEqual(self.element.click.call_count, 3)  # 首点 + 2 次补点
+
+    def test_trigger_is_waited_once_regardless_of_rounds(self):
+        # rounds 是「点击重试」的次数，不是「等触发器」的次数。触发器晚出现要靠
+        # trigger_timeout 一次等够（默认 5s）；等不到就是没有，重复等只是白花时间。
         self.builtin.run_keyword_and_return_status.return_value = False
         self.ns['TableLibrary']().click_until_visible('${a}', '${b}', rounds='3')
-        self.assertEqual(self.builtin.run_keyword_and_return_status.call_count, 3)
+        self.assertEqual(self.builtin.run_keyword_and_return_status.call_count, 1)
 
     def test_implicit_wait_is_disabled_then_restored(self):
         # 脚本头部设的 10 秒隐式等待会把 2 秒 timeout 吃掉：实测一次失败花 10.79 秒。

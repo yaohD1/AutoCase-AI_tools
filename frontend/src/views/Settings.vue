@@ -222,6 +222,7 @@
       width="480px"
       class="form-dialog"
       :close-on-click-modal="false"
+      append-to-body
     >
       <div class="form-block">
         <div class="form-field">
@@ -262,6 +263,57 @@
           </div>
           <el-input v-model="providerForm.npm" class="form-input" placeholder="@ai-sdk/openai" />
         </div>
+
+        <!-- 新服务下面还没有任何模型，而 OpenAI 兼容接口每次请求都必须带一个模型名：
+             不填这个框，测试发不出去，加完服务也是个空壳。填一次，测试和入库都用它。
+             名字别靠猜——拉一次 GET /models（只读、不花 token），直接从目录里选。 -->
+        <div v-if="!editingProvider" class="form-field">
+          <div class="form-label">
+            <span>模型 ID</span>
+            <span class="form-note">可拉取服务商目录后选，也能直接填</span>
+          </div>
+          <div class="model-id-row">
+            <el-select
+              v-model="providerForm.test_model"
+              class="model-id-select"
+              filterable
+              allow-create
+              default-first-option
+              :loading="loadingRemote"
+              placeholder="填 model ID，或点右侧拉取列表"
+            >
+              <el-option v-for="m in remoteModels" :key="m.id" :label="m.id" :value="m.id">
+                <span class="opt-id">{{ m.id }}</span>
+                <span v-if="m.vision" class="opt-tag">多模态</span>
+              </el-option>
+            </el-select>
+            <el-button
+              :loading="loadingRemote"
+              :disabled="!providerForm.base_url.trim() || !providerForm.api_key.trim()"
+              @click="fetchRemoteModels"
+            >拉取列表</el-button>
+          </div>
+          <div v-if="remoteHint" class="model-id-hint">{{ remoteHint }}</div>
+        </div>
+
+        <!-- 编辑时这里故意没有输入框：模型 ID 是模型条目的主键，改它等于删掉旧模型
+             再建一个新的，引用了旧 ID 的默认模型 / 滑块模型都会失效。要看当前有哪些
+             模型、要加或删，都在外面那张卡上。这里只负责说清「为什么改不了」。 -->
+        <div v-else class="form-field">
+          <div class="form-label">
+            <span>模型</span>
+            <span class="form-note">点「改」可以换 ID，引用会一起迁过去</span>
+          </div>
+          <div class="model-chips">
+            <div v-for="m in (editingProvider.models || [])" :key="m.id" class="mchip">
+              <span class="mchip-main"><span class="mono mchip-name">{{ m.id }}</span></span>
+              <button type="button" class="mchip-edit" @click="editModelFromService(m)">改</button>
+            </div>
+            <span v-if="!(editingProvider.models || []).length" class="mchip-empty">
+              还没加模型，保存后点卡片上的「加模型」
+            </span>
+          </div>
+        </div>
       </div>
 
       <template #footer>
@@ -280,21 +332,39 @@
       </template>
     </el-dialog>
 
-    <!-- ---------- 给服务加模型 ---------- -->
+    <!-- ---------- 加 / 改模型 ---------- -->
     <el-dialog
       v-model="showModelDialog"
-      :title="`给 ${modelProvider ? modelProvider.id : ''} 添加模型`"
+      :title="editingModel ? `编辑 ${editingModel.id}` : `给 ${modelProvider ? modelProvider.id : ''} 添加模型`"
       width="440px"
       class="form-dialog"
       :close-on-click-modal="false"
+      append-to-body
     >
       <div class="form-block">
         <div class="form-field">
           <div class="form-label">
             <span>模型 ID</span>
-            <span class="form-note">发给服务商的 model 名</span>
+            <span class="form-note">{{ editingModel ? '改 ID 会把默认模型 / 自愈 / 滑块的引用一起改过去' : '可拉取服务商目录后选，也能直接填' }}</span>
           </div>
-          <el-input v-model="modelForm.model" class="form-input" placeholder="如 gpt-6-luna" />
+          <div class="model-id-row">
+            <el-select
+              v-model="modelForm.model"
+              class="model-id-select"
+              filterable
+              allow-create
+              default-first-option
+              :loading="loadingRemote"
+              placeholder="如 gpt-6-luna"
+            >
+              <el-option v-for="m in remoteModels" :key="m.id" :label="m.id" :value="m.id">
+                <span class="opt-id">{{ m.id }}</span>
+                <span v-if="m.vision" class="opt-tag">多模态</span>
+              </el-option>
+            </el-select>
+            <el-button :loading="loadingRemote" @click="fetchProviderRemote">拉取列表</el-button>
+          </div>
+          <div v-if="remoteHint" class="model-id-hint">{{ remoteHint }}</div>
         </div>
 
         <div class="form-field">
@@ -344,7 +414,7 @@
           <div class="foot-left"></div>
           <div class="foot-right">
             <el-button @click="showModelDialog = false">取消</el-button>
-            <el-button type="primary" @click="saveModel">添加</el-button>
+            <el-button type="primary" @click="saveModel">{{ editingModel ? '保存' : '添加' }}</el-button>
           </div>
         </div>
       </template>
@@ -411,16 +481,22 @@ const editingProvider = ref(null)
 const providerForm = ref(emptyProviderForm())
 const testing = ref(false)
 const testResult = ref(null)
+// 服务商的模型目录（GET /models 的结果）。只在新增服务时用：编辑时不改模型 ID。
+const remoteModels = ref([])
+const loadingRemote = ref(false)
+const remoteHint = ref('')
 // 模型胶囊上正在测的那一个，空串表示空闲。同一时刻只测一个：连点几个会
 // 并发打好几次真实请求，提示也会互相盖掉。
 const testingModel = ref('')
 
 const showModelDialog = ref(false)
 const modelProvider = ref(null)
+// 非空表示「编辑已有模型」：此时 ID 可改，保存走 rename（引用一起迁移）。
+const editingModel = ref(null)
 const modelForm = ref(emptyModelForm())
 
 function emptyProviderForm() {
-  return { provider: '', base_url: '', api_key: '', npm: '@ai-sdk/openai' }
+  return { provider: '', base_url: '', api_key: '', npm: '@ai-sdk/openai', test_model: '' }
 }
 
 function emptyModelForm() {
@@ -458,6 +534,12 @@ onMounted(() => {
 function applyView(data) {
   providers.value = data.providers || []
   defaultModel.value = data.default || ''
+  // 编辑服务弹窗里直接改模型（改名/参数）后，卡片和弹窗都得跟着更新，
+  // 否则芯片还挂着旧 ID，用户会以为没改成功。
+  if (editingProvider.value) {
+    const next = providers.value.find((p) => p.id === editingProvider.value.id)
+    if (next) editingProvider.value = next
+  }
 }
 
 function failText(error, fallback) {
@@ -479,9 +561,12 @@ async function loadModels() {
 function openProviderDialog(provider = null) {
   editingProvider.value = provider
   providerForm.value = provider
-    ? { provider: provider.id, base_url: provider.base_url || '', api_key: '', npm: provider.npm || '@ai-sdk/openai' }
+    ? { provider: provider.id, base_url: provider.base_url || '', api_key: '', npm: provider.npm || '@ai-sdk/openai', test_model: '' }
     : emptyProviderForm()
   testResult.value = null
+  // 每次打开都清空上一次的目录：换了服务还留着旧列表，选中后会拿别家的模型名去建。
+  remoteModels.value = []
+  remoteHint.value = ''
   showProviderDialog.value = true
 }
 
@@ -489,12 +574,29 @@ async function saveProvider() {
   const form = providerForm.value
   if (!form.provider.trim()) return ElMessage.warning('请填写服务名')
   if (!editingProvider.value && !form.api_key.trim()) return ElMessage.warning('请填写 API Key')
+  if (!editingProvider.value && !String(form.test_model || '').trim()) {
+    return ElMessage.warning('请填写一个模型 ID，添加时会一起建好')
+  }
   try {
     const payload = { base_url: form.base_url.trim(), api_key: form.api_key.trim(), npm: form.npm.trim() }
-    const { data } = editingProvider.value
-      ? await api.updateModelProvider(form.provider, payload)
-      : await api.createModelProvider({ provider: form.provider.trim(), ...payload })
-    applyView(data)
+    let view
+    if (editingProvider.value) {
+      const { data } = await api.updateModelProvider(form.provider, payload)
+      view = data
+    } else {
+      const { data } = await api.createModelProvider({ provider: form.provider.trim(), ...payload })
+      view = data
+      // 服务建好后再补模型：add_model 要求 provider 已经在本地存在，顺序不能反。
+      // 失败不回滚服务——服务本身是有效的，只是少了模型，用户还能手动补。
+      try {
+        const model = String(form.test_model || '').trim()
+        const { data: withModel } = await api.createModel(form.provider.trim(), { model, vision: true })
+        view = withModel
+      } catch (modelError) {
+        ElMessage.warning('服务已添加，但模型没建成功：' + failText(modelError, '未知错误') + '，可以在列表里点「加模型」补上')
+      }
+    }
+    applyView(view)
     showProviderDialog.value = false
     ElMessage.success('已保存')
   } catch (error) {
@@ -511,7 +613,9 @@ async function testProvider() {
     const { data } = await api.testModel({
       provider: form.provider.trim(),
       api_key: form.api_key.trim(),
-      base_url: form.base_url.trim()
+      base_url: form.base_url.trim(),
+      // 新增服务时配置里还没有模型，必须由弹窗给一个；编辑时留空，后端用第一个。
+      model: String(form.test_model || '').trim()
     })
     testResult.value = !!data.success
     showModelTest(ElMessage, data)
@@ -520,6 +624,57 @@ async function testProvider() {
     ElMessage.error('测试请求未完成：' + failText(error, '未知错误'))
   } finally {
     testing.value = false
+  }
+}
+
+// 拉服务商目录。只读请求，不花 token，所以给个随时可点的入口也无所谓。
+// 拉到之后不自动选中——同一家的模型从几十到几百个不等，替用户拍板往往拍错。
+function applyRemoteResult(data) {
+  remoteModels.value = data.models || []
+  if (!data.success) {
+    remoteHint.value = data.hint || data.error || '拉取失败'
+    return
+  }
+  if (!remoteModels.value.length) {
+    remoteHint.value = '这个服务没有返回任何模型，只能手填 model ID'
+    return
+  }
+  const visionCount = remoteModels.value.filter((m) => m.vision).length
+  remoteHint.value = `共 ${data.count} 个模型${visionCount ? `，其中 ${visionCount} 个像支持图片，已排在最前` : ''}`
+}
+
+async function fetchRemoteModels() {
+  const form = providerForm.value
+  loadingRemote.value = true
+  remoteHint.value = ''
+  try {
+    const { data } = await api.remoteModels({
+      provider: form.provider.trim(),
+      api_key: form.api_key.trim(),
+      base_url: form.base_url.trim()
+    })
+    applyRemoteResult(data)
+  } catch (error) {
+    remoteHint.value = '拉取请求未完成：' + failText(error, '未知错误')
+  } finally {
+    loadingRemote.value = false
+  }
+}
+
+// 模型弹窗里的拉取：服务已经存过，base URL 和 Key 都在配置里，后端自己会读，
+// 不用前端再传一遍（编辑时前端也拿不到明文 Key）。
+async function fetchProviderRemote() {
+  const providerId = modelProvider.value?.id
+  if (!providerId) return
+  loadingRemote.value = true
+  remoteHint.value = ''
+  try {
+    const { data } = await api.remoteModels({ provider: providerId })
+    applyRemoteResult(data)
+  } catch (error) {
+    remoteHint.value = '拉取请求未完成：' + failText(error, '未知错误')
+  } finally {
+    loadingRemote.value = false
   }
 }
 
@@ -571,29 +726,75 @@ async function toggleHidden(provider) {
   }
 }
 
-function openModelDialog(provider) {
+function openModelDialog(provider, model = null) {
   modelProvider.value = provider
-  modelForm.value = emptyModelForm()
+  editingModel.value = model
+  modelForm.value = model
+    ? {
+        model: model.id,
+        // 显示名等于 ID 时视为「没起过名字」，框里留空，改 ID 时才会自动跟随。
+        name: model.name && model.name !== model.id ? model.name : '',
+        temperature: model.temperature ?? 0.7,
+        max_tokens: model.maxTokens ?? 4000,
+        vision: model.vision !== false
+      }
+    : emptyModelForm()
+  remoteModels.value = []
+  remoteHint.value = ''
   showModelDialog.value = true
+}
+
+// 「编辑服务」里点模型的「改」：两个弹窗叠着会互相干扰（遮罩在深色背景上
+// 分不出层级，底层那条操作栏还露着），所以先收起服务弹窗再开模型弹窗。
+// 但服务自己还有没保存的改动时不能直接丢——先让用户保存。
+function editModelFromService(model) {
+  const base = (editingProvider.value?.base_url || '').trim()
+  const npm = (editingProvider.value?.npm || '').trim()
+  const dirty = providerForm.value.base_url.trim() !== base
+    || providerForm.value.npm.trim() !== npm
+    || !!providerForm.value.api_key.trim()
+  if (dirty) {
+    ElMessage.warning('先把服务的改动保存，再来改模型')
+    return
+  }
+  showProviderDialog.value = false
+  openModelDialog(editingProvider.value, model)
 }
 
 async function saveModel() {
   const form = modelForm.value
-  if (!form.model.trim()) return ElMessage.warning('请填写模型 ID')
-  if (form.model.includes('/')) return ElMessage.warning('模型 ID 里不要带 /')
+  const providerId = modelProvider.value?.id
+  const modelId = form.model.trim()
+  if (!modelId) return ElMessage.warning('请填写模型 ID')
+  if (modelId.includes('/')) return ElMessage.warning('模型 ID 里不要带 /')
+  const payload = {
+    name: form.name.trim() || undefined,
+    temperature: form.temperature,
+    max_tokens: form.max_tokens,
+    vision: form.vision
+  }
   try {
-    const { data } = await api.createModel(modelProvider.value.id, {
-      model: form.model.trim(),
-      name: form.name.trim() || undefined,
-      temperature: form.temperature,
-      max_tokens: form.max_tokens,
-      vision: form.vision
-    })
+    let data
+    if (!editingModel.value) {
+      ;({ data } = await api.createModel(providerId, { model: modelId, ...payload }))
+    } else if (editingModel.value.id === modelId) {
+      ;({ data } = await api.updateModel(providerId, modelId, payload))
+    } else {
+      // 改 ID：后端在同一个事务里把默认模型 / 自愈 / 滑块的引用一起改掉。
+      ;({ data } = await api.renameModel(providerId, editingModel.value.id, { model: modelId, ...payload }))
+    }
     applyView(data)
     showModelDialog.value = false
-    ElMessage.success('已添加')
+    const moved = data.renamed_refs || []
+    if (editingModel.value && editingModel.value.id !== modelId) {
+      ElMessage.success(moved.length
+        ? `已改名为 ${modelId}，${moved.join(' / ')}的引用一起改过来了`
+        : `已改名为 ${modelId}`)
+    } else {
+      ElMessage.success(editingModel.value ? '已保存' : '已添加')
+    }
   } catch (error) {
-    ElMessage.error('添加失败：' + failText(error, '未知错误'))
+    ElMessage.error((editingModel.value ? '保存失败：' : '添加失败：') + failText(error, '未知错误'))
   }
 }
 
@@ -1149,6 +1350,19 @@ async function confirmDeleteSprint(sprint) {
   font-weight: 400;
 }
 
+/* 模型 ID：下拉占满剩余宽度，「拉取列表」是次要动作，不该跟主表单字段抢 */
+.model-id-row { display: flex; align-items: center; gap: 8px; }
+.model-id-select { flex: 1; min-width: 0; }
+.model-id-hint { margin-top: 5px; font-size: 11px; color: var(--faint); }.opt-id { font-family: var(--mono); font-size: 12px; }
+.opt-tag {
+  margin-left: 8px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  color: var(--accent);
+  background: var(--accent-soft, rgba(96, 165, 250, .14));
+}
+
 .form-duo {
   display: flex;
   align-items: center;
@@ -1394,6 +1608,18 @@ async function confirmDeleteSprint(sprint) {
 .mchip-main:hover {
   color: var(--ink);
 }
+
+/* 编辑服务弹窗里的「改」：比删除轻，用文字不用图标，免得和外面的 × 抢眼 */
+.mchip-edit {
+  border: 0;
+  background: none;
+  padding: 0 4px;
+  font: inherit;
+  font-size: 11px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.mchip-edit:hover { text-decoration: underline; }
 
 .mchip.is-default .mchip-main:hover {
   color: var(--accent);

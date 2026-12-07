@@ -160,6 +160,11 @@ batchDeleteTestcases(ids) {
   updateModel(provider, model, data) {
     return api.patch(`/models/providers/${encodeURIComponent(provider)}/models/${encodeURIComponent(model)}`, data)
   },
+  // 改模型 ID：后端会把默认模型 / 自愈 / 滑块三处引用一起搬过去，
+  // 否则改名后那三处会指向一个不存在的模型。
+  renameModel(provider, model, data) {
+    return api.post(`/models/providers/${encodeURIComponent(provider)}/models/${encodeURIComponent(model)}/rename`, data)
+  },
   deleteModel(provider, model) {
     return api.delete(`/models/providers/${encodeURIComponent(provider)}/models/${encodeURIComponent(model)}`)
   },
@@ -184,6 +189,11 @@ batchDeleteTestcases(ids) {
   // 默认 silent：真正的失败会由调用方整理成提示弹出来，不必再在控制台留一行红字。
   testModel(data, config = {}) {
     return api.post('/models/test', data, { silent: true, ...config })
+  },
+  // 拉服务商的模型目录：只读请求，不消耗 token。「拉不到」同样是要报告的
+  // 结果，所以也是 silent。
+  remoteModels(data, config = {}) {
+    return api.post('/models/remote', data, { silent: true, ...config })
   },
   applyModels() {
     return api.post('/models/apply')

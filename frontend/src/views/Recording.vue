@@ -508,6 +508,8 @@
                 v-model="config.model"
                 class="cfg-select"
                 filterable
+                allow-create
+                default-first-option
                 placeholder="选择模型"
                 @change="endEdit"
                 @visible-change="open => { if (!open) endEdit() }"
@@ -2899,6 +2901,28 @@
                   <li v-for="(item, idx) in shownPlanError.details" :key="idx">{{ detailText(item) }}</li>
                 </ul>
               </div>
+              <!-- 和底部决策条里那块同一份进度：错误态下没有决策条，重试时同样要能看到
+                   跑到哪一步，否则又是一个只会转圈的按钮。 -->
+              <div v-if="planRunning" class="plan-run-progress is-in-error">
+                <div class="plan-run-head">
+                  <span class="plan-run-label">{{ emitLabel }}</span>
+                  <span class="plan-run-pct">{{ emitPercent }}%</span>
+                  <span class="plan-run-time">已用 {{ elapsedText }}</span>
+                  <button type="button" class="plan-run-cancel" @click="cancelEmit">取消</button>
+                </div>
+                <div class="plan-run-track">
+                  <div class="plan-run-fill" :style="{ width: emitPercent + '%' }"></div>
+                </div>
+                <div class="plan-run-steps">
+                  <span
+                    v-for="(name, idx) in planRunSteps"
+                    :key="name"
+                    :class="['plan-run-step', { 'is-on': idx === planStageIndex, 'is-done': idx < planStageIndex }]"
+                  >
+                    <i class="plan-run-dot"></i>{{ name }}
+                  </span>
+                </div>
+              </div>
               <div class="plan-actions">
                 <el-button size="small" type="primary" :loading="planRunning" @click="runPlan(true)">重试规划</el-button>
                 <el-button v-if="!planData" size="small" text @click="closePlanSheet">关掉</el-button>
@@ -3087,6 +3111,29 @@
 
             <!-- 决策条固定在底部：读到第几步都能直接执行，不用滚到末尾找按钮。 -->
             <div v-if="planData" class="plan-doc-foot">
+              <!-- 重新规划最长能跑 15 分钟，而任务书是全屏浮层：左侧面板那根进度条
+                   被整个盖住，用户只看到按钮在转。这里把同一份服务端进度接过来，
+                   三段步骤对应后端 PLAN_STAGES 的 prepare / planning / done。 -->
+              <div v-if="planRunning" class="plan-run-progress">
+                <div class="plan-run-head">
+                  <span class="plan-run-label">{{ emitLabel }}</span>
+                  <span class="plan-run-pct">{{ emitPercent }}%</span>
+                  <span class="plan-run-time">已用 {{ elapsedText }}</span>
+                  <button type="button" class="plan-run-cancel" @click="cancelEmit">取消</button>
+                </div>
+                <div class="plan-run-track">
+                  <div class="plan-run-fill" :style="{ width: emitPercent + '%' }"></div>
+                </div>
+                <div class="plan-run-steps">
+                  <span
+                    v-for="(name, idx) in planRunSteps"
+                    :key="name"
+                    :class="['plan-run-step', { 'is-on': idx === planStageIndex, 'is-done': idx < planStageIndex }]"
+                  >
+                    <i class="plan-run-dot"></i>{{ name }}
+                  </span>
+                </div>
+              </div>
               <div v-if="planSuggestion && !planTargetChosen" class="plan-suggest-bar">
                 <span>规划建议改到 <code>{{ planSuggestion }}</code></span>
                 <el-button size="small" type="warning" plain @click="adoptSuggestion">采用这个路径</el-button>
@@ -3094,24 +3141,20 @@
               <div class="plan-foot-row">
                 <div class="plan-foot-target">
                   <span class="plan-foot-label">写入</span>
-                  <template v-if="!planTargetEditing">
-                    <code class="plan-foot-path">{{ planTarget || '—' }}</code>
-                    <span v-if="planTargetChosen" class="plan-path-badge">AI 选定</span>
-                    <button type="button" class="plan-foot-edit" title="改写入位置" @click="startEditPlanTarget">
-                      <el-icon><EditPen /></el-icon>
-                    </button>
-                  </template>
-                  <template v-else>
-                    <el-input
-                      v-model="planTargetDraft"
-                      class="plan-foot-input"
-                      size="small"
-                      placeholder="工作区相对路径，如 tests/login.spec.ts"
-                      @keyup.enter="savePlanTarget"
-                    />
-                    <el-button size="small" type="primary" @click="savePlanTarget">确定</el-button>
-                    <el-button size="small" text @click="cancelEditPlanTarget">取消</el-button>
-                  </template>
+                  <code class="plan-foot-path">{{ planTarget || '—' }}</code>
+                  <span v-if="planTargetChosen" class="plan-path-badge">AI 选定</span>
+                  <!-- 位置改成「选」而不是「敲」：手打一个相对路径，拼错了要到生成时才炸，
+                       也看不出同级目录里已经有什么、同名文件在不在。点开就是工作区目录树。 -->
+                  <button
+                    type="button"
+                    class="plan-foot-pick"
+                    :disabled="!config.workspace.trim()"
+                    :title="config.workspace.trim() ? '在工作区里选写入位置' : '先选择工作区'"
+                    @click="openPlanTargetPicker"
+                  >
+                    <el-icon :size="12"><FolderOpened /></el-icon>
+                    选择位置
+                  </button>
                 </div>
                 <div class="plan-foot-actions">
                   <span class="plan-foot-hint">仅写目标文件 · 校验失败保留文件</span>
@@ -3593,6 +3636,20 @@
         :default-name="suggestedFileName"
         @loaded="onRootLoaded"
         @select="onPathSelected"
+      />
+
+      <!-- 任务书的写入位置：独立一个实例，不复用上面那个。
+           上面那个是 dir/file 两模式共用，串一次就会把工作区改掉。 -->
+      <PathPickerDialog
+        v-model="planPicker.visible"
+        mode="file"
+        :workspace="config.workspace.trim()"
+        :framework="config.framework"
+        :start-path="planPicker.start"
+        :default-name="planPicker.name"
+        :initial-name="planPicker.name"
+        :z-index="2600"
+        @select="onPlanPathSelected"
       />
 
       <!-- 停止：确认和「正在关闭」放在同一个弹窗里，点完不让它消失，
@@ -4561,6 +4618,18 @@ const planRunning = computed(() => planPending.value || (emitRunning.value && em
 const writing = computed(() => localPending.value || (emitRunning.value && emit.value.mode !== 'plan'))
 const generating = computed(() => planRunning.value || writing.value)
 
+// 规划只有三段：准备（检查步骤与定位）→ 读项目 → 就绪。后端 PLAN_STAGES 就是
+// 这么分的，多拆几段只会让进度在 8% 停十几分钟，看着像卡死。
+const planRunSteps = ['准备', '读项目', '已就绪']
+const planStageIndex = computed(() => {
+  // emit 还没切到 plan（刚点下去、请求在途）时，停在第一段
+  if (!emitRunning.value || emit.value.mode !== 'plan') return 0
+  const stage = emit.value.stage
+  if (stage === 'planning') return 1
+  if (stage === 'done') return 2
+  return 0
+})
+
 // 阶段百分比只给基准值，模型写脚本的耗时装不出来：按 stage_at 指数逼近 cap，
 // 前 20 秒爬得快、越接近上限越慢，既不卡死也不会提前满格。
 const nowTick = ref(Date.now() / 1000)
@@ -4902,8 +4971,8 @@ const planSuggestion = computed(() => {
 })
 // AI 自己定的位置：需要在卡片上明确「这是它选的，你确认后才写」。
 const planTargetChosen = computed(() => !!planResult.value?.chosen)
-const planTargetEditing = ref(false)
-const planTargetDraft = ref('')
+// 写入位置改由工作区目录树来选，不再是行内输入框。
+const planPicker = reactive({ visible: false, start: '', name: '' })
 const planTargetError = ref('')
 // 录制步骤变了（增删、改写），旧任务书就不再可信：后端也会用 plan_stale 拦一次，
 // 这里提前把「按此执行」置灰，别让用户白等一次请求。
@@ -10132,34 +10201,39 @@ function adoptSuggestion() {
   ElMessage.success(`这次会写到 ${planSuggestion.value}`)
 }
 
-function startEditPlanTarget() {
-  planTargetDraft.value = planTarget.value
-  planTargetError.value = ''
-  planTargetEditing.value = true
-}
-
-function cancelEditPlanTarget() {
-  planTargetEditing.value = false
-  planTargetError.value = ''
-}
-
-function savePlanTarget() {
-  const next = planTargetDraft.value.trim().replace(/\\/g, '/')
-  if (!next) {
-    planTargetError.value = '路径不能为空'
+function openPlanTargetPicker() {
+  if (!config.workspace.trim()) {
+    ElMessage.warning('请先选择工作区，再选择写入位置')
     return
   }
+  planTargetError.value = ''
+  planPicker.start = dirnameOf(planTarget.value)
+  // 反斜杠先归一：这个文件名会进「新建」输入框，带 \ 会被组件判成非法名。
+  planPicker.name = fileBaseName(String(planTarget.value || '').replace(/\\/g, '/')) || suggestedFileName.value
+  planPicker.visible = true
+}
+
+// 和手填时代同一套规则：不能绝对路径、不能带 ..、不能有通配符。
+// 选择器给的是工作区相对路径，正常不会命中；但后端可能原样带回，校验一次不亏。
+function validatePlanTargetPath(next) {
+  if (!next) return '路径不能为空'
   if (next.startsWith('/') || /^[a-zA-Z]:/.test(next) || next.split('/').includes('..')) {
-    planTargetError.value = '要填工作区内的相对路径，不能是绝对路径或带 ..'
+    return '要填工作区内的相对路径，不能是绝对路径或带 ..'
+  }
+  if (/[*?[\]]/.test(next)) return '路径里不能有 * ? [ ]'
+  return ''
+}
+
+function onPlanPathSelected({ path }) {
+  const next = String(path || '').trim().replace(/\\/g, '/')
+  const message = validatePlanTargetPath(next)
+  if (message) {
+    planTargetError.value = message
     return
   }
-  if (/[*?[\]]/.test(next)) {
-    planTargetError.value = '路径里不能有 * ? [ ]'
-    return
-  }
+  // 选回 AI 原本给的位置，就把 override 清掉：否则「位置已手动修改」会一直挂着。
   planTargetOverride.value = next === String(planData.value?.target_path || '') ? '' : next
   planTargetManual.value = true
-  planTargetEditing.value = false
   planTargetError.value = ''
 }
 
@@ -10196,7 +10270,6 @@ async function runPlan(replan) {
     // 新一版任务书自带路径，上一轮的手改作废，否则会拿旧 override 覆盖新结果。
     planTargetOverride.value = ''
     planTargetManual.value = false
-    planTargetEditing.value = false
     planTargetError.value = ''
     if (replan) {
       const count = planNotes.value.length
@@ -10244,10 +10317,14 @@ async function doCancelEmit() {
 
 async function cancelEmit() {
   // 停的是正在进行的一轮生成：中途打断会留下半成品文件，值得确认一次。
+  // 规划不写文件，只是白等一次，措辞要分开说，否则用户会以为任务书也没了。
+  const planning = emit.value.mode === 'plan'
   try {
     await ElMessageBox.confirm(
-      '停止后这一轮生成会中断，已经写出的文件会保留。',
-      '停止生成',
+      planning
+        ? '停止后这次规划会中断，当前这版任务书保留。'
+        : '停止后这一轮生成会中断，已经写出的文件会保留。',
+      planning ? '停止规划' : '停止生成',
       { confirmButtonText: '停止', cancelButtonText: '继续等待', type: 'warning' }
     )
   } catch {
@@ -12190,6 +12267,44 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
   color:var(--warn); font-size:11.5px;
 }
 .plan-suggest-bar > span { flex:1; min-width:0; }
+/* 规划进度：贴在决策条上方。任务书是全屏浮层，左侧面板那根进度条看不见，
+   这里给出阶段、百分比、已用时间与三段步骤（对应后端 prepare / planning / done）。 */
+.plan-run-progress { padding:7px 14px 9px; border-bottom:1px solid var(--line-faint); }
+/* 错误块里那块不带底边：它下面紧接着就是「重试规划 / 关掉」按钮 */
+.plan-run-progress.is-in-error { padding:0; border:0; margin:2px 0 12px; }
+.plan-run-head { display:flex; align-items:center; gap:8px; margin-bottom:7px; }
+.plan-run-label {
+  flex:1; min-width:0; font-size:12px; color:var(--ink-2);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.plan-run-pct {
+  flex:none; font-size:12px; font-weight:600; color:var(--accent-ink);
+  font-variant-numeric:tabular-nums;
+}
+.plan-run-time { flex:none; font-size:11px; color:var(--faint); font-variant-numeric:tabular-nums; }
+.plan-run-cancel {
+  flex:none; border:0; background:none; padding:0 2px; font:inherit;
+  font-size:11.5px; color:var(--muted); cursor:pointer;
+}
+.plan-run-cancel:hover { color:var(--accent); }
+/* 自绘细条：4px，颜色跟主题的强调蓝走，不依赖 Element 的进度条主题 */
+.plan-run-track { height:4px; border-radius:2px; background:var(--bg-sunken); overflow:hidden; }
+.plan-run-fill {
+  height:100%; border-radius:2px; background:var(--accent);
+  transition:width .3s ease;
+}
+.plan-run-steps {
+  display:flex; align-items:center; gap:6px; margin-top:8px;
+  font-size:11px; color:var(--faint);
+}
+.plan-run-step { display:inline-flex; align-items:center; gap:5px; }
+.plan-run-step + .plan-run-step::before { content:'›'; margin-right:1px; color:var(--faint); }
+.plan-run-dot { width:5px; height:5px; border-radius:50%; background:currentColor; opacity:.45; }
+.plan-run-step.is-on { color:var(--accent-ink); }
+.plan-run-step.is-on .plan-run-dot { background:var(--accent); opacity:1; }
+.plan-run-step.is-done { color:var(--ok); }
+.plan-run-step.is-done .plan-run-dot { background:var(--ok); opacity:1; }
+
 .plan-foot-row { display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
 .plan-foot-target { display:flex; align-items:center; gap:8px; flex:1; min-width:0; }
 .plan-foot-label { flex:none; color:var(--muted); font-size:10.5px; }
@@ -12197,12 +12312,18 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
   flex:1; min-width:0; display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
   padding:0; background:none; font-family:var(--mono); font-size:11px; color:var(--ink-2);
 }
-.plan-foot-edit {
-  flex:none; display:flex; align-items:center; padding:2px; border:0;
-  background:none; color:var(--faint); cursor:pointer;
+.plan-foot-pick {
+  flex:none; display:inline-flex; align-items:center; gap:4px;
+  height:22px; padding:0 8px; border-radius:6px;
+  border:1px solid var(--line-soft); background:none;
+  font:inherit; font-size:10.5px; color:var(--muted); cursor:pointer;
+  transition:background .14s ease, color .14s ease, border-color .14s ease;
 }
-.plan-foot-edit:hover { color:var(--accent); }
-.plan-foot-input { flex:1; min-width:180px; }
+.plan-foot-pick:hover:not(:disabled) {
+  color:var(--accent); border-color:var(--accent-line); background:var(--accent-soft);
+}
+.plan-foot-pick:disabled { color:var(--faint); cursor:default; }
+.plan-foot-pick:focus-visible { outline:2px solid var(--focus-ring); outline-offset:1px; }
 .plan-foot-actions { display:flex; align-items:center; gap:8px; flex:none; }
 .plan-foot-hint { color:var(--muted); font-size:10.5px; }
 .plan-foot-reason { margin-top:6px; color:var(--muted); font-size:10.5px; line-height:1.6; }

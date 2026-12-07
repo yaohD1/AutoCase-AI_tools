@@ -32,6 +32,7 @@ import time
 
 from robot.api import logger
 from robot.libraries.BuiltIn import BuiltIn
+from selenium.common.exceptions import StaleElementReferenceException
 
 MATCH_JS = r"""
 __MATCH_JS__
@@ -57,7 +58,8 @@ class TableLibrary(object):
             self._selenium = BuiltIn().get_library_instance('SeleniumLibrary')
         return self._selenium
 
-    def click_until_visible(self, trigger, expect, timeout='2s', rounds=2):
+    def click_until_visible(self, trigger, expect, timeout='2s', rounds=2,
+                            trigger_timeout='5s'):
         """点一下 trigger，直到 expect 真的出现；出现就停，不再多点。
 
         为什么需要它：Selenium 的 Click Element 没有 Playwright 的 actionability——
@@ -69,8 +71,20 @@ class TableLibrary(object):
         脚本在第 23 步报「删除」找不到；失败截图里下拉菜单根本没展开，而单独再点
         一次 0.01 秒菜单就出来了。所以这里补一层“点完确认结果”，没出现就再点。
 
+        两条失败路径分开处理：
+
+        - 点成功、但菜单没出来（事件还没挂上）：再点一次。
+        - 点的时候元素已被换掉（表格重绘）：抛 StaleElementReferenceException。W3C 的
+          点击是原子的，元素不存在时浏览器一步都不执行，所以这一下没点出去，重找再点
+          不会变成点两次。它不算「点了没反应」，不消耗 rounds。
+
         默认只给一次重试（首点 + 1 次），每次最多等 2 秒：正常情况点完 0.01 秒
-        就命中，不产生额外耗时；最坏 2×2 + 2 秒兜底 ≈ 6 秒。
+        就命中，不产生额外耗时。
+
+        两个超时要分开：``trigger_timeout``（默认 5 秒）是等「更多」这类触发器出现，
+        查询/切页签之后它经常要两三秒才渲染出来，给 2 秒会等超时再重试，白花时间；
+        ``timeout``（默认 2 秒）只等菜单项，菜单是本地展开，2 秒足够。
+        触发器等不到就直接报触发器，不再重试——它不存在的话，重试没有意义。
 
         注意这里必须临时关掉隐式等待：脚本头部一般设了 10 秒，`find_element`
         找不到会先干等满 10 秒才返回，2 秒的轮询完全被它盖掉（实测一次失败
@@ -81,26 +95,41 @@ class TableLibrary(object):
         previous = sel.set_selenium_implicit_wait(0)
         try:
             tries = max(1, int(rounds or 1))
-            seen = False
-            for _ in range(tries):
-                # 触发器自己也可能是异步渲染出来的（查询完表格还在刷）。隐式等待关掉后，
-                # 直接 Click 会在它还没出现时立刻失败——原来那 10 秒隐式等待其实一直
-                # 在充当「等元素出现」。这里用不持有元素引用的等待补回来，也顺手避开
-                # 「找到元素后节点被替换」的 stale 引用。
-                if not bi.run_keyword_and_return_status(
-                        'Wait Until Page Contains Element', trigger, timeout):
+            # 元素被重绘换掉（stale）和「点了没反应」是两件事：前者这一下压根没点出去，
+            # 不消耗 rounds，单独给两次机会，且必须有上限，否则页面一直重绘会死循环。
+            stale_left = 2
+            # 触发器只等一次：查询完表格还在刷的时候它会晚几秒才出来，等到了就直接点；
+            # 等不到就是真的没有，重试没有意义（重试是给「点了没反应」用的）。
+            # 隐式等待关掉后直接点会在它还没出现时立刻失败，所以这个等待必须留着。
+            if not bi.run_keyword_and_return_status(
+                    'Wait Until Page Contains Element', trigger, trigger_timeout):
+                bi.run_keyword('Wait Until Page Contains Element', trigger, '0.5s')
+                return
+            while tries > 0:
+                # SeleniumLibrary 3.0 的 find_element 没有 required 参数（找不到直接抛），
+                # 用 find_elements 取列表：空列表就是「这一瞬没了」，下一轮再等。
+                elements = sel.find_elements(trigger)
+                if not elements:
+                    tries -= 1
                     continue
-                seen = True
-                bi.run_keyword('Click Element', trigger)
+                element = elements[0]
+                try:
+                    element.click()
+                except StaleElementReferenceException:
+                    # 按钮在「找到」和「点」之间被表格重绘换掉了（Element Plus 数据一变
+                    # 就会重排、重建行 DOM）。W3C 的点击是原子的：元素不存在时浏览器一步
+                    # 都不执行，所以这一次根本没点出去——重找再点不会变成点两次。
+                    logger.info('%s 在点击瞬间被重绘换掉（stale），重新定位再点' % trigger)
+                    if stale_left > 0:
+                        stale_left -= 1
+                        continue
+                    raise
                 if bi.run_keyword_and_return_status(
                         'Wait Until Element Is Visible', expect, timeout):
                     return
-            # 全部落空：按真实原因给报错——触发器没出来就报触发器，
-            # 触发器出来了但菜单没弹才报菜单项。两者只能走一个。
-            if not seen:
-                bi.run_keyword('Wait Until Page Contains Element', trigger, '5s')
-            else:
-                bi.run_keyword('Wait Until Element Is Visible', expect, '2s')
+                tries -= 1
+            # 触发器已经确认存在过，失败只可能是菜单没弹出来：报菜单项。
+            bi.run_keyword('Wait Until Element Is Visible', expect, '2s')
         finally:
             sel.set_selenium_implicit_wait(previous)
 
