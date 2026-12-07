@@ -110,7 +110,12 @@
      这就是界面看着「怪」的根源。现在西文走随包的 Inter，中文走随包的思源黑体，
      中英混排是同一个人设计的，各平台只有一套观感。
      最后两个兜底是「字体文件没加载出来」时的救命绳，正常不会命中。 */
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* 等宽：只给「机器文本」用（代码、路径、哈希、时间）。
+     末尾必须挂思源黑体：Consolas / Menlo 都没有中文字形，不挂的话中文会掉到
+     系统等宽中文（Windows 上是宋体），代码注释、带中文的路径就会变成
+     「宋体 + Consolas」两种笔形拼在一起——这正是「字体看着怪」的来源。 */
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas,
+    'Noto Sans SC Variable', monospace;
   --sans: 'Inter Variable', 'Noto Sans SC Variable', -apple-system, BlinkMacSystemFont,
     'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif;
 

@@ -1,9 +1,17 @@
 <template>
   <div class="list-page ui-buttons rec-page">
-    <!-- 页头：一句陈述句，右上角只有刷新；「返回录制」是导航，做成文字链接不占按钮位 -->
+    <!-- 页头：返回在左上（导航归左边），右上只有刷新 -->
     <div class="list-head">
       <div class="list-head-main">
-        <div class="eyebrow">录制 · RECORDS</div>
+        <div class="head-row">
+          <button type="button" class="head-back" @click="$router.push('/recording')">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13 8H3.5M7 3.5L2.5 8 7 12.5" />
+            </svg>
+            返回录制
+          </button>
+          <div class="eyebrow">录制 · RECORDS</div>
+        </div>
         <h1 class="list-title">记录</h1>
         <p class="list-sub">
           <template v-if="activeTab === 'drafts'">
@@ -17,7 +25,6 @@
       </div>
       <div class="list-head-actions">
         <el-button :icon="Refresh" :loading="loading" @click="reload">刷新</el-button>
-        <button type="button" class="head-link" @click="$router.push('/recording')">返回录制</button>
       </div>
     </div>
 
@@ -48,12 +55,50 @@
             :title="item.kind === 'draft' ? item.base_url : item.target_path"
             @click="openRecord(item)"
           >
-            <span class="rec-name">{{ item.kind === 'draft' ? (item.title || '未命名录制') : baseName(item.target_path) }}</span>
-            <span :class="['chip', item.kind === 'draft' ? 'is-warn' : recordStatusTone(item.status)]">
-              {{ item.kind === 'draft' ? '录制存档' : recordStatusLabel(item.status) }}
+            <!-- 状态收成一个小圆点：录制存档全是同一个状态，挂 6 个一样的橙色片只剩噪点；
+                 生成记录那三种状态才真的需要一眼区分，所以只有它常显。 -->
+            <span class="rec-head">
+              <!-- 圆点始终占位：录制记录里只有选中行点亮，但位置留着，
+                   否则选中行的名称会被推开 11px，和其它行左边缘对不齐。 -->
+              <span
+                :class="['rec-dot', item.kind === 'draft'
+                  ? (selected && selected.key === item.key ? 'is-warn' : 'is-blank')
+                  : recordStatusTone(item.status)]"
+              ></span>
+              <span class="rec-name">{{ item.kind === 'draft' ? (item.title || '未命名录制') : baseName(item.target_path) }}</span>
+              <!-- 改这条、删这条贴着这条记录本身，比堆在右上方更有归属感；
+                   只在选中行出现，平时不占视觉重量。 -->
+              <span v-if="item.kind === 'draft' && selected && selected.key === item.key" class="rec-row-act">
+                <span
+                  class="rec-mini"
+                  role="button"
+                  tabindex="0"
+                  title="重命名"
+                  @click.stop="renameDraft"
+                  @keydown.enter.stop="renameDraft"
+                >
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M11.5 2.5l2 2L6 12l-2.6.6L4 10z" />
+                  </svg>
+                </span>
+                <span
+                  class="rec-mini is-danger"
+                  role="button"
+                  tabindex="0"
+                  title="删除"
+                  @click.stop="deleteDraft"
+                  @keydown.enter.stop="deleteDraft"
+                >
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.6 8.2h6.8L12 4.5" />
+                  </svg>
+                </span>
+              </span>
             </span>
-            <span class="rec-path">{{ item.kind === 'draft' ? `${item.step_count} 步 · ${shortUrl(item.base_url)}` : dirName(item.target_path) }}</span>
-            <span class="rec-time">{{ formatDate(item.updated_at || item.created_at) }}</span>
+            <span class="rec-sub">
+              <span class="rec-path">{{ item.kind === 'draft' ? `${item.step_count} 步 · ${shortUrl(item.base_url)}` : dirName(item.target_path) }}</span>
+              <span class="rec-time">{{ formatDate(item.updated_at || item.created_at) }}</span>
+            </span>
           </button>
           <div v-if="!visibleRows.length && !loading" class="rec-empty">
             {{ activeTab === 'drafts' ? '还没有录制记录：录制页点保存图标，起个名字就会出现在这里' : '还没有生成记录' }}
@@ -75,13 +120,11 @@
             <div class="rec-detail-actions">
               <template v-if="selected.kind === 'draft'">
                 <span class="chip is-warn">录制存档</span>
-                <!-- 只载入步骤、不开浏览器：最常见的诉求是「重新生成一次任务书」，
-                     为这个把浏览器开出来再关掉没有意义。要接着录还是走右边那颗。 -->
+                <!-- 头部只留「下一步」：生成任务书、继续录制。
+                     重命名和删除挪到左侧选中行，贴着这条记录本身，少一行按钮。 -->
                 <el-button :loading="loadingDraft" :disabled="!selected.step_count" @click="loadDraft">
                   去生成任务书
                 </el-button>
-                <el-button text :disabled="renamingDraft" @click="renameDraft">重命名</el-button>
-                <el-button type="danger" text :disabled="deletingDraft" @click="deleteDraft">删除</el-button>
                 <el-button type="primary" :loading="resuming" :disabled="!selected.step_count" @click="resumeDraft">
                   继续录制
                 </el-button>
@@ -637,18 +680,6 @@ function errorText(error) {
 .rec-tab-count { font-family: var(--mono); font-size: 11px; color: var(--faint); }
 .rec-tab.is-on .rec-tab-count { color: inherit; opacity: .72; }
 
-.head-link {
-  border: 0;
-  background: none;
-  padding: 0 2px;
-  font: inherit;
-  font-size: 12.5px;
-  color: var(--muted);
-  cursor: pointer;
-  transition: color .14s ease;
-}
-.head-link:hover { color: var(--accent); }
-
 .rec-shell {
   flex: 1;
   min-height: 0;
@@ -697,9 +728,9 @@ function errorText(error) {
 .rec-list-scroll::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 4px; }
 
 .rec-item {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  row-gap: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
   width: 100%;
   padding: 8px 9px 7px 8px;
   border: 0;
@@ -713,9 +744,68 @@ function errorText(error) {
 .rec-item:hover { background: var(--bg-hover); }
 .rec-item.is-active { background: var(--accent-soft); border-left-color: var(--accent); }
 
+/* 第一行：圆点 + 名称 + 就地操作；第二行：步骤/站点 + 时间。
+   以前是「名称 | 状态片」和「路径 | 时间」两个两列网格，右边形成两条错位的右对齐边。 */
+.rec-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.rec-sub {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* 状态点：只有 6px，不占横向空间；语义色沿用原来 chip 的三档 */
+.rec-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.rec-dot.is-warn { background: var(--warn); }
+.rec-dot.is-ok { background: var(--ok); }
+.rec-dot.is-mute { background: var(--faint); }
+.rec-dot.is-blank { background: transparent; }
+
+/* 选中行右侧的两个小图标：平时透明，悬停或选中时才露出来 */
+.rec-row-act {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  margin-left: auto;
+  opacity: 0;
+  transition: opacity .12s ease;
+}
+.rec-item:hover .rec-row-act,
+.rec-item.is-active .rec-row-act { opacity: 1; }
+.rec-mini {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--faint);
+  cursor: pointer;
+  transition: background .12s ease, color .12s ease;
+}
+.rec-mini:hover { background: var(--bg-active); color: var(--ink-2); }
+.rec-mini.is-danger:hover { background: var(--danger-soft); color: var(--danger); }
+.rec-mini:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
 .rec-name {
   min-width: 0;
-  font-family: var(--mono);
+  flex: 1;
+  /* 记录名是给人读的（中文标题、中文文件名），不是机器文本，走正文栈。
+     之前套等宽是为了让数字对齐，代价是中文掉进宋体，中英混排一笔一个字重。 */
+  font-family: var(--sans);
   font-size: 12.5px;
   color: var(--ink-2);
   overflow: hidden;
@@ -723,9 +813,9 @@ function errorText(error) {
   white-space: nowrap;
 }
 .rec-item.is-active .rec-name { color: var(--ink); font-weight: 500; }
-.rec-item .chip { justify-self: end; }
 .rec-path {
   min-width: 0;
+  flex: 1;
   font-size: 11px;
   color: var(--faint);
   overflow: hidden;
@@ -733,7 +823,7 @@ function errorText(error) {
   white-space: nowrap;
 }
 .rec-time {
-  justify-self: end;
+  flex: none;
   font-size: 11px;
   color: var(--faint);
   font-variant-numeric: tabular-nums;

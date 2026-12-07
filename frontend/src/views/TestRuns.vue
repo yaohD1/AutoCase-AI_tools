@@ -2,7 +2,15 @@
   <div class="list-page ui-buttons run-page">
     <div class="list-head">
       <div class="list-head-main">
-        <div class="eyebrow">录制 · 执行测试</div>
+        <div class="head-row">
+          <button type="button" class="head-back" @click="$router.push('/recording')">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13 8H3.5M7 3.5L2.5 8 7 12.5" />
+            </svg>
+            返回录制
+          </button>
+          <div class="eyebrow">录制 · 执行测试</div>
+        </div>
         <h1 class="list-title">执行测试</h1>
         <!-- 解析中不要写「共 0 条」：那读起来像「这个项目没用例」，其实只是还没算完 -->
         <p v-if="loading && !cases.length" class="list-sub">正在解析用例…</p>
@@ -14,7 +22,6 @@
       </div>
       <div class="list-head-actions">
         <el-button :icon="Refresh" :loading="loading" :disabled="!workspace" @click="reload">刷新用例</el-button>
-        <button type="button" class="head-link" @click="$router.push('/recording')">返回自动化工具</button>
       </div>
     </div>
 
@@ -1649,17 +1656,6 @@ function errorText(error) {
 
 <style scoped>
 .run-page { height: calc(100dvh - 132px); }
-.head-link {
-  border: 0;
-  background: none;
-  padding: 0 2px;
-  font: inherit;
-  font-size: 12.5px;
-  color: var(--muted);
-  cursor: pointer;
-}
-.head-link:hover { color: var(--accent); }
-
 /* 从「生成脚本」跳过来时的定位条：说明勾了哪个文件，并给一个重扫的出口。
    找不到文件换成警告色——静默退化会让人以为是自己点错了。 */
 .run-focus {

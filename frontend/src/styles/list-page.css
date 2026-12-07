@@ -45,6 +45,37 @@
 .list-sub b { color: var(--ink-2); font-weight: 600; }
 .list-head-actions { flex: none; display: flex; align-items: center; gap: 8px; }
 
+/* 返回：导航归左边。
+   以前两页都是右上角一颗 12.5px 灰字、无边框无图标，和「刷新」挤在一起——
+   读起来像一句说明，不像控件，而且是导航却混进了「对当前对象做事」的动作区。
+   现在回到左上角、和栏目行同排：高度 26、带悬停底色，箭头 hover 时轻移 2px。 */
+.head-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  /* 负边距把箭头的视觉左缘对齐标题；上行只多 4px，标题位置基本不动 */
+  margin: -4px 0 0 -7px;
+}
+.head-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease;
+}
+.head-back:hover { background: var(--bg-hover); color: var(--accent); }
+.head-back:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.head-back svg { flex: none; transition: transform .14s ease; }
+.head-back:hover svg { transform: translateX(-2px); }
+
 /* 待审数量：不用 el-badge 的小红点，改成按钮里的一个计数片 */
 .list-count {
   display: inline-flex;
