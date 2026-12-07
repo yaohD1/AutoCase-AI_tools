@@ -130,6 +130,12 @@ def list_all(limit=50):
     return RecordingDraft.query.order_by(RecordingDraft.updated_at.desc()).limit(limit).all()
 
 
+def all_titles(limit=2000):
+    """现有存档的标题（去重后）。导入时用来避开重名，只读标题这一列。"""
+    rows = db.session.query(RecordingDraft.title).limit(limit).all()
+    return [row[0] for row in rows if row[0]]
+
+
 def get(draft_id):
     return db.session.get(RecordingDraft, draft_id)
 

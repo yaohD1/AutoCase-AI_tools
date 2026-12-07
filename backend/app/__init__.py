@@ -1,12 +1,47 @@
 import os
 import json
 import subprocess
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory
 from datetime import datetime
 from flask_cors import CORS
 from sqlalchemy import or_
 from app.config import Config
 from app.models.database import init_db
+
+def _mount_frontend(app, dist_dir=None):
+    """把 frontend/dist 也挂在同一个端口上。
+
+    开发时前端跑 Vite（5173），后端只出接口；打包版里没有 Node，必须由 Flask 把
+    构建产物一起发出去，否则双击启动后打开 http://127.0.0.1:5050 只有一张 404。
+    找不到 dist 就什么都不做——开发和单元测试环境的行为一个字都不变。
+
+    路由是 history 模式（createWebHistory），所以 /recording/runs 这种前端路由在
+    刷新时也要回 index.html；只有 /api 前缀才返回真正的 404，否则前端拿到的是一张
+    被当成 JSON 解析的 HTML，报错信息会变得莫名其妙。
+
+    dist_dir 只为测试留口：单测要造一份假的 dist，不能依赖仓库里有没有构建过。
+    """
+    if dist_dir:
+        dist = os.path.abspath(str(dist_dir))
+    else:
+        root = os.path.dirname(os.path.dirname(app.root_path))  # backend/app -> 项目根
+        dist = os.path.abspath(os.path.join(root, 'frontend', 'dist'))
+    if not os.path.isfile(os.path.join(dist, 'index.html')):
+        return False
+
+    @app.route('/', defaults={'path': ''})
+    @app.route('/<path:path>')
+    def frontend_assets(path):
+        if path == 'api' or path.startswith('api/'):
+            return jsonify({'error': '接口不存在：/%s' % path}), 404
+        target = os.path.abspath(os.path.join(dist, path))
+        # 切的是文件而不是目录，且必须还在 dist 里：挡住 ../ 读走仓库里的其它文件。
+        if path and os.path.commonpath([target, dist]) == dist and os.path.isfile(target):
+            return send_from_directory(dist, path.replace('\\', '/'))
+        return send_from_directory(dist, 'index.html')
+
+    return True
+
 
 def create_app():
     app = Flask(__name__)
@@ -146,4 +181,6 @@ def create_app():
             'details': [],
         }), 500
 
+    # 放在最后：先让 blueprint 抢到 /api 的规则，剩下的路径才轮到静态文件。
+    _mount_frontend(app)
     return app

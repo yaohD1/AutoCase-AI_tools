@@ -141,3 +141,6 @@ cur*.json
 # 耗时是每台机器各自的数字，提交了只会让别的机器分片分错。
 backend/.test-logs/
 backend/.test-times.json
+
+# 便携包产物（469MB，按需重建）
+dist_portable/

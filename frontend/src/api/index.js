@@ -624,6 +624,24 @@ batchDeleteTestcases(ids) {
   resumeRecordingDraft(id, payload = {}) {
     return api.post(`/automation/recording/drafts/${id}/resume`, payload, { timeout: 120000 })
   },
+  // 录制存档的导入 / 导出：家里录、公司只跑「生成脚本」时用。
+  // 导出走 blob：服务端会在 Content-Disposition 里给中文文件名，前端拿到的是二进制。
+  exportRecordingDraft(id) {
+    return api.get(`/automation/recording/drafts/${id}/export`, { responseType: 'blob' })
+  },
+  exportRecordingDrafts(ids) {
+    return api.post('/automation/recording/drafts/export', { ids },
+      { responseType: 'blob', timeout: 60000 })
+  },
+  // 只解析不落库：先让用户看清要导入什么、会动到工作区里哪些动作。
+  previewRecordingDraftImport(text) {
+    return api.post('/automation/recording/drafts/import/preview', { text })
+  },
+  // 必须带 workspace：文件里不含本机路径，而动作要并进那个工作区的动作库。
+  importRecordingDraft(text, workspacePath) {
+    return api.post('/automation/recording/drafts/import',
+      { text, workspace_path: workspacePath }, { timeout: 120000 })
+  },
   // 只载入步骤、不开浏览器：用于「去生成任务书」，步骤直接出现在录制页，生成完不用关窗口。
   loadRecordingDraft(id) {
     return api.post(`/automation/recording/drafts/${id}/load`, {}, { timeout: 60000 })

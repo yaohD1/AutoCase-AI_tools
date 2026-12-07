@@ -55,5 +55,37 @@ class ParseModelLinesTest(unittest.TestCase):
         self.assertEqual('deepseek-v4-1-flash-261017', rows[0]['model'])
 
 
+class DefaultModelRefTest(unittest.TestCase):
+    """面板「没选过模型」时预选哪个。
+
+    翻过一次车：`opencode models` 第一行永远是这个程序内置的免费模型
+    `opencode/big-pickle`，前端以前直接取列表第 0 项，于是每个干净的浏览器
+    默认都是它，保存草稿还把它一起存下来。默认值必须来自设置页，而不是列表顺序。
+    """
+
+    def _call(self, default, models):
+        with mock.patch.object(automation.models_config, 'default_model',
+                               return_value=default):
+            return automation._default_model_ref(models)
+
+    def test_uses_configured_default(self):
+        models = [{'value': 'opencode/big-pickle'}, {'value': 'doubao-vision/x'}]
+        self.assertEqual(self._call('doubao-vision/x', models), 'doubao-vision/x')
+
+    def test_empty_when_default_not_listed(self):
+        # 配置里有、但这次 `opencode models` 没列出来（key 失效 / provider 被删）：
+        # 返回空让前端自己兜底，别往下拉里塞一个选不中的值。
+        models = [{'value': 'opencode/big-pickle'}]
+        self.assertEqual(self._call('cctq-codex/gpt-6-luna', models), '')
+
+    def test_empty_when_not_configured(self):
+        self.assertEqual(self._call('', [{'value': 'opencode/big-pickle'}]), '')
+
+    def test_broken_config_does_not_break_listing(self):
+        with mock.patch.object(automation.models_config, 'default_model',
+                               side_effect=RuntimeError('boom')):
+            self.assertEqual(automation._default_model_ref([{'value': 'a/b'}]), '')
+
+
 if __name__ == '__main__':
     unittest.main()

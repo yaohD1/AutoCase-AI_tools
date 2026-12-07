@@ -421,6 +421,23 @@ def _parse_model_lines(stdout):
     return models
 
 
+def _default_model_ref(models):
+    """面板「还没选过模型」时该预选哪个。
+
+    `opencode models` 的第一行永远是 `opencode/*` 那批内置免费模型（big-pickle），
+    前端以前直接取列表第 0 项，于是谁的 localStorage 一空，默认就变成一个没人配过、
+    也没打算用的模型，保存草稿还会把它一起存下来。这里改为回设置页里的全局默认；
+    它不在这次列表里（被删了、或者根本没配）就返回空，让前端自己兜底。
+    """
+    try:
+        ref = models_config.default_model()
+    except Exception:  # noqa: BLE001 - 配置读不出来不该让整页模型列表变空
+        return ''
+    if not ref:
+        return ''
+    return ref if any(m.get('value') == ref for m in (models or [])) else ''
+
+
 def _models_env():
     """跑 `opencode models` 时用的环境。
 
@@ -442,7 +459,8 @@ def list_automation_models():
     refresh = request.args.get('refresh') in ('1', 'true', 'yes')
     now = time.time()
     if not refresh and _MODELS_CACHE['items'] and now - _MODELS_CACHE['fetched_at'] < _MODELS_CACHE_TTL:
-        return jsonify({'models': _MODELS_CACHE['items'], 'cached': True}), 200
+        return jsonify({'models': _MODELS_CACHE['items'], 'cached': True,
+                        'default': _default_model_ref(_MODELS_CACHE['items'])}), 200
     binary = current_app.config.get('OPENCODE_BIN') or 'opencode'
     try:
         result = subprocess.run(
@@ -457,7 +475,8 @@ def list_automation_models():
     models = _parse_model_lines(result.stdout)
     _MODELS_CACHE['items'] = models
     _MODELS_CACHE['fetched_at'] = now
-    return jsonify({'models': models, 'cached': False}), 200
+    return jsonify({'models': models, 'cached': False,
+                    'default': _default_model_ref(models)}), 200
 
 
 @automation_bp.route('/automation/config', methods=['PUT'])

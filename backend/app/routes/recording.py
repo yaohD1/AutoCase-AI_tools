@@ -2,6 +2,7 @@
 
 录制会话全局只有一个，不绑定项目；项目、工作区与目标路径在「生成」时才确定。
 """
+import io
 import json
 import logging
 import os
@@ -9,13 +10,13 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
-from flask import Blueprint, Response, current_app, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request, send_file
 
 from app.services.automation_generator import AutomationScriptGenerator
 from app.services.opencode_runner import OpenCodeRunner
-from app.models import db
+from app.models import RecordingDraft, db
 from app.models.recording_generation import RecordingGeneration
-from app.services.recording import assets, debug, detect, drafts, emit, grouping, guard, naming, records, replay, runner
+from app.services.recording import assets, debug, detect, draft_io, drafts, emit, grouping, guard, naming, records, replay, runner
 from app.services.recording import emit_session, intent, memory, progress, table_probe, verify
 from app.services.recording.ask_pool import AskUnavailable
 from app.services.recording.session import RecordingBusy, RecordingError, RecordingSession
@@ -1736,6 +1737,118 @@ def delete_recording_draft(draft_id):
         return _error('没有这条录制存档', 404)
     drafts.delete(draft)
     return jsonify({'deleted': True}), 200
+
+
+@recording_bp.route('/automation/recording/drafts/<draft_id>/export', methods=['GET'])
+def export_recording_draft(draft_id):
+    """导出单条存档。
+
+    带上「被 call 引用的动作定义」——它存在工作区的 .autocase/actions.json 里，
+    不在草稿里。不带走的话，另一台机器上这些步骤会变成「动作已删除」。
+    """
+    draft = drafts.get(draft_id)
+    if draft is None:
+        return _error('没有这条录制存档', 404)
+    payload = draft_io.export_one(draft, draft.workspace)
+    return send_file(
+        io.BytesIO(draft_io.dump(payload).encode('utf-8')),
+        mimetype='application/json',
+        as_attachment=True,
+        download_name=draft_io.safe_file_name(payload['draft']['title']))
+
+
+@recording_bp.route('/automation/recording/drafts/export', methods=['POST'])
+def export_recording_drafts():
+    """多条存档打成一个 zip：每份一个 json，外加 manifest 说明清单。"""
+    body = request.get_json(silent=True) or {}
+    ids = body.get('ids') or []
+    if not isinstance(ids, list) or not ids:
+        return _error('没有选中要导出的存档', 400)
+    if len(ids) > 200:
+        return _error('一次最多导出 200 条', 400)
+
+    pairs = []
+    for draft_id in ids:
+        draft = drafts.get(str(draft_id))
+        if draft is None:
+            return _error('有一条存档已经不存在，请刷新后重选：%s' % draft_id, 404)
+        pairs.append((draft, draft.workspace))
+
+    stamp = time.strftime('%Y%m%d-%H%M')
+    return send_file(
+        io.BytesIO(draft_io.export_many(pairs)),
+        mimetype='application/zip',
+        as_attachment=True,
+        download_name='AutoCase-录制存档-%s.zip' % stamp)
+
+
+@recording_bp.route('/automation/recording/drafts/import/preview', methods=['POST'])
+def preview_recording_draft_import():
+    """只解析、不写库：先让用户看清「要导入什么、会动到哪些动作」。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        payload = draft_io.parse(body.get('text'))
+    except draft_io.DraftIOError as exc:
+        return _error(str(exc), 400)
+
+    info = draft_io.summary(payload)
+    title = draft_io.next_title(info['title'], drafts.all_titles())
+    return jsonify({
+        'draft': info,
+        # 同名时实际会存成什么名字，预览里就说明白，别等导入完才发现。
+        'saved_as': title,
+        'renamed': title != (info['title'] or ''),
+        'actions': [{'id': a['id'], 'name': a['name'],
+                     'steps': len(a.get('steps') or [])} for a in payload['actions']],
+    }), 200
+
+
+@recording_bp.route('/automation/recording/drafts/import', methods=['POST'])
+def import_recording_draft():
+    """导入一条存档：新建草稿 + 把动作并进所选工作区的动作库。
+
+    顺序是「先写动作库、再落草稿」：动作库是文件写入，最容易因为权限失败；它失败时
+    数据库里不该留下一条「看着能生成、其实引用不到动作」的草稿。
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        payload = draft_io.parse(body.get('text'))
+    except draft_io.DraftIOError as exc:
+        return _error(str(exc), 400)
+
+    workspace_path = str(body.get('workspace_path') or body.get('workspace') or '').strip()
+    if not workspace_path:
+        # 文件里不含工作区（那是上一台机器的路径），所以这里必须由用户选一个。
+        return _error('请先选择导入到哪个工作区', 400)
+
+    try:
+        _, workspace = AutomationScriptGenerator(current_app.config)._resolve_workspace(
+            workspace_path)
+    except ValueError as exc:
+        return _error(str(exc), 400)
+    if not workspace.is_dir():
+        return _error('工作区目录不存在：%s（导入前先在界面上选一次）' % workspace, 404)
+
+    try:
+        report = draft_io.merge_actions(str(workspace), payload['actions'])
+    except draft_io.DraftIOError as exc:
+        return _error(str(exc), 400)
+
+    title = draft_io.next_title(payload['draft']['title'], drafts.all_titles())
+    values = draft_io.draft_values(payload, title)
+    draft = RecordingDraft(**values)
+    # 工作区用用户这次选的；python 留空，让生成时按工作区重新探测——家里那台机器的
+    # 解释器路径在这边一定不存在。
+    draft.workspace = str(workspace)
+    draft.python = ''
+    db.session.add(draft)
+    db.session.commit()
+
+    return jsonify({
+        'draft': draft.to_dict(with_steps=True),
+        'actions': report,
+        'warnings': payload['warnings'],
+    }), 201
 
 
 @recording_bp.route('/automation/recording/drafts/<draft_id>/resume', methods=['POST'])

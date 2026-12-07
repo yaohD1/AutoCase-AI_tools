@@ -24,6 +24,25 @@
         </p>
       </div>
       <div class="list-head-actions">
+        <!-- 导入 / 导出挨着放：这两个动作是同一件事的两端（家里导、公司入），
+             分开放会让人到处找。导出做下拉，因为「当前这条」和「全部」是两个不同的念头。 -->
+        <input ref="importInput" type="file" accept=".json,application/json" hidden @change="onImportFile" />
+        <el-button :icon="Upload" :loading="importing" @click="pickImportFile">导入</el-button>
+        <el-dropdown trigger="click" @command="onExportCommand">
+          <el-button :icon="Download">
+            导出<el-icon class="el-icon--right"><ArrowDown /></el-icon>
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="one" :disabled="!draftSelected">
+                当前草稿<template v-if="draftSelected">「{{ draftSelected.title || '未命名录制' }}」</template>
+              </el-dropdown-item>
+              <el-dropdown-item command="all" :disabled="!draftRows.length">
+                全部草稿（{{ draftRows.length }} 条，zip）
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button :icon="Refresh" :loading="loading" @click="reload">刷新</el-button>
       </div>
     </div>
@@ -257,6 +276,78 @@
 
       <div v-else class="rec-detail-empty">从左侧选择一条记录</div>
     </div>
+
+    <!-- 导入预览：先看清「这是哪一份、要往哪个工作区放」，再确认。
+         动作会写进工作区的 .autocase/actions.json，这一步是导入唯一有副作用的地方，
+         所以放在预览里明说，而不是导入完再提示。 -->
+    <el-dialog v-model="importDialog.visible" title="导入录制存档" width="560px"
+               :close-on-click-modal="false" :z-index="2600">
+      <div v-if="importDialog.info" class="imp-body">
+        <div class="imp-row">
+          <span class="imp-key">名称</span>
+          <span class="imp-val">
+            {{ importDialog.info.title || '未命名录制' }}
+            <span v-if="importDialog.renamed" class="imp-tag">
+              已存在同名，将保存为「{{ importDialog.saved_as }}」
+            </span>
+          </span>
+        </div>
+        <div class="imp-row">
+          <span class="imp-key">内容</span>
+          <span class="imp-val">
+            {{ importDialog.info.step_count }} 步
+            <template v-if="importDialog.info.group_count">· {{ importDialog.info.group_count }} 段</template>
+            <template v-if="importDialog.info.has_teardown"> · 带后置</template>
+            <template v-if="importDialog.info.local_action_count">
+              · {{ importDialog.info.local_action_count }} 个内置动作
+            </template>
+          </span>
+        </div>
+        <div class="imp-row">
+          <span class="imp-key">框架</span>
+          <span class="imp-val">{{ frameworkName(importDialog.info.framework) || '—' }} · 模型 {{ importDialog.info.model || '未指定' }}</span>
+        </div>
+        <div class="imp-row">
+          <span class="imp-key">起始地址</span>
+          <span class="imp-val mono">{{ importDialog.info.base_url }}</span>
+        </div>
+        <div class="imp-row">
+          <span class="imp-key">目标文件</span>
+          <span class="imp-val mono">{{ importDialog.info.target_path || '未指定（生成时再定）' }}</span>
+        </div>
+        <div class="imp-row">
+          <span class="imp-key">动作</span>
+          <span class="imp-val">
+            <template v-if="importDialog.info.library_action_count">
+              需要写进工作区动作库 {{ importDialog.info.library_action_count }} 个：
+              {{ importDialog.info.action_names.join('、') }}
+            </template>
+            <template v-else>没有需要写进动作库的动作</template>
+          </span>
+        </div>
+        <div class="imp-row">
+          <span class="imp-key">工作区</span>
+          <span class="imp-val imp-pick">
+            <input class="imp-path" :value="importDialog.workspace" readonly
+                   placeholder="选择公司电脑上的工作区（动作会并进它的动作库）" />
+            <el-button size="small" @click="openImportPicker">选择…</el-button>
+          </span>
+        </div>
+        <div v-for="warn in importDialog.info.warnings" :key="warn" class="imp-warn">{{ warn }}</div>
+      </div>
+      <template #footer>
+        <el-button @click="importDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="importing" :disabled="!importDialog.workspace" @click="confirmImport">
+          导入到这条工作区
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <PathPickerDialog v-model="importPicker.visible" mode="dir"
+                      :workspace="importDialog.workspace"
+                      :start-path="importPicker.start"
+                      :z-index="2700"
+                      @select="onImportWorkspaceSelected" />
   </div>
 </template>
 
@@ -264,8 +355,9 @@
 import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh } from '@element-plus/icons-vue'
+import { ArrowDown, Download, Refresh, Upload } from '@element-plus/icons-vue'
 import api from '../api'
+import PathPickerDialog from '../components/PathPickerDialog.vue'
 import { useTheme } from '../composables/useTheme'
 
 // 续录会另起一个浏览器窗口，主题得跟着当前这个窗口走，否则面板会变回浅色。
@@ -294,6 +386,21 @@ const resuming = ref(false)
 const loadingDraft = ref(false)
 const deletingDraft = ref(false)
 const renamingDraft = ref(false)
+
+// ---- 导入 / 导出 ----
+// 场景：家里录、公司只跑生成。文件本身不带工作区（那是本机路径），所以导入时必须
+// 选一次目标工作区，动作定义要并进它的 .autocase/actions.json。
+const importInput = ref(null)
+const importing = ref(false)
+const importDialog = ref({
+  visible: false, info: null, saved_as: '', renamed: false, workspace: '', text: ''
+})
+const importPicker = ref({ visible: false, start: '' })
+const IMPORT_WORKSPACE_KEY = 'ac-records-import-workspace'
+
+const draftSelected = computed(() => (
+  selected.value && selected.value.kind === 'draft' ? selected.value : null
+))
 // 从录制页带 ?id= 跳过来时优先选中那一条
 const route = useRoute()
 const router = useRouter()
@@ -401,6 +508,138 @@ async function load(force = false) {
 async function reload() {
   // 列表和详情一起重取，否则刷新只更新左半边。
   await load(true)
+}
+
+// ---------------- 导入 ----------------
+
+function pickImportFile() {
+  importInput.value?.click()
+}
+
+async function onImportFile(event) {
+  const file = event.target.files && event.target.files[0]
+  // 先清掉选择：同一个文件选第二次也要能触发 change，否则用户会以为按钮坏了。
+  event.target.value = ''
+  if (!file) return
+  if (file.size > 8 * 1024 * 1024) {
+    ElMessage.error('这个文件太大，不像是录制存档（正常一份几十 KB）')
+    return
+  }
+  importing.value = true
+  try {
+    const text = await file.text()
+    const { data } = await api.previewRecordingDraftImport(text)
+    importDialog.value = {
+      visible: true,
+      info: data.draft,
+      saved_as: data.saved_as,
+      renamed: data.renamed,
+      // 上一台机器的工作区在这里不一定存在；沿用上次导入选的那个，多半就是这台机器。
+      workspace: rememberedWorkspace(),
+      text
+    }
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    importing.value = false
+  }
+}
+
+function rememberedWorkspace() {
+  try {
+    return localStorage.getItem(IMPORT_WORKSPACE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+function openImportPicker() {
+  // 从已选工作区的上级开始浏览，方便挑同级目录。
+  importPicker.value = { visible: true, start: importDialog.value.workspace }
+}
+
+function onImportWorkspaceSelected({ path }) {
+  importDialog.value.workspace = path
+}
+
+async function confirmImport() {
+  if (!importDialog.value.text || !importDialog.value.workspace || importing.value) return
+  importing.value = true
+  try {
+    const { data } = await api.importRecordingDraft(
+      importDialog.value.text, importDialog.value.workspace)
+    try {
+      localStorage.setItem(IMPORT_WORKSPACE_KEY, importDialog.value.workspace)
+    } catch {
+      // 记不住只影响下次要重选，不影响这次导入
+    }
+    importDialog.value = { ...importDialog.value, visible: false, text: '' }
+    // 切到录制记录、并直接选中刚导入的那条：导入完最想看的就是它。
+    activeTab.value = 'drafts'
+    tabTouched.value = true
+    wantedId.value = `draft:${data.draft.id}`
+    await load(true)
+
+    const report = data.actions || {}
+    const bits = []
+    if ((report.added || []).length) bits.push(`动作库新增 ${report.added.length} 个`)
+    if ((report.replaced || []).length) bits.push(`覆盖同名动作 ${report.replaced.length} 个`)
+    ElMessage.success(`已导入「${data.draft.title}」${bits.length ? '，' + bits.join('、') : ''}`)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    importing.value = false
+  }
+}
+
+// ---------------- 导出 ----------------
+
+async function onExportCommand(command) {
+  if (command === 'one') await exportDraft(draftSelected.value)
+  else if (command === 'all') await exportAllDrafts()
+}
+
+async function exportDraft(draft) {
+  if (!draft || draft.kind !== 'draft') return
+  try {
+    const { data } = await api.exportRecordingDraft(draft.id)
+    saveBlob(data, `${safeFileName(draft.title || '录制存档')}.acdraft.json`)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+async function exportAllDrafts() {
+  const ids = draftRows.value.map(row => row.id)
+  if (!ids.length) return
+  try {
+    const { data } = await api.exportRecordingDrafts(ids)
+    saveBlob(data, `AutoCase-录制存档-${dateStamp()}.zip`)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = name
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  // 立刻 revoke 会让某些浏览器下到一半就断，推迟一拍。
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function safeFileName(title) {
+  return String(title || '').replace(/[\\/:*?"<>|\r\n\t]+/g, '_').slice(0, 60) || '录制存档'
+}
+
+function dateStamp() {
+  const now = new Date()
+  const pad = value => String(value).padStart(2, '0')
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
 }
 
 async function openRecord(item) {
@@ -1053,5 +1292,49 @@ function errorText(error) {
   }
   .rec-detail { padding: 14px 16px 12px; }
   .rec-scroll { overflow: visible; }
+}
+
+/* ---- 导入预览 ---- */
+/* 一列「字段名 + 值」，字段名定宽：值换来换去（名字、路径、动作清单）时左边缘不晃。 */
+.imp-body { display: flex; flex-direction: column; gap: 8px; }
+.imp-row { display: flex; gap: 12px; align-items: baseline; font-size: 12.5px; }
+.imp-key {
+  flex: none;
+  width: 62px;
+  color: var(--muted);
+}
+.imp-val { flex: 1; min-width: 0; color: var(--ink); word-break: break-all; }
+.imp-val.mono { font-family: var(--mono); font-size: 12px; }
+.imp-tag {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.imp-pick { display: flex; gap: 8px; align-items: center; }
+.imp-path {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg-sunken);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+/* 警告不弹窗：它不阻断导入，只是「有几个动作在对面找不到」，和预览一起看清楚更合适。 */
+.imp-warn {
+  padding: 6px 8px;
+  border-left: 2px solid var(--warn, #d97706);
+  background: var(--bg-sunken);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
 }
 </style>

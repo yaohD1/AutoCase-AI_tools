@@ -511,7 +511,7 @@
                 allow-create
                 default-first-option
                 placeholder="选择模型"
-                @change="endEdit"
+                @change="onModelChange"
                 @visible-change="open => { if (!open) endEdit() }"
               >
                 <el-option v-for="m in modelOptions" :key="m.value" :label="m.value" :value="m.value" />
@@ -3918,6 +3918,41 @@ const panelTitle = computed(() => {
   return targetUrl.value ? `${base} · ${shortHost(targetUrl.value)}` : base
 })
 const modelOptions = ref([])
+// `opencode/*` 是 opencode 自带的免费试用模型：不用配 key，永远排在 `opencode models`
+// 的第一行。它们不是用户选出来的，只是「没模型就取列表第一个」那套兜底逻辑的残值——
+// 生成时拿它跑也不稳。所以只要不是用户亲手选的，就换成设置页里的默认模型。
+const BUILTIN_MODEL_PREFIX = 'opencode/'
+
+function isBuiltinModel(ref) {
+  return String(ref || '').startsWith(BUILTIN_MODEL_PREFIX)
+}
+
+/** 挑一个能当默认的：配置里的全局默认优先，其次列表里第一个非内置模型。 */
+function pickDefaultModel(defaultRef) {
+  const values = modelOptions.value.map(item => item.value)
+  if (defaultRef && values.includes(defaultRef)) return defaultRef
+  const first = modelOptions.value.find(item => !isBuiltinModel(item.value))
+  return first ? first.value : ''
+}
+
+/**
+ * 把「默认模型」落到配置里。
+ *
+ * 只在两种情况下动手：还没选过任何模型，或者当前值是内置免费模型（自动兜底的残值）。
+ * 用户亲手选过的值一律不动——哪怕他选的就是免费模型，那也是他的决定。
+ */
+function applyDefaultModel(defaultRef) {
+  if (config.modelSource === 'user' && config.model) return
+  if (config.model && !isBuiltinModel(config.model)) return
+  const picked = pickDefaultModel(defaultRef)
+  if (picked) config.model = picked
+}
+
+/** 模型下拉里选完：记下「这是用户定的」，以后再换默认值也不能冲掉它。 */
+function onModelChange(value) {
+  config.modelSource = value ? 'user' : 'auto'
+  endEdit()
+}
 // 正在测的模型引用；空串表示空闲。同一时刻只允许测一个——
 // 连点几个会并发打好几次外部请求，提示也会互相盖掉。
 const modelTesting = ref(false)
@@ -4002,7 +4037,12 @@ function applyPanelQuery() {
   if (!compactMode.value) return
   const query = route.query
   // 外壳/面板可能是新的浏览器 profile，localStorage 为空，只能靠后端带过来的参数预填。
-  if (typeof query.model === 'string' && query.model) config.model = query.model
+  if (typeof query.model === 'string' && query.model) {
+    config.model = query.model
+    // 带过来的是开始录制那一刻主面板上的值，算用户意志；但内置免费模型除外，
+    // 那多半也是主面板「没选过就取第一个」留下的残值，交给默认模型逻辑换掉。
+    if (!isBuiltinModel(query.model)) config.modelSource = 'user'
+  }
   if (typeof query.workspace === 'string' && query.workspace) config.workspace = query.workspace
   if (typeof query.framework === 'string' && FRAMEWORKS.some(item => item.value === query.framework)) {
     config.framework = query.framework
@@ -4041,7 +4081,12 @@ async function applyLoadedDraft() {
     }
     config.targetPath = data.target_path || ''
     if (data.title) config.title = data.title
-    if (data.model) config.model = data.model
+    // 草稿里的模型是「录制当时的配置快照」。如果它只是自动兜底选中的内置免费模型
+    // （opencode/big-pickle 这类），就别恢复它——让下面按默认模型重新落一个。
+    if (data.model && !isBuiltinModel(data.model)) {
+      config.model = data.model
+      config.modelSource = 'user'
+    }
     if (data.python) config.python = data.python
     if (data.base_url) config.baseUrl = data.base_url
   } catch {
@@ -4237,11 +4282,14 @@ function loadConfig() {
   // frameworkSource 记录「这个框架是谁定的」：'user' = 用户自己点过 / 面板 URL 明确带过来的；
   // 'auto' = 还没人选过，允许工作区检测预填。没有它的话，检测结果会把用户的选择一路覆盖
   // 并写回 localStorage，用户下次进来又是另一个框架。
-  const defaults = { baseUrl: '', workspace: '', framework: 'robot-selenium', frameworkSource: 'auto', targetPath: '', model: '', title: '', python: '' }
+  // modelSource 同理：'user' = 在下拉里亲手选过模型；'auto' = 从没选过，允许用默认值
+  // 顶掉「列表第一项」留下的内置免费模型。
+  const defaults = { baseUrl: '', workspace: '', framework: 'robot-selenium', frameworkSource: 'auto', targetPath: '', model: '', modelSource: 'auto', title: '', python: '' }
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
     delete saved.targetPath
     saved.frameworkSource = saved.frameworkSource === 'user' ? 'user' : 'auto'
+    saved.modelSource = saved.modelSource === 'user' ? 'user' : 'auto'
     return { ...defaults, ...saved }
   } catch {
     return defaults
@@ -10671,7 +10719,9 @@ onMounted(async () => {
   try {
     const { data } = await api.getAutomationModels()
     modelOptions.value = data.models || []
-    if (!config.model && modelOptions.value.length) config.model = modelOptions.value[0].value
+    // 后端给的 default 是设置页里的全局默认；没有就直接用列表里第一个非内置模型，
+    // 绝不回落到 `opencode models` 的第一行（那个永远是 opencode/big-pickle）。
+    applyDefaultModel(data.default)
   } catch {
     modelOptions.value = []
   }
