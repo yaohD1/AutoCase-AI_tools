@@ -96,25 +96,33 @@ async function askModel(png: Buffer, width: number, height: number): Promise<num
     '图里只有一个白色缺口，拼图块已被隐藏。请给出缺口左边缘的 x 坐标，' +
     `坐标系按这张 ${width}x${height} 的图算。只输出 JSON：{"x": 整数}`;
 
-  const resp = await fetch(`${base}/chat/completions`, {
+  const payload: any = {
+    model,
+    // 推理模型先想再答：1200 会全花在 reasoning 上、content 成空串（实测）。关掉思考后
+    // 正文只有十几个 token，4000 只是保险；不支持 thinking 的端点会在下面去掉重试。
+    max_tokens: 4000,
+    thinking: { type: 'disabled' },
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: prompt },
+        { type: 'image_url', image_url: { url: `data:image/png;base64,${png.toString('base64')}` } },
+      ],
+    }],
+  };
+  const send = (body: any) => fetch(`${base}/chat/completions`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${env('SLIDER_MODEL_API_KEY')}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      model,
-      // 这个模型会先输出 reasoning，给小了 content 会是空的。
-      max_tokens: 1200,
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'text', text: prompt },
-          { type: 'image_url', image_url: { url: `data:image/png;base64,${png.toString('base64')}` } },
-        ],
-      }],
-    }),
+    body: JSON.stringify(body),
   });
+  let resp = await send(payload);
+  if (!resp.ok && resp.status === 400) {
+    const { thinking, ...rest } = payload;
+    resp = await send(rest);
+  }
   if (!resp.ok) {
     throw new Error(`滑块模型返回 ${resp.status}: ${(await resp.text()).slice(0, 160)}`);
   }

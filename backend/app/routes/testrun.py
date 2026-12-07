@@ -244,6 +244,50 @@ def get_source():
     return jsonify(data)
 
 
+@testrun_bp.route('/automation/testrun/source', methods=['PUT'])
+def put_source():
+    """把调试页改过的内容写回脚本。
+
+    三步都在这一个请求里做完：语法校验（用项目自己的解释器跑 `--dryrun`）→
+    备份 → 落盘。校验不通过时磁盘上的文件一个字节都没动，所以前端拿到 400
+    就说明「没改上」，不需要再回滚一次。
+
+    执行中的调试拒绝写入：suite 早就解析进内存了，改文件不会影响这一轮，
+    只会让人以为改了就生效。要改就先暂停或停止。
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        workspace = _workspace(body.get('workspace'))
+        if runner.debug_running(body.get('run_id')):
+            raise runner.RunnerConflict('这次调试正在执行，先暂停或停止再改')
+        data = runner.save_source(workspace, body.get('path'), body.get('content'),
+                                  expect_mtime=body.get('mtime'),
+                                  validate=body.get('validate', True))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('保存源码失败')
+        return jsonify({'error': '保存源码失败：%s' % exc}), 500
+    return jsonify(data)
+
+
+@testrun_bp.route('/automation/testrun/source/restore', methods=['POST'])
+def restore_source():
+    """把上一次保存前的版本放回去。调试时改坏了，这一下比手抄回去快。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        workspace = _workspace(body.get('workspace'))
+        if runner.debug_running(body.get('run_id')):
+            raise runner.RunnerConflict('这次调试正在执行，先暂停或停止再改')
+        data = runner.restore_source(workspace, body.get('path'), body.get('name'))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('恢复源码失败')
+        return jsonify({'error': '恢复源码失败：%s' % exc}), 500
+    return jsonify(data)
+
+
 @testrun_bp.route('/automation/testrun/runs/<run_id>/export', methods=['GET'])
 def export_run(run_id):
     """导出自包含 HTML：截图内联，双击即可看，不依赖项目自身报告。"""

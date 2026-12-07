@@ -89,15 +89,9 @@ FRAMEWORK_RULES = {
         '框架写法（SeleniumLibrary，没有自动等待，每条交互前必须显式等待）：\n'
         '- 打开页面 Go To；点击 Click Element；输入 Input Text / Input Password；'
         '下拉用 Select From List By Label（或 By Value），不要用 Click Element 点原生 select。\n'
-        '- 任何交互前先 Wait Until Element Is Visible（超时 10s），不要用 Sleep 代替等待。\n'
-        '- 例外：Click Until Visible 前后不要再写 Wait Until Element Is Visible —— 它自己会等\n'
-        '  触发器和菜单项；再加一层等待只会把马上要被表格重绘换掉的节点引用捏在手里，反而\n'
-        '  更容易报 stale。菜单项点完直接 Click Element 即可。\n'
-        '- 点开下拉菜单（行内「更多」、操作列的三点）再点菜单项时，不要写成两次交互，'
-        '写成一行 Click Until Visible    ${触发器}    ${菜单项}。\n'
-        '  它点完会确认菜单项真的出现，没出现就再点一次。Selenium 没有 Playwright 的元素'
-        '稳定性等待：表格刚查询完、刚切完页签的那一帧，DOM 里已经有图标但事件还没挂上，'
-        '点一下会丢，下拉根本不弹。实测同一份脚本：回放通过，脚本报菜单项找不到。\n'
+        '- 任何交互前先 Wait Until Element Is Visible（超时 10s）。\n'
+        '- 点开下拉菜单（行内「更多」、操作列的三点）再点菜单项，是两次独立的点击：'
+        '触发器一次 Click Element，菜单项再一次 Click Element，两次都要写。\n'
         '- 断言/等待映射：visible → Wait Until Element Is Visible；hidden → Wait Until Element Is Not Visible；'
         'text_contains → Wait Until Element Contains；text_equals → Wait Until Keyword Succeeds | 10x | 500ms | '
         'Element Text Should Be；value_equals → Wait Until Keyword Succeeds + Textfield Value Should Be；'
@@ -458,6 +452,92 @@ def _aux_for_prompt(kind, config, aux, framework):
     return out
 
 
+RETRY_MAX_TIMES = 5
+RETRY_MAX_GAP = 5000
+
+
+def _retry_of(step):
+    """面板上「允许重试」归一成 {times, gap_ms}；没勾或值不合法都当没勾。
+
+    times 是**总尝试次数**（2 = 首点 1 次 + 重试 1 次），和
+    `Wait Until Keyword Succeeds    2x` 的参数是同一套语义，不做换算。
+    """
+    conf = step.get('retry')
+    if not isinstance(conf, dict):
+        return None
+    try:
+        times = int(conf.get('times') or 0)
+        gap = int(conf.get('gap_ms') or 0)
+    except (TypeError, ValueError):
+        return None
+    if times < 2 or gap <= 0:
+        return None
+    return {'times': min(times, RETRY_MAX_TIMES), 'gap_ms': min(gap, RETRY_MAX_GAP)}
+
+
+def _retry_call(locator, retry):
+    """整行调用，让写手原样照抄。
+
+    两个单位都必须带：`2` 会被当成 2 秒时间窗（实测按 10ms 间隔跑了 193 次），
+    `500` 会被当成 500 秒。
+    """
+    return 'Wait Until Keyword Succeeds    %dx    %dms    Click Element    %s' % (
+        retry['times'], retry['gap_ms'], locator)
+
+
+def _retry_call_map(steps, vars_by_no, actions=None, action_vars=None):
+    """该重试的点击 → 变量名 → 整行调用。给生成后的兜底替换用。
+
+    同一变量被多个步骤共用时不收：分不清该改哪一行，宁可不动。
+    写手漏写这层是常态（它更习惯 Click Element），所以这里不靠提示词自觉。
+    """
+    wanted = {}
+
+    def collect(items, mapping):
+        mapping = mapping or {}
+        used = {}
+        for step in items or []:
+            var = mapping.get(str(step.get('no')))
+            if step.get('type') == 'click' and var:
+                used[var] = used.get(var, 0) + 1
+        for step in items or []:
+            if step.get('type') != 'click':
+                continue
+            retry = _retry_of(step)
+            var = mapping.get(str(step.get('no')))
+            if retry and var and used.get(var) == 1:
+                wanted[var] = _retry_call(var, retry)
+
+    collect(steps, vars_by_no)
+    for action_id, mapping in (action_vars or {}).items():
+        action = (actions or {}).get(action_id) or {}
+        collect(action.get('steps') or [], mapping)
+    return wanted
+
+
+def _ensure_retry_calls(text, retry_map):
+    """把漏写的重试补上：整行精确匹配 `Click Element    ${变量}` 才替换。
+
+    不做近似匹配——body 里改错一行的代价远大于漏改，匹配不上就原样留着。
+    已经包了 Wait Until Keyword Succeeds 的行不会被这条正则命中。
+    """
+    if not retry_map:
+        return text, 0
+    out, fixed = [], 0
+    for line in text.splitlines():
+        match = re.match(r'^(\s*)Click Element\s+(\$\{[^}]+\})\s*$', line)
+        if match and match.group(2) in retry_map:
+            out.append(match.group(1) + retry_map[match.group(2)])
+            fixed += 1
+            continue
+        out.append(line)
+    body = '\n'.join(out)
+    # splitlines/join 会吃掉末尾换行，这里补回来：调用方可能只跑这一层。
+    if text.endswith('\n') and not body.endswith('\n'):
+        body += '\n'
+    return body, fixed
+
+
 def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_vars=None,
                       groups=None):
     """把 IR 整理成 agent 能直接用的形式：每一步只带需要的定位与意图，不带内部字段。
@@ -604,6 +684,15 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
             # 这条和变量无关：变量只解决「定位写在哪」，切框架仍要写在正文里。
             if snap.get('frame_url') or snap.get('frame_name'):
                 item['target']['frame'] = {'url': snap.get('frame_url'), 'name': snap.get('frame_name')}
+        # 「允许重试」：只对点击生效，而且只有 RF 有对应的关键字。
+        # PW 的 click 本身就带可操作性重试，再套一层只会把超时叠起来。
+        retry = _retry_of(step) if step.get('type') == 'click' else None
+        if retry and framework == RF_FRAMEWORK:
+            item['retry'] = retry
+            where = ((item.get('target') or {}).get('locator_var')
+                     or (item.get('target') or {}).get('locator'))
+            if where:
+                item['click_call'] = _retry_call(where, retry)
         # 标签页序号：0 是主标签页，非 0 说明这一步是在别的标签页里发生的。
         if step.get('page_index'):
             item['page_index'] = step['page_index']
@@ -1625,14 +1714,19 @@ def _write_shared_library(path, content):
     return 'created' if existing is None else 'updated'
 
 
-def _note_platform_file(notes, rel, state):
+def _note_platform_file(notes, rel, state, note=None):
     """把「平台自己写的文件」记下来，随生成结果返回给界面。
 
     这些文件在 guard.snapshot 之前落盘，不会被算成越界写入，所以以前界面上只说
     「未创建辅助文件」——用户只看到 .robot，目录里却多出 libraries/，对不上。
+
+    `note` 是给人看的一句话补充（目前用于滑块模型：脚本到底用的哪个视觉模型）。
     """
     if notes is not None:
-        notes.append({'path': rel.replace('\\', '/'), 'state': state})
+        item = {'path': rel.replace('\\', '/'), 'state': state}
+        if note:
+            item['note'] = note
+        notes.append(item)
 
 
 def _ensure_slider_utils(root, target_path, steps, framework, actions=None, notes=None):
@@ -1712,9 +1806,9 @@ _MENU_CLASS = re.compile(r'menu|dropdown|list-?item|popover|menuitem', re.I)
 def _has_menu_click(steps):
     """有没有「点开下拉再点里面的项」这种步骤。
 
-    Click Until Visible 定义在 TableLibrary 里，用到它就必须引用这个库；而
-    「只有行断言才生成 TableLibrary」的老规则会漏掉这类脚本，所以这里单独认一遍。
-    命中不要求准确，宁可多写一个库文件，也不能让生成的脚本引用了不存在的关键字。
+    Click Until Visible 已经弃用（提示词里禁止生成），但 TableLibrary 里这个关键字
+    还留着。所以这里保留判定当兜底：万一模型仍然写出这个关键字，库必须在，否则脚本
+    引用不到关键字直接跑不起来。命中的代价只是多一个库文件。
     """
     for step in steps or []:
         if step.get('type') != 'click':
@@ -1734,8 +1828,8 @@ def _ensure_table_utils(root, target_path, steps, framework, notes=None):
     """
     target = Path(target_path)
     if framework == RF_FRAMEWORK:
-        # RF 侧这个库里有两个关键字：Assert Table Row 和 Click Until Visible（菜单点击重试），
-        # 任一被用到都得把库带上。Playwright 自带 auto-wait，不需要后者。
+        # RF 侧这个库里有两个关键字：Assert Table Row（行断言）和 Click Until Visible
+        # （已弃用，只作兜底保留），任一可能被用到就把库带上。Playwright 自带 auto-wait。
         if not (_has_row_match(steps) or _has_menu_click(steps)):
             return None
         rel = _shared_lib_rel(target_path, 'TableLibrary.py')
@@ -2037,7 +2131,7 @@ def _fix_evaluate_index(text):
 def _normalize_rf_script(root, target_path, steps, actions=None,
                          slider_lib=None, files_lib=None, teardown=None,
                          locator_lib=None, locator_libs=None, table_lib=None,
-                         model_vars=None):
+                         model_vars=None, retry_map=None):
     """把 agent 写的 .robot 改成「平台头 + 模型正文」，返回被替换掉的行。
 
     只保留 Test Cases / Keywords / Variables 三段，Settings 整段重写：
@@ -2172,6 +2266,11 @@ def _normalize_rf_script(root, target_path, steps, actions=None,
     text, eval_fixed = _fix_evaluate_index(text)
     if eval_fixed:
         notes.append('修正 Evaluate 下标写法 %d 处' % eval_fixed)
+    # 重试是面板上明确勾过的，不能因为写手习惯写 Click Element 就丢掉。
+    # 精确匹配整行才替换，匹配不上就留给模型的原样。
+    text, retry_fixed = _ensure_retry_calls(text, retry_map)
+    if retry_fixed:
+        notes.append('补上点击重试 %d 处' % retry_fixed)
     if text == raw:
         return notes
     path.write_text(text, encoding='utf-8')
@@ -2226,7 +2325,7 @@ def _normalize_pw_script(root, target_path):
     return True
 
 
-def _write_slider_env(root):
+def _write_slider_env(root, ref=None):
     """把视觉模型的三个环境变量补进项目根的 .env。已存在的键一个都不覆盖。
 
     滑块和验证码共用这一组（SLIDER_MODEL_*）：都是「能看图的模型」，
@@ -2241,7 +2340,9 @@ def _write_slider_env(root):
     base 没变就仍然不覆盖，手工改过的模型名不会被冲掉。
     """
     from app.services import models_config
-    ref = models_config.slider_model()
+    # 步骤里单独指定了模型就用它：不同 provider 的端点不同，.env 里那串 Key
+    # 也是上一个端点的（换 base 时下面的 switched 分支会整组更新）。
+    ref = str(ref or '').strip() or models_config.slider_model()
     resolved = models_config.resolve(ref) if ref else None
     if not resolved or not resolved.api_base:
         return None
@@ -2281,7 +2382,37 @@ def _write_slider_env(root):
 SLIDER_MODEL_VARS = 'slider_model.resource'
 
 
-def _write_slider_model_vars(root, target_path):
+def _slider_model_ref(steps=None, actions=None):
+    """本次流程里滑块步骤自己指定的视觉模型（`provider/model`），以及全部不同值。
+
+    步骤级要优先于全局设置：用户可能只给「登录」动作里的滑块换了模型
+    （`.autocase/actions.json` 里 `steps[n].slider.model`），而界面上那个全局
+    滑块模型还是旧的。实测就是这样：动作里写着 doubao-vision/deepseek-v4，
+    生成出去的脚本却还在用 gpt-6-luna。
+
+    返回 (第一个引用, 去重后的全部引用)。`slider_model.resource` 是全局共用一份，
+    表达不了两个不同模型，多个时由调用方提示冲突。
+    """
+    refs = []
+    for step in (steps or []):
+        if step.get('type') != 'slider':
+            continue
+        ref = str((step.get('slider') or {}).get('model') or '').strip()
+        if ref:
+            refs.append(ref)
+    items = actions.values() if isinstance(actions, dict) else (actions or [])
+    for action in items:
+        for step in (action.get('steps') or []):
+            if step.get('type') != 'slider':
+                continue
+            ref = str((step.get('slider') or {}).get('model') or '').strip()
+            if ref:
+                refs.append(ref)
+    unique = list(dict.fromkeys(refs))
+    return (unique[0] if unique else ''), unique
+
+
+def _write_slider_model_vars(root, target_path, ref=None):
     """把当前滑块模型写成 Robot 变量文件，返回 (相对用例目录的路径, 写入状态)。
 
     为什么不能只靠 .env：它是「环境」，写进去就不再动。用户在设置里换了模型，
@@ -2291,9 +2422,13 @@ def _write_slider_model_vars(root, target_path):
 
     只写地址和模型名：项目 .env 往往没进 .gitignore，把 Key 写进脚本等于提交到仓库。
     Key 继续由 slider_bundle 从环境变量 / .env 读。
+
+    `ref` 是步骤里单独指定的模型（`provider/model`），有就用它、没有才用全局设置。
+    会一起换端点：不同 provider 的 base 不一样，只换模型名会打到上一个端点上。
+    返回 (相对用例目录的路径, 写入状态, 实际使用的 `provider/model`)。
     """
     from app.services import models_config
-    ref = models_config.slider_model()
+    ref = str(ref or '').strip() or models_config.slider_model()
     resolved = models_config.resolve(ref) if ref else None
     if not resolved or not resolved.api_base or not resolved.model:
         return None
@@ -2310,7 +2445,7 @@ def _write_slider_model_vars(root, target_path):
         '${SLIDER_MODEL_BASE_URL}    ' + resolved.api_base.rstrip('/') + '\n'
         '${SLIDER_MODEL_NAME}    ' + str(resolved.model) + '\n'
     )
-    return rel, _write_shared_library(absolute, content)
+    return rel, _write_shared_library(absolute, content), ref
 
 
 def _settle_rules(payload):
@@ -2339,6 +2474,29 @@ def _settle_rules(payload):
         '  `await expect(page.locator(<这一步 target.locator>)).toBeVisible({ timeout: <settle.timeout> * 1000 })`\n'
         '  不要等下一步的元素，不要改超时。\n'
         '- **没有 settle 的步骤不要加任何 expect().toBeVisible / waitForTimeout**。\n'
+    )
+
+
+def _retry_rules(payload):
+    """「允许重试」的点击怎么写。
+
+    写手最容易在这里做的两件事，一是把 `2x` 改写成 `2`（那就变成了 2 秒时间窗），
+    二是把重试和前置等待混成一层。所以这里只给「照抄一行」+ 一条边界。
+    """
+    if payload.get('framework') != RF_FRAMEWORK:
+        return ''
+    if not any(_retry_of(step) for step in (payload.get('steps') or [])
+               if step.get('type') == 'click'):
+        return ''
+    return (
+        '本次有点击步骤勾了「允许重试」（steps 里带 retry 的项）。\n'
+        '- 带 retry 的点击步骤，点击那一行直接照抄它的 click_call：\n'
+        '  `Wait Until Keyword Succeeds    2x    500ms    Click Element    <target.locator_var>`\n'
+        '  `2x` 是**总尝试次数**（含第一次点击），`500ms` 是两次之间的间隔；'
+        '两个单位原样保留，不要写成 `2` 或 `500`。\n'
+        '- 不要把它拆成多行，也不要换成别的重试写法；没有 retry 的步骤仍然写普通 Click Element。\n'
+        '- 重试只包住点击这一下：它前面的等待按 settle 的规则写，'
+        '不要因为加了重试就省掉等待或把等待也包进去。\n'
     )
 
 
@@ -2491,6 +2649,7 @@ def _prompt(payload, resumed=False):
         )
     head += _slider_rules(payload)
     head += _settle_rules(payload)
+    head += _retry_rules(payload)
     if payload.get('locator_file'):
         head += (
             '本次的**定位已经抽到资源文件里**，正文只写变量名：\n'
@@ -2764,11 +2923,19 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
     # 平台换了模型、脚本还在用旧的（实测用 code 模型读缺口，一次 125 秒，
     # 看着就像滑块压根没被拖动）。变量文件每次生成整份覆盖，换模型重新生成即生效。
     slider_model = None
+    # 滑块步骤自己指定的模型优先。用户是在「步骤设置」里换的模型（存在动作的
+    # steps[n].slider.model），只改全局设置不会传到这里——实测：动作里写着
+    # doubao-vision/deepseek-v4，生成出去的脚本还在用全局的 gpt-6-luna。
+    slider_ref, slider_refs = _slider_model_ref(all_steps, actions)
     if framework == RF_FRAMEWORK and slider_utils:
-        written = _write_slider_model_vars(root, target_path)
+        written = _write_slider_model_vars(root, target_path, slider_ref or None)
         if written:
             slider_model = written[0]
-            _note_platform_file(platform_files, written[0], written[1])
+            note = '滑块模型 %s' % written[2]
+            if len(slider_refs) > 1:
+                # resource 是所有用例共用的一份，两个不同模型表达不了，据实说明。
+                note += '（另有 %d 个不同模型，资源文件只能写一个）' % (len(slider_refs) - 1)
+            _note_platform_file(platform_files, written[0], written[1], note=note)
     captcha_utils = _ensure_captcha_utils(root, target_path, all_steps, framework)
     files_utils = _ensure_files_utils(root, target_path, all_steps, framework,
                                       notes=platform_files)
@@ -2783,7 +2950,7 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
     for item in platform_files:
         logger.info('录制生成：平台文件 %s（%s）', item['path'], item['state'])
     if slider_utils or captcha_utils:
-        _write_slider_env(root)
+        _write_slider_env(root, slider_ref or None)
     try:
         # 快照本身也可能失败（git 异常、目录不可读），必须放在 try 里，否则会变成没有原因的 500。
         mark('snapshot')
@@ -2813,12 +2980,15 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
         # 头部（Settings + 浏览器初始化 + Teardown）一律由平台重写。
         # 录制的第一步是 Go To，但录制时页面已经开着、证书警告页也被 ignore_https_errors
         # 遮掉了，所以「怎么打开浏览器」这件事在 IR 里根本不存在，只能由平台保证。
+        retry_map = _retry_call_map(steps, (locator or {}).get('vars'), actions,
+                                    (locator or {}).get('action_vars'))
         if framework == RF_FRAMEWORK:
             replaced = _normalize_rf_script(root, target_path, steps, actions,
                                             slider_utils, files_utils, teardown,
                                             locator_libs=(locator or {}).get('libs'),
                                             table_lib=table_utils,
-                                            model_vars=slider_model)
+                                            model_vars=slider_model,
+                                            retry_map=retry_map)
             if replaced:
                 logger.info('录制生成：头部已由平台重写，替换 %s 行：%s',
                             len(replaced), ' / '.join(replaced[:4]))
@@ -2835,7 +3005,8 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
                                      slider_utils, files_utils, teardown,
                                      locator_libs=(locator or {}).get('libs'),
                                      table_lib=table_utils,
-                                     model_vars=slider_model)
+                                     model_vars=slider_model,
+                                     retry_map=retry_map)
             elif framework == PW_FRAMEWORK:
                 _normalize_pw_script(root, target_path)
 

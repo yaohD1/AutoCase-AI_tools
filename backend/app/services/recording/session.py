@@ -432,8 +432,10 @@ EDITABLE_FIELDS = {
     # intent 是整条替换：改期望值、换类型、行断言改列，都走这一条（validate 统一校验）。
     'assert': ('timeout', 'interval', 'reload', 'intent'),
     'wait': ('timeout', 'interval', 'reload', 'intent'),
-    # 点击：执行前等待（先等元素出现再点），以及换目标元素（点错、定位失效时就地重拾）。
-    'click': ('settle', 'target_alias'),
+    # 点击：执行前等待（先等元素出现再点）、失败重试（次数 / 间隔），以及换目标元素
+    # （点错、定位失效时就地重拾）。重试和等待是两个开关：一个管「还没出来」，一个管
+    # 「出来但这一下点不中」。
+    'click': ('settle', 'retry', 'target_alias'),
     # 滑块 / 验证码的参数都在 step 上（不是 target）：改它不碰页面，纯数据。
     'slider': ('selector', 'attempts', 'timeout', 'model'),
     # 提取变量是纯读操作：改取法、改第几个数字、改变量名都不碰页面，停止录制后也能改。
@@ -2136,18 +2138,37 @@ class RecordingSession(object):
                     # 生成端才能挑对模板（expect 一次 vs Wait Until / expect.poll）。
                     step['type'] = ir.step_type_for_intent(merged['type'], merged)
             elif kind == 'click':
-                settle = changes.get('settle')
-                if settle in (None, False):
-                    step.pop('settle', None)
-                else:
-                    raw = settle.get('timeout') if isinstance(settle, dict) else settle
-                    try:
-                        seconds = float(raw)
-                    except (TypeError, ValueError):
-                        raise RecordingError('等待时间必须是数字')
-                    if not 0.5 <= seconds <= 360:
-                        raise RecordingError('等待时间需在 0.5 ~ 360 秒之间')
-                    step['settle'] = {'timeout': seconds}
+                # 两个开关各自独立：只传 retry 不能把 settle 擦掉，反之亦然。
+                if 'settle' in changes:
+                    settle = changes.get('settle')
+                    if settle in (None, False):
+                        step.pop('settle', None)
+                    else:
+                        raw = settle.get('timeout') if isinstance(settle, dict) else settle
+                        try:
+                            seconds = float(raw)
+                        except (TypeError, ValueError):
+                            raise RecordingError('等待时间必须是数字')
+                        if not 0.5 <= seconds <= 360:
+                            raise RecordingError('等待时间需在 0.5 ~ 360 秒之间')
+                        step['settle'] = {'timeout': seconds}
+                if 'retry' in changes:
+                    retry = changes.get('retry')
+                    if retry in (None, False):
+                        step.pop('retry', None)
+                    else:
+                        conf = retry if isinstance(retry, dict) else {}
+                        try:
+                            times = int(conf.get('times') or 0)
+                            gap = int(conf.get('gap_ms') or 0)
+                        except (TypeError, ValueError):
+                            raise RecordingError('重试次数和间隔必须是整数')
+                        # 次数是总尝试次数，最小 2 才有意义（1 等于不重试）。
+                        if not 2 <= times <= 5:
+                            raise RecordingError('重试次数需在 2 ~ 5 之间（含第一次点击）')
+                        if not 50 <= gap <= 5000:
+                            raise RecordingError('重试间隔需在 50 ~ 5000 毫秒之间')
+                        step['retry'] = {'times': times, 'gap_ms': gap}
             elif kind == 'slider':
                 cfg = dict(step.get('slider') or {})
                 if 'selector' in changes:

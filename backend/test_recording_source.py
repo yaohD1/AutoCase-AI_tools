@@ -1,7 +1,9 @@
-"""执行页右侧「看代码」用的只读接口：`runner.source_of()`。
+"""执行页右侧「看代码」用的只读接口：`runner.source_of()`，以及调试页的就地改代码。
 
 这个接口把一个前端传来的相对路径拼到工作区后面再读盘，所以测试的重点不是
 「能不能读出文件」，而是「能不能被绕过」：绝对路径、`..`、软链接都要挡住。
+写那侧（`save_source`）比读更严，还要保证三件事：**校验不过不落盘、字节层面
+别把 CRLF/GBK 改成别的、改之前留一份能恢复的**。
 """
 import tempfile
 import unittest
@@ -190,7 +192,216 @@ class SourceTest(unittest.TestCase):
         """路由靠异常自带的 status 区分 400/404，别在路由里再判一次字符串。"""
         self.assertEqual(getattr(runner.RunnerError('x'), 'status', None), 400)
         self.assertEqual(getattr(runner.RunnerNotFound('x'), 'status', None), 404)
+        self.assertEqual(getattr(runner.RunnerConflict('x'), 'status', None), 409)
         self.assertTrue(issubclass(runner.RunnerNotFound, runner.RunnerError))
+        self.assertTrue(issubclass(runner.RunnerConflict, runner.RunnerError))
+
+
+class SourceWriteBase(unittest.TestCase):
+    """写那侧的公共夹具：一个临时工作区 + 两个帮手。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.ws = self.root / '工作区'
+        (self.ws / '用例').mkdir(parents=True)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write(self, rel, text, encoding='utf-8'):
+        path = self.ws / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode(encoding))
+        return path
+
+    def save(self, rel, text, **kwargs):
+        return runner.save_source(str(self.ws), rel, text, **kwargs)
+
+
+class SaveSourceTest(SourceWriteBase):
+    """调试页就地改代码：写盘那一步的契约。
+
+    这里不真的调 robot：校验是 `_rf_dryrun` 的事，测试只关心「它说不通过时，
+    磁盘有没有被动过」。真实 robot 的行为在 test_recording_source_live.py 里
+    （需要项目环境，默认跳过）。
+    """
+
+    # ---------- 正常写入 ----------
+
+    def test_writes_content(self):
+        path = self.write('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    a\n')
+        data = self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    b\n')
+        self.assertFalse(data['unchanged'])
+        self.assertEqual(data['lines'], 3)
+        self.assertIn('Log    b', path.read_text(encoding='utf-8'))
+
+    def test_same_content_is_not_rewritten(self):
+        """没改动就别动 mtime：否则「保存」会让文件的修改时间凭空变一次。"""
+        self.write('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    a\n')
+        before = (self.ws / '用例/登录.robot').stat().st_mtime
+        data = self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    a')
+        self.assertTrue(data['unchanged'])
+        self.assertEqual((self.ws / '用例/登录.robot').stat().st_mtime, before)
+
+    def test_preserves_crlf(self):
+        """目标项目里的脚本是 CRLF 写的。整份变 LF 会把 diff 弄成「全改了」。"""
+        path = self.write('用例/登录.robot', '*** Test Cases ***\r\n登录\r\n    Log    a\r\n')
+        self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    b\n')
+        raw = path.read_bytes()
+        self.assertIn(b'\r\n', raw)
+        self.assertNotIn(b'Log    b\n', raw)
+
+    def test_preserves_trailing_newline(self):
+        path = self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        self.save('用例/登录.robot', '*** Test Cases ***\n登录')
+        self.assertTrue(path.read_bytes().endswith(b'\n'))
+
+    def test_no_trailing_newline_stays_without(self):
+        path = self.write('用例/登录.robot', '*** Test Cases ***')
+        self.save('用例/登录.robot', '*** Test Cases ***\n登录')
+        self.assertFalse(path.read_bytes().endswith(b'\n'))
+
+    def test_gbk_file_stays_gbk(self):
+        """老脚本可能是 GBK 的。按 utf-8 写回去会变成半边乱码。"""
+        path = self.write('用例/老.robot', '*** Test Cases ***\n登录\n# 中文注释\n', encoding='gbk')
+        self.save('用例/老.robot', '*** Test Cases ***\n登录\n# 中文注释改过\n')
+        self.assertIn('中文注释改过', path.read_bytes().decode('gbk'))
+
+    def test_bom_is_kept(self):
+        path = self.write('用例/登录.robot', '*** Test Cases ***\n登录\n', encoding='utf-8-sig')
+        self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    a\n')
+        self.assertTrue(path.read_bytes().startswith(b'\xef\xbb\xbf'))
+
+    # ---------- 校验 ----------
+
+    def test_validation_failure_keeps_file(self):
+        """校验不通过时磁盘必须一个字节都没动，这样前端收到 400 就不必再回滚。"""
+        path = self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        before = path.read_bytes()
+        original = runner._rf_dryrun
+        runner._rf_dryrun = lambda root, probe: (False, "No keyword with name '乱写' found.", 0.01)
+        try:
+            with self.assertRaises(runner.RunnerError) as ctx:
+                self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    乱写\n')
+        finally:
+            runner._rf_dryrun = original
+        self.assertIn('No keyword', str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_validation_failure_leaves_no_probe(self):
+        """校验用的是同目录临时副本，失败后不能留在用户目录里。"""
+        self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        original = runner._rf_dryrun
+        runner._rf_dryrun = lambda root, probe: (False, '坏了', 0.01)
+        try:
+            with self.assertRaises(runner.RunnerError):
+                self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    乱写\n')
+        finally:
+            runner._rf_dryrun = original
+        leftovers = list((self.ws / '用例').glob('*%s*' % runner.PROBE_MARK))
+        self.assertEqual(leftovers, [])
+
+    def test_validate_false_skips_probe(self):
+        self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        called = []
+        original = runner._rf_dryrun
+        runner._rf_dryrun = lambda root, probe: called.append(probe) or (True, '', 0)
+        try:
+            self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    a\n', validate=False)
+        finally:
+            runner._rf_dryrun = original
+        self.assertEqual(called, [])
+
+    def test_resource_is_not_dryrun(self):
+        """robot 不能单独解析 .resource（没有用例），对它跑校验只会误报。"""
+        self.write('用例/公共.resource', '*** Keywords ***\n打开\n    Log    a\n')
+        called = []
+        original = runner._rf_dryrun
+        runner._rf_dryrun = lambda root, probe: called.append(probe) or (True, '', 0)
+        try:
+            self.save('用例/公共.resource', '*** Keywords ***\n打开\n    Log    b\n')
+        finally:
+            runner._rf_dryrun = original
+        self.assertEqual(called, [])
+
+    # ---------- 并发与边界 ----------
+
+    def test_mtime_conflict(self):
+        """前端读到的是旧内容、磁盘上已经换了新版本：不能拿旧的盖新的。"""
+        path = self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        stale = path.stat().st_mtime - 5
+        with self.assertRaises(runner.RunnerConflict):
+            self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    a\n',
+                      expect_mtime=stale)
+
+    def test_matching_mtime_passes(self):
+        path = self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        data = self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    a\n',
+                         expect_mtime=path.stat().st_mtime)
+        self.assertFalse(data['unchanged'])
+
+    def test_rejects_suffix_outside_write_whitelist(self):
+        """「能看」不等于「能改」：.py 改了就是改执行环境，不是改用例。"""
+        self.write('用例/run.py', 'print(1)\n')
+        with self.assertRaises(runner.RunnerError):
+            self.save('用例/run.py', 'print(2)\n')
+
+    def test_rejects_traversal(self):
+        with self.assertRaises(runner.RunnerError):
+            self.save('../外面.robot', 'x')
+
+    def test_missing_file(self):
+        with self.assertRaises(runner.RunnerNotFound):
+            self.save('用例/没有.robot', 'x')
+
+    def test_too_large(self):
+        self.write('用例/大.robot', 'x\n')
+        big = 'x' * (runner.SOURCE_WRITE_LIMIT + 10)
+        with self.assertRaises(runner.RunnerError):
+            self.save('用例/大.robot', big, validate=False)
+
+
+class BackupTest(SourceWriteBase):
+    """备份与恢复。"""
+
+    def test_backup_keeps_previous_bytes(self):
+        path = self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        before = path.read_bytes()
+        data = self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    a\n')
+        self.assertTrue(data['backup'].endswith('.bak'))
+        backup = self.ws / Path(data['backup'].replace('/', '\\'))
+        self.assertEqual(backup.read_bytes(), before)
+
+    def test_restore_brings_previous_back(self):
+        path = self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        before = path.read_bytes()
+        self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    a\n')
+        data = runner.restore_source(str(self.ws), '用例/登录.robot')
+        self.assertTrue(data['restored'].endswith('.bak'))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_restore_without_backup(self):
+        self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        with self.assertRaises(runner.RunnerError):
+            runner.restore_source(str(self.ws), '用例/登录.robot')
+
+    def test_backups_are_capped(self):
+        self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        for index in range(runner.BACKUP_KEEP + 4):
+            self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    %d\n' % index,
+                      validate=False)
+        rows = runner._backups_for(self.ws, Path('用例/登录.robot'), self.ws / '用例/登录.robot')
+        self.assertEqual(len(rows), runner.BACKUP_KEEP)
+
+    def test_source_of_reports_backups(self):
+        """界面靠这个字段决定「恢复上一版」要不要出现。"""
+        self.write('用例/登录.robot', '*** Test Cases ***\n登录\n')
+        self.assertEqual(runner.source_of(str(self.ws), '用例/登录.robot')['backups'], [])
+        self.save('用例/登录.robot', '*** Test Cases ***\n登录\n    Log    a\n')
+        rows = runner.source_of(str(self.ws), '用例/登录.robot')['backups']
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]['name'].endswith('.bak'))
 
 
 if __name__ == '__main__':

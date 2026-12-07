@@ -396,6 +396,39 @@ class StepEditTest(unittest.TestCase):
         with self.assertRaises(RecordingError):
             session.update_step(2, {'settle': {'timeout': 5}})
 
+    def test_update_click_retry(self):
+        """点击的「允许重试」：开、关都走同一个入口，存在步骤上而不是定位里。"""
+        session = self._session()
+        session.update_step(3, {'retry': {'times': 2, 'gap_ms': 500}})
+        self.assertEqual(session._steps[2]['retry'], {'times': 2, 'gap_ms': 500})
+        session.update_step(3, {'retry': None})
+        self.assertNotIn('retry', session._steps[2])
+
+    def test_update_click_retry_range(self):
+        """次数是总尝试次数，1 等于不重试，所以下限是 2；间隔给上下界免得填出天文数字。"""
+        session = self._session()
+        for bad in ({'times': 1, 'gap_ms': 500}, {'times': 6, 'gap_ms': 500},
+                    {'times': 2, 'gap_ms': 49}, {'times': 2, 'gap_ms': 5001},
+                    {'times': 'x', 'gap_ms': 500}):
+            with self.assertRaises(RecordingError):
+                session.update_step(3, {'retry': bad})
+        session.update_step(3, {'retry': {'times': 5, 'gap_ms': 5000}})
+        self.assertEqual(session._steps[2]['retry'], {'times': 5, 'gap_ms': 5000})
+        # 非 click 步骤不接受，避免「给输入框加点击重试」这种没有意义的组合
+        with self.assertRaises(RecordingError):
+            session.update_step(2, {'retry': {'times': 2, 'gap_ms': 500}})
+
+    def test_click_retry_and_settle_are_independent(self):
+        """两个开关不能互相擦掉：改重试不该把「执行前等待」清空，反之也一样。"""
+        session = self._session()
+        session.update_step(3, {'settle': {'timeout': 5}})
+        session.update_step(3, {'retry': {'times': 2, 'gap_ms': 500}})
+        self.assertEqual(session._steps[2]['settle'], {'timeout': 5})
+        self.assertEqual(session._steps[2]['retry'], {'times': 2, 'gap_ms': 500})
+        session.update_step(3, {'settle': {'timeout': 8}})
+        self.assertEqual(session._steps[2]['retry'], {'times': 2, 'gap_ms': 500})
+        self.assertEqual(session._steps[2]['settle'], {'timeout': 8})
+
     def test_move_to_reorders_by_position(self):
         session = self._session()
         session.move_step_to(3, 0)

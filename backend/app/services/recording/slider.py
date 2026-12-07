@@ -269,8 +269,10 @@ def ask_model(png, width, height, ref=None, stop=None, pump=None, timeout=None):
     b64 = base64.b64encode(png).decode()
     body = {
         'model': resolved.model,
-        # 这个模型会先输出 reasoning，给 150 会被截断成空 content（实测）。
-        'max_tokens': max(1200, int(resolved.max_tokens or 0)),
+        # 推理模型（deepseek-v4 这类）先想再答：1200 会全花在 reasoning 上、content 变成空串
+        # （实测 finish_reason=length，正文 0 字）。关掉思考后正文只要十几 token，4000 只是保险。
+        'max_tokens': max(4000, int(resolved.max_tokens or 0)),
+        'thinking': {'type': 'disabled'},
         'messages': [{'role': 'user', 'content': [
             {'type': 'text', 'text': _prompt(width, height)},
             {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + b64}},
@@ -291,6 +293,15 @@ def ask_model(png, width, height, ref=None, stop=None, pump=None, timeout=None):
                           % (timeout, ref)) from exc
     except requests.RequestException as exc:
         raise SliderError('调用滑块模型失败（%s）：%s' % (ref, _short(exc))) from exc
+    if resp.status_code in (400, 422) and 'thinking' in body:
+        # 别的兼容端点不认 thinking 参数：去掉再问一次（只会发生在第一次）。
+        body.pop('thinking', None)
+        try:
+            resp = yieldpoint.call(lambda: requests.post(url, headers=headers, json=body,
+                                                         timeout=timeout),
+                                   stop=stop, pump=pump, deadline=timeout + 8)
+        except Exception as exc:  # noqa: BLE001 - 重试的网络错误同样翻成可读提示
+            raise SliderError('调用滑块模型失败（%s）：%s' % (ref, _short(exc))) from exc
     if resp.status_code != 200:
         raise SliderError('滑块模型返回 %d：%s' % (resp.status_code, _short(resp.text, 160)))
 

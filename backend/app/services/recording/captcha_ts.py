@@ -278,25 +278,33 @@ async function askModel(png: Buffer, charset: string, length: number): Promise<{
   if (!base || !model) {
     throw new Error('没有配置视觉模型：.env 里缺 CAPTCHA_MODEL_* 或 SLIDER_MODEL_*');
   }
-  const resp = await fetch(`${base}/chat/completions`, {
+  const payload: any = {
+    model,
+    // 推理模型先想再答：1200 会全花在 reasoning 上、content 成空串（实测）。关掉思考后
+    // 正文只有十几个 token，4000 只是保险；不支持 thinking 的端点会在下面去掉重试。
+    max_tokens: 4000,
+    thinking: { type: 'disabled' },
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: PROMPT },
+        { type: 'image_url', image_url: { url: `data:image/png;base64,${png.toString('base64')}` } },
+      ],
+    }],
+  };
+  const send = (body: any) => fetch(`${base}/chat/completions`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${modelEnv('API_KEY')}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      model,
-      // 这个模型会先输出 reasoning，给小了 content 会是空的。
-      max_tokens: 1200,
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'text', text: PROMPT },
-          { type: 'image_url', image_url: { url: `data:image/png;base64,${png.toString('base64')}` } },
-        ],
-      }],
-    }),
+    body: JSON.stringify(body),
   });
+  let resp = await send(payload);
+  if (!resp.ok && resp.status === 400) {
+    const { thinking, ...rest } = payload;
+    resp = await send(rest);
+  }
   if (!resp.ok) {
     throw new Error(`验证码模型返回 ${resp.status}: ${(await resp.text()).slice(0, 160)}`);
   }

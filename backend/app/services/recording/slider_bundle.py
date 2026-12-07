@@ -346,6 +346,9 @@ def _model_config():
     }
 
 
+_THINKING_OK = [True]
+
+
 def ask_model(b64, width, height, scale):
     """把截图发给视觉模型，要缺口左边缘的 x（原图坐标系）。返回 (x, 说明)。"""
     conf = _model_config()
@@ -353,12 +356,17 @@ def ask_model(b64, width, height, scale):
         raise SliderError('没有配置滑块模型：项目根 .env 里缺 SLIDER_MODEL_BASE_URL。')
     body = {
         'model': conf['name'],
-        'max_tokens': 1200,
+        # 推理模型（deepseek-v4 这类）会先想再答，1200 全花在思考上、正文被截成空串。
+        # 留 4000 只当保险：关掉思考之后正文就十来个 token。
+        'max_tokens': 4000,
         'messages': [{'role': 'user', 'content': [
             {'type': 'text', 'text': _prompt(width, height, scale)},
             {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + b64}},
         ]}],
     }
+    if _THINKING_OK[0]:
+        # 滑块只要一个坐标，不需要推理：实测同一张图，开着思考 9.4s、关掉 1.4s。
+        body['thinking'] = {'type': 'disabled'}
     request = urllib.request.Request(
         conf['base'] + '/chat/completions',
         data=json.dumps(body).encode('utf-8'),
@@ -367,6 +375,12 @@ def ask_model(b64, width, height, scale):
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
             raw = response.read().decode('utf-8')
+    except urllib.error.HTTPError as exc:
+        # 别的兼容端点不认 thinking，会回 400；去掉这个参数再问一次，之后一直不带。
+        if body.pop('thinking', None) is not None and exc.code in (400, 422):
+            _THINKING_OK[0] = False
+            return ask_model(b64, width, height, scale)
+        raise SliderError('调用滑块模型失败：%s' % _short(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - 网络错误统一翻成可读提示
         raise SliderError('调用滑块模型失败：%s' % _short(exc)) from exc
     try:

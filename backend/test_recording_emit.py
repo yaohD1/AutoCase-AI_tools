@@ -793,6 +793,94 @@ class SettlePromptTest(unittest.TestCase):
             }), '')
 
 
+class RetryPromptTest(unittest.TestCase):
+    """点击的「允许重试」：给的是整行调用，不让写手自己拼。
+
+    两个单位是历史上踩过的坑：`2` 是 2 秒时间窗（实测跑了 193 次），`500` 是 500 秒。
+    所以这里既断数据，也断格式。
+    """
+
+    def step(self, retry, locator_var=None):
+        target = {'alias': '删除'} if locator_var is None else {'alias': '删除'}
+        return {'no': 1, 'type': 'click', 'retry': retry, 'target': target}
+
+    def test_prompt_step_keeps_retry_and_call(self):
+        # 定位走资源文件的变量名（和真实 payload 一样由 locator_vars 注入），
+        # 整行调用就用这个变量拼好给写手抄。
+        items = emit._steps_for_prompt(
+            [self.step({'times': 2, 'gap_ms': 500})], emit.RF_FRAMEWORK,
+            locator_vars={'1': '${终端资产删除}'})
+        self.assertEqual(items[0]['retry'], {'times': 2, 'gap_ms': 500})
+        self.assertEqual(items[0]['click_call'],
+                         'Wait Until Keyword Succeeds    2x    500ms    Click Element    ${终端资产删除}')
+
+    def test_blank_locator_has_no_call(self):
+        # 拿不到定位时不能给出一行半成品：写手会照抄成 `Click Element` 缺参数。
+        items = emit._steps_for_prompt(
+            [self.step({'times': 2, 'gap_ms': 500})], emit.RF_FRAMEWORK)
+        self.assertNotIn('click_call', items[0])
+
+    def test_old_steps_without_retry_stay_clean(self):
+        items = emit._steps_for_prompt([{'no': 1, 'type': 'click'}], emit.RF_FRAMEWORK)
+        self.assertNotIn('retry', items[0])
+        self.assertNotIn('click_call', items[0])
+
+    def test_playwright_does_not_get_retry(self):
+        """PW 的 click 自带可操作性重试，再套一层只会把超时叠起来。"""
+        items = emit._steps_for_prompt(
+            [self.step({'times': 2, 'gap_ms': 500})], emit.PW_FRAMEWORK)
+        self.assertNotIn('retry', items[0])
+        self.assertNotIn('click_call', items[0])
+
+    def test_rules_state_units_and_scope(self):
+        text = emit._retry_rules({
+            'framework': emit.RF_FRAMEWORK,
+            'steps': [{'no': 1, 'type': 'click', 'retry': {'times': 2, 'gap_ms': 500}}],
+        })
+        self.assertIn('Wait Until Keyword Succeeds', text)
+        self.assertIn('2x', text)
+        self.assertIn('500ms', text)
+        self.assertIn('总尝试次数', text)
+        self.assertIn('重试只包住点击', text)
+
+    def test_no_rules_without_retry(self):
+        for framework in (emit.RF_FRAMEWORK, emit.PW_FRAMEWORK):
+            self.assertEqual(emit._retry_rules({
+                'framework': framework,
+                'steps': [{'no': 1, 'type': 'click'}],
+            }), '')
+
+    # ---------- 生成后的兜底：写手漏写要能补上 ----------
+
+    def test_call_map_only_for_unique_vars(self):
+        """同一个变量被两步共用时不收：分不清该替换哪一行，宁可不动。"""
+        steps = [
+            {'no': 1, 'type': 'click', 'retry': {'times': 2, 'gap_ms': 500}},
+            {'no': 2, 'type': 'click', 'retry': {'times': 2, 'gap_ms': 500}},
+            {'no': 3, 'type': 'click', 'retry': {'times': 3, 'gap_ms': 200}},
+        ]
+        mapping = {'1': '${共用}', '2': '${共用}', '3': '${独占}'}
+        calls = emit._retry_call_map(steps, mapping)
+        self.assertEqual(list(calls), ['${独占}'])
+        self.assertEqual(calls['${独占}'],
+                         'Wait Until Keyword Succeeds    3x    200ms    Click Element    ${独占}')
+
+    def test_ensure_retry_calls_keeps_indent(self):
+        text = '*** Test Cases ***\n演示\n    Click Element    ${删除}\n'
+        calls = {'${删除}': 'Wait Until Keyword Succeeds    2x    500ms    Click Element    ${删除}'}
+        fixed, count = emit._ensure_retry_calls(text, calls)
+        self.assertEqual(count, 1)
+        self.assertIn('\n    Wait Until Keyword Succeeds', fixed)
+
+    def test_ensure_retry_calls_ignores_wrapped_and_other(self):
+        text = ('    Wait Until Keyword Succeeds    2x    500ms    Click Element    ${删除}\n'
+                '    Click Element    ${别的}\n')
+        calls = {'${删除}': 'Wait Until Keyword Succeeds    2x    500ms    Click Element    ${删除}'}
+        fixed, count = emit._ensure_retry_calls(text, calls)
+        self.assertEqual(count, 0)
+        self.assertEqual(fixed, text)
+
+
 class EvaluateIndexRewriteTest(unittest.TestCase):
     """模型爱写 ${list}[${i} - 1]，Robot 会把它当变量下标解析后直接报错。
 

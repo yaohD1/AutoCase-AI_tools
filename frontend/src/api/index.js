@@ -272,6 +272,18 @@ batchDeleteTestcases(ids) {
   getTestSource(workspace, path) {
     return api.get('/automation/testrun/source', { params: { workspace, path } })
   },
+  // 调试页改完脚本后写回。后端会先用项目自己的解释器跑一遍 --dryrun，
+  // 校验不过就 400 且磁盘不变，所以前端拿到报错不用自己回滚。
+  saveTestSource({ workspace, path, content, mtime, runId }) {
+    return api.put('/automation/testrun/source', {
+      workspace, path, content, mtime, run_id: runId,
+    }, { timeout: 180000 })
+  },
+  restoreTestSource({ workspace, path, name, runId }) {
+    return api.post('/automation/testrun/source/restore', {
+      workspace, path, name, run_id: runId,
+    }, { timeout: 60000 })
+  },
   // 自包含 HTML（截图内联）：直接当下载链接用，不走 axios
   testRunExportUrl(id) {
     return `/api/automation/testrun/runs/${id}/export`

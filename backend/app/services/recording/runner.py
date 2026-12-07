@@ -11,7 +11,8 @@
 - Robot 用 `TestSuiteBuilder` 枚举（RF 3.1 的 Test 没有行号，只能按「文件 + 用例名」），
   用 `--test` 执行；`--test` 是模式匹配，所以拿到结果后要回验名字。
 
-对外只有五个入口：`discover()` / `start()` / `stop()` / `artifact_path()` / `source_of()`。
+对外只有这几个入口：`discover()` / `start()` / `stop()` / `artifact_path()` /
+`source_of()` / `save_source()` / `restore_source()`。
 """
 import json
 import logging
@@ -19,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -51,6 +53,16 @@ SOURCE_LANGUAGES = {
 }
 SOURCE_LIMIT = 1024 * 1024      # 超过 1MB 只读前 1MB
 SOURCE_MAX_LINES = 5000         # 一次最多渲染 5000 行
+
+# 能改的比能看的窄得多：.py/.json 也能「看」，但那两类一改就是改执行环境，
+# 不是改用例。调试页的诉求只有「这一行 Wait 写错了」，够用就行。
+WRITE_SUFFIXES = ('.robot', '.resource')
+SOURCE_WRITE_LIMIT = 2 * 1024 * 1024
+# 每次保存前留一份带时间戳的副本，按文件各留最近 10 份。
+BACKUP_DIR = '.autocase/backups'
+BACKUP_KEEP = 10
+# 校验用的临时副本后缀。必须还是 .robot / .resource，否则 robot 会当成非法文件拒绝解析。
+PROBE_MARK = '__acprobe__'
 
 # 同一时间只跑一次：两批用例同时开浏览器会互相抢窗口焦点，报告也分不清谁是谁。
 _ACTIVE = {}
@@ -96,6 +108,11 @@ class RunnerError(Exception):
 class RunnerNotFound(RunnerError):
     """文件/记录还在，但这次要的东西不在磁盘上——语义是 404，不是参数错。"""
     status = 404
+
+
+class RunnerConflict(RunnerError):
+    """要写的东西在这段时间里被别人改了——和参数错不同，重试一次可能就好了。"""
+    status = 409
 
 
 # ---------------------------------------------------------------- 公共小工具
@@ -1218,12 +1235,12 @@ def _artifacts_root():
     return root
 
 
-def source_of(workspace, rel):
-    """读工作区里一个脚本的源码，给执行页右侧的代码视图用。
+def _source_target(workspace, rel, suffixes=SOURCE_SUFFIXES, verb='查看'):
+    """把前端传来的相对路径解析成工作区里的真文件，顺带挡住越界。
 
-    只读，不落库、不缓存（文件随时可能被重新生成，缓存交给前端按 mtime 判断）。
-    路径来自前端，所以校验顺序是：先挡绝对路径和 `..`，再 resolve 后确认仍在
-    工作区内（软链接指到外面也算越界），最后才看后缀。
+    读和写共用这一套：写如果比读宽松，等于绕过读那侧的校验直接改文件。
+    校验顺序固定——先挡绝对路径和 `..`，再 resolve 后确认仍在工作区内
+    （软链接指到外面也算越界），最后才看后缀。
     """
     root = Path(workspace).resolve()
     text = _posix(rel).strip()
@@ -1241,8 +1258,40 @@ def source_of(workspace, rel):
     if target == root or root not in target.parents:
         raise RunnerError('文件不在工作区内')
     suffix = target.suffix.lower()
-    if suffix not in SOURCE_SUFFIXES:
-        raise RunnerError('这类文件不能在这里查看')
+    if suffix not in suffixes:
+        raise RunnerError('这类文件不能在这里%s' % verb)
+    return root, text, relative, target, suffix
+
+
+def _decode_source(raw):
+    """按 BOM → utf-8 → gbk 依次试，返回 (内容, 实际编码)。
+
+    项目里的 .robot 不全是 AutoCase 生成的：老脚本还有 GBK 的。直接用 utf-8 + replace
+    会得到一屏问号。写回时沿用这里判出来的编码，才不会把一份 GBK 文件改成半边乱码。
+
+    只有**真的有 BOM**才算 utf-8-sig：utf-8-sig 解码器对没有 BOM 的字节也照样成功，
+    如果无条件先试它，每份普通 UTF-8 文件都会被判成「带 BOM」，写回时凭空多出三个字节。
+    """
+    if raw.startswith(b'\xef\xbb\xbf'):
+        try:
+            return raw.decode('utf-8-sig'), 'utf-8-sig'
+        except UnicodeDecodeError:
+            pass
+    for candidate in ('utf-8', 'gbk'):
+        try:
+            return raw.decode(candidate), candidate
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('utf-8', errors='replace'), 'utf-8(replace)'
+
+
+def source_of(workspace, rel):
+    """读工作区里一个脚本的源码，给执行页右侧的代码视图用。
+
+    只读，不落库、不缓存（文件随时可能被重新生成，缓存交给前端按 mtime 判断）。
+    路径来自前端，校验都在 `_source_target` 里。
+    """
+    root, text, relative, target, suffix = _source_target(workspace, rel)
     if not target.is_file():
         raise RunnerNotFound('文件不存在或已经被移动：%s' % text)
     try:
@@ -1259,20 +1308,7 @@ def source_of(workspace, rel):
     except OSError:
         raise RunnerNotFound('文件读不到：%s' % text)
 
-    content = ''
-    encoding = 'utf-8'
-    # 项目里的 .robot 不全是 AutoCase 生成的：老脚本还有 GBK 的。
-    # 直接用 utf-8 + replace 会得到一屏问号，所以按 BOM → utf-8 → gbk 依次试。
-    for candidate in ('utf-8-sig', 'utf-8', 'gbk'):
-        try:
-            content = raw.decode(candidate)
-            encoding = candidate
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        content = raw.decode('utf-8', errors='replace')
-        encoding = 'utf-8(replace)'
+    content, encoding = _decode_source(raw)
 
     # 目标项目里的脚本是 CRLF 写的。不统一换行，行号列会多出一个 '\r'，
     # 前端按 '\n' 切行时每行末尾带不可见字符，复制出去也会带上。
@@ -1302,7 +1338,287 @@ def source_of(workspace, rel):
         'mtime': stat.st_mtime,
         'truncated': truncated,
         'encoding': encoding,
+        # 有没有可回退的历史，决定界面上「恢复上一版」要不要出现。
+        'backups': [_backup_row(row) for row in _backups_for(root, relative, target)],
     }
+
+
+def _backup_dir(root, relative):
+    """备份跟着原文件的目录结构走，出问题时能一眼看出是哪份脚本的哪一版。
+
+    放在 .autocase 下而不是脚本旁边：用户目录里不该被平台塞一堆 .bak。
+    """
+    return root / BACKUP_DIR / relative.parent
+
+
+def _backups_for(root, relative, target):
+    """这个文件的历史版本，新的在前。"""
+    folder = _backup_dir(root, relative)
+    if not folder.is_dir():
+        return []
+    rows = []
+    for item in folder.glob('%s.*.bak' % target.name):
+        try:
+            stat = item.stat()
+        except OSError:
+            continue
+        rows.append({'path': item, 'name': item.name,
+                     'mtime': stat.st_mtime, 'size': stat.st_size})
+    rows.sort(key=lambda row: row['name'], reverse=True)
+    return rows
+
+
+def _backup_row(row):
+    return {'name': row['name'], 'mtime': row['mtime'], 'size': row['size']}
+
+
+def _write_backup(root, relative, target, raw):
+    """保存前留一份原样字节。返回相对工作区的路径，失败返回空串。
+
+    备份失败不阻断保存：调试时最常见的诉求就是「先让我改上」，留不下历史是可惜，
+    但比把人挡在门外强。日志里会留痕。
+    """
+    folder = _backup_dir(root, relative)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+        path = folder / ('%s.%s.bak' % (target.name, stamp))
+        path.write_bytes(raw)
+    except OSError:
+        logger.warning('保存源码前备份失败：%s', target, exc_info=True)
+        return ''
+    for row in _backups_for(root, relative, target)[BACKUP_KEEP:]:
+        try:
+            row['path'].unlink()
+        except OSError:
+            pass
+    try:
+        return _posix(path.relative_to(root))
+    except ValueError:
+        return ''
+
+
+def _rf_dryrun(root, path):
+    """用项目自己的解释器把一份脚本解析一遍，不执行任何关键字。
+
+    返回 (通过?, 错误摘要, 耗时秒)。用 `_rf_python` + `_env_for` 和真跑完全一致：
+    换一个解释器去校验，校验过的和跑起来的不是同一个环境，等于没校验。
+    """
+    python = _rf_python(root)
+    if not python:
+        return True, '（项目没有可用的 Python，本次未校验）', 0.0
+    out_dir = tempfile.mkdtemp(prefix='ac-dryrun-')
+    started = time.time()
+    try:
+        result = subprocess.run(
+            [python, '-m', 'robot', '--dryrun', '--outputdir', out_dir,
+             '--output', 'output.xml', '--log', 'NONE', '--report', 'NONE', str(path)],
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+            cwd=str(root), env=_env_for(root), timeout=120)
+    except subprocess.TimeoutExpired:
+        return False, '语法校验超时（120 秒），文件没有改动', time.time() - started
+    except OSError as exc:
+        return True, '（校验没能启动：%s，已跳过）' % exc, time.time() - started
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+    elapsed = time.time() - started
+    if result.returncode == 0:
+        return True, '', elapsed
+    combined = (result.stdout or '') + (result.stderr or '')
+    # 落到 PATH 上的 python 未必装了 robot（Playwright 项目就是这样）。那不是脚本写错了，
+    # 真报「校验没通过」会把人挡在门外，所以只提示、不拦。
+    if 'No module named' in combined and 'robot' in combined:
+        return True, '（这个环境里没有 robot，本次未校验）', elapsed
+    return False, _dryrun_message(result.stdout or '', result.stderr or ''), elapsed
+
+
+def _dryrun_message(stdout, stderr):
+    """从 robot 的输出里挑出真正有用的那几行。
+
+    整段控制台有横幅、用例统计，几百字里只有一两行是错因；原样返回会撑爆提示框。
+    dryrun 的失败原因有三种写法，都要认：
+      - `[ ERROR ] Error in file '...': ...`（解析期）
+      - `用例名 | FAIL |` 的下一行 `No keyword with name '...' found.`（关键字解析期）
+      - 什么都没有，只剩统计（此时退回最后几行，总比空着强）
+    """
+    lines = (stdout + '\n' + stderr).splitlines()
+    picked = []
+    for index, line in enumerate(lines):
+        text = line.strip()
+        if not text:
+            continue
+        if '[ ERROR ]' in text:
+            picked.append(text.replace('[ ERROR ]', '').strip())
+            continue
+        # 失败用例那一行的下一行才是原因。取到分隔线或统计行为止。
+        if text.endswith('| FAIL |') and not re.match(r'^\d+\s', text):
+            for nxt in lines[index + 1:]:
+                reason = nxt.strip()
+                if not reason or reason.startswith('-') or reason.startswith('='):
+                    break
+                if re.match(r'^\d+\s+(critical\s+)?test', reason):
+                    break
+                picked.append(reason)
+                break
+    if not picked:
+        tail = [line.strip() for line in lines
+                if line.strip() and not line.strip().startswith('=')]
+        picked = tail[-2:]
+    message = ' / '.join(picked[:3])
+    return message[:400] or 'robot 解析失败，未给出原因'
+
+
+def save_source(workspace, rel, text, expect_mtime=None, validate=True):
+    """把调试页改过的内容写回工作区里的脚本。
+
+    顺序是刻意的：**先校验、后落盘**。校验写的是同目录的临时副本，robot 解析它时
+    资源引用仍然相对同一层目录，所以校验结论和真跑一致；不通过就删掉副本，
+    磁盘上的文件一个字节都没动过。
+    """
+    root, text_path, relative, target, suffix = _source_target(
+        workspace, rel, WRITE_SUFFIXES, '修改')
+    if not target.is_file():
+        raise RunnerNotFound('文件不存在或已经被移动：%s' % text_path)
+    try:
+        raw = target.read_bytes()
+        stat = target.stat()
+    except OSError:
+        raise RunnerNotFound('文件读不到：%s' % text_path)
+
+    # 乐观锁：前端带的是它读到那一刻的 mtime。中间被重新生成过一次就冲突，
+    # 否则会拿一份旧内容盖掉刚生成的新脚本。
+    if expect_mtime is not None:
+        try:
+            same = abs(float(expect_mtime) - stat.st_mtime) < 0.001
+        except (TypeError, ValueError):
+            same = False
+        if not same:
+            raise RunnerConflict('这个文件刚被别处改过（可能是重新生成），刷新看过再保存')
+
+    body = str(text if text is not None else '')
+    if len(body.encode('utf-8', errors='replace')) > SOURCE_WRITE_LIMIT:
+        raise RunnerError('内容超过 2MB，这个页面不适合改这么大的文件')
+    body = body.replace('\r\n', '\n').replace('\r', '\n')
+
+    # 读那侧抹掉了末尾换行，写回时按原文件补回来。否则每存一次都会多一条
+    # 「\ No newline at end of file」的 diff，反而看不清改了什么。
+    trailing = raw.endswith(b'\n')
+    body = body.rstrip('\n')
+    if body and trailing:
+        body += '\n'
+
+    _, encoding = _decode_source(raw)
+    if encoding == 'utf-8-sig':
+        data = b'\xef\xbb\xbf' + body.encode('utf-8')
+    elif encoding == 'gbk':
+        try:
+            data = body.encode('gbk')
+        except UnicodeEncodeError:
+            raise RunnerError('这个文件原来是 GBK 编码，新内容里有它表示不了的字符')
+    else:
+        data = body.encode('utf-8')
+    if b'\r\n' in raw:
+        data = data.replace(b'\n', b'\r\n')
+    if data == raw:
+        return {'path': text_path, 'unchanged': True, 'lines': body.count('\n'),
+                'bytes': len(raw), 'mtime': stat.st_mtime, 'backup': '',
+                'checked': {'ok': True, 'ms': 0, 'note': '内容没有变化'}}
+
+    # 校验：同目录同后缀的临时副本，robot 才肯把它当脚本解析。
+    probe = target.with_name('%s.%s%s' % (target.stem, PROBE_MARK, target.suffix))
+    checked = {'ok': True, 'ms': 0, 'note': ''}
+    try:
+        try:
+            probe.write_bytes(data)
+        except OSError as exc:
+            raise RunnerError('没能在脚本目录里建校验副本：%s' % exc)
+        if validate and suffix == '.robot':
+            ok, message, elapsed = _rf_dryrun(root, probe)
+            checked = {'ok': ok, 'ms': int(elapsed * 1000), 'note': message}
+            if not ok:
+                raise RunnerError('语法校验没通过，文件没有改动：%s' % message)
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+
+    backup = _write_backup(root, relative, target, raw)
+    tmp = target.with_name(target.name + '.tmp')
+    try:
+        with open(tmp, 'wb') as handle:
+            handle.write(data)
+        os.replace(str(tmp), str(target))
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+    try:
+        new_stat = target.stat()
+    except OSError:
+        raise RunnerError('写完了但读不到文件状态：%s' % text_path)
+    return {
+        'path': text_path,
+        'unchanged': False,
+        'lines': body.count('\n') + (0 if body.endswith('\n') else 1),
+        'bytes': len(data),
+        'mtime': new_stat.st_mtime,
+        'backup': backup,
+        'encoding': encoding,
+        'checked': checked,
+    }
+
+
+def restore_source(workspace, rel, name=None):
+    """把上一次保存前的版本放回去。不传 name 就取最近的一份。"""
+    root, text_path, relative, target, suffix = _source_target(
+        workspace, rel, WRITE_SUFFIXES, '修改')
+    rows = _backups_for(root, relative, target)
+    if not rows:
+        raise RunnerError('这个文件还没有备份，没有可恢复的版本')
+    pick = rows[0]
+    if name:
+        pick = next((row for row in rows if row['name'] == name), None)
+        if pick is None:
+            raise RunnerError('找不到这份备份：%s' % name)
+    try:
+        data = pick['path'].read_bytes()
+    except OSError:
+        raise RunnerNotFound('备份读不到：%s' % pick['name'])
+    tmp = target.with_name(target.name + '.tmp')
+    try:
+        with open(tmp, 'wb') as handle:
+            handle.write(data)
+        os.replace(str(tmp), str(target))
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    try:
+        stat = target.stat()
+    except OSError:
+        stat = None
+    return {'path': text_path, 'restored': pick['name'],
+            'mtime': stat.st_mtime if stat else None}
+
+
+def debug_running(run_id):
+    """这次调试是否还在执行。写源码前用它挡并发。
+
+    listener 和 robot 进程活着的时候改文件没有意义：suite 早就解析进内存了，
+    改完只有「重新开始」才生效；更糟的是用户会以为改了就生效。
+    """
+    dbg = rundebug.current(str(run_id or ''))
+    if dbg is None:
+        return False
+    try:
+        status = (dbg.state() or {}).get('status') or ''
+    except Exception:  # noqa: BLE001 - 状态读不到不该挡住保存
+        return False
+    return status in ('starting', 'running')
 
 
 def artifact_path(run, rel):

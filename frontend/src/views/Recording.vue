@@ -1399,6 +1399,65 @@
                   />
                 </template>
               </span>
+              <!-- 允许重试：只对点击开放。勾上之后生成的是
+                   Wait Until Keyword Succeeds 2x 500ms Click Element ${...}，
+                   治的是「元素在、但点下去那一刻被换掉 / 被挡住」——这类失败会抛异常，
+                   重试会重新定位、重新取坐标。 -->
+              <span v-if="step.type === 'click'" class="retry-ctrl">
+                <el-button
+                  text
+                  :icon="Refresh"
+                  :class="['retry-toggle', { 'is-on': step.retry }]"
+                  :disabled="!canEdit"
+                  :title="step.retry
+                    ? `点击会重试：最多 ${step.retry.times} 次，间隔 ${step.retry.gap_ms}ms，点一下修改`
+                    : '允许重试：点的时候元素被换掉 / 被挡住，就重新定位再点一次'"
+                  @click.stop="toggleRetry(step)"
+                />
+                <button
+                  v-if="step.retry && retryEditNo !== step.no"
+                  type="button"
+                  class="retry-value"
+                  :disabled="!canEdit"
+                  title="点击修改重试次数与间隔"
+                  @click.stop="retryEditNo = step.no"
+                >{{ step.retry.times }}×{{ step.retry.gap_ms }}ms</button>
+                <template v-if="step.retry && retryEditNo === step.no">
+                  <el-input-number
+                    :model-value="step.retry.times"
+                    :min="2"
+                    :max="5"
+                    :step="1"
+                    :controls="false"
+                    size="small"
+                    class="retry-input"
+                    title="最多尝试几次（含第一次点击）"
+                    @click.stop
+                    @change="value => setStepRetry(step, { times: value })"
+                  />
+                  <span class="retry-times">次</span>
+                  <el-input-number
+                    :model-value="step.retry.gap_ms"
+                    :min="50"
+                    :max="5000"
+                    :step="50"
+                    :controls="false"
+                    size="small"
+                    class="retry-input"
+                    title="两次尝试之间等多久（毫秒）"
+                    @click.stop
+                    @change="value => setStepRetry(step, { gap_ms: value })"
+                  />
+                  <span class="retry-times">ms</span>
+                  <el-button
+                    text
+                    :icon="Close"
+                    :disabled="!canEdit"
+                    title="取消重试"
+                    @click.stop="clearRetry(step)"
+                  />
+                </template>
+              </span>
               <el-dropdown
                 v-if="canEdit && stepMenuReady(step.no)"
                 trigger="click"
@@ -2695,6 +2754,7 @@
               <li v-for="item in utilFiles" :key="item.path">
                 <code>{{ item.path }}</code>
                 <span class="gen-file-state">{{ platformStateName(item.state) }}</span>
+                <span v-if="item.note" class="gen-file-note">{{ item.note }}</span>
               </li>
             </ul>
             <div class="field-hint">内容没变就直接复用，不会重复写</div>
@@ -7739,13 +7799,43 @@ async function setStepSettle(step, timeout) {
   }
 }
 
+// 点击的「允许重试」：勾上是「最多 2 次、间隔 500ms」，可以就地改。
+// 生成脚本时翻成 Wait Until Keyword Succeeds 2x 500ms Click Element ${...}——
+// 次数是**总尝试次数**（2 = 首点 1 次 + 重试 1 次），和关键字参数是一套语义。
+const retryEditNo = ref(null)
+
+async function toggleRetry(step) {
+  if (!step.retry) {
+    await setStepRetry(step, { times: 2, gap_ms: 500 })
+    retryEditNo.value = step.no
+    return
+  }
+  retryEditNo.value = retryEditNo.value === step.no ? null : step.no
+}
+
+async function clearRetry(step) {
+  await setStepRetry(step, null)
+  retryEditNo.value = null
+}
+
+async function setStepRetry(step, patch) {
+  const base = step.retry || { times: 2, gap_ms: 500 }
+  const retry = patch === null ? null : { ...base, ...patch }
+  try {
+    const { data } = await api.updateRecordingStep(step.no, { retry })
+    applySession(data)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
 // ---- 就地编辑（只改值，不动定位）----
 const editing = ref(null)
 const EDITABLE = {
   fill: ['value'], select: ['value', 'label'], goto: ['url'], sleep: ['seconds'],
   press: ['value'], dialog: ['value'],
-  // 点击没有「值」可改，能改的是「点哪个元素」和「点之前等多久」。
-  click: ['settle', 'target_alias']
+  // 点击没有「值」可改，能改的是「点哪个元素」「点之前等多久」「点失败要不要重试」。
+  click: ['settle', 'retry', 'target_alias']
 }
 // 复杂配置走「步骤表单」：字段多、要拾取、要选文件或读表，行内一行放不下。
 // 简单值（输入内容 / 秒数 / 地址）仍然就地改，不逼用户开表单。
@@ -11412,6 +11502,18 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .settle-value:disabled { opacity:.6; cursor:default; }
 .settle-input { width:58px; }
 .settle-input :deep(.el-input__wrapper) { padding:0 6px; }
+/* 「允许重试」：和时钟并排，样式刻意做成同一套，用户一眼知道是两个开关而不是两种东西 */
+.retry-ctrl { display:flex; align-items:center; gap:3px; flex:none; }
+.retry-toggle { height:24px; width:24px; padding:0; color:var(--muted); }
+.retry-toggle:hover { color:var(--accent); background:var(--accent-soft); }
+.retry-toggle.is-on { color:var(--accent); }
+.retry-value { padding:0 2px; border:0; background:none; color:var(--accent);
+  font-size:11px; font-variant-numeric:tabular-nums; cursor:pointer; }
+.retry-value:hover { text-decoration:underline; }
+.retry-value:disabled { opacity:.6; cursor:default; }
+.retry-input { width:44px; }
+.retry-input :deep(.el-input__wrapper) { padding:0 4px; }
+.retry-times { font-size:10.5px; color:var(--muted); }
 /* 定位预览：行内小准星，点一下在浏览器里把匹配元素全框出来并编号 */
 .peek-btn { height:22px; width:22px; padding:0; margin-left:-2px; color:var(--muted); }
 .peek-btn:hover { color:var(--accent); background:var(--accent-soft); }
@@ -12042,6 +12144,8 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
   font:11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 .gen-file-state { flex:none; font-size:11px; color:var(--muted); }
+/* 补充说明（目前是「滑块模型 xxx」）：独占一行，别把上面的路径挤窄 */
+.gen-file-note { flex-basis:100%; font-size:11px; color:var(--faint); }
 /* 跑不起来时把 Playwright 的原始输出露一截：多半是配置/依赖问题，藏起来反而没法自查 */
 .gen-run-tail {
   margin:8px 0 0; padding:8px 10px; max-height:180px; overflow:auto;

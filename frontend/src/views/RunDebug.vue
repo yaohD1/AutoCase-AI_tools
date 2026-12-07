@@ -15,7 +15,7 @@
         ⚠ {{ state.drift.length }} 步行号对不上
       </span>
       <div class="rd-actions">
-        <el-button size="small" :loading="restarting" @click="restart">重新开始</el-button>
+        <el-button size="small" :loading="restarting" @click="restart()">重新开始</el-button>
         <el-button size="small" text @click="leave">退出</el-button>
       </div>
     </header>
@@ -75,11 +75,52 @@
       <section class="rd-code">
         <div class="rd-code-head">
           <span class="rd-code-file" :title="state.file">{{ state.file || '—' }}</span>
-          <span v-if="currentStep" class="rd-code-pos">
-            第 {{ currentStep.lineno }} 行 · 第 {{ currentStep.no }} 步
-          </span>
+          <div class="rd-code-meta">
+            <span v-if="editing" class="rd-code-dirty"
+                  title="Ctrl+S 保存并重新开始 · Esc 取消 · Tab 缩进 2 空格｜改的是磁盘上的脚本文件，下次重新生成会覆盖">
+              {{ dirty ? '已修改 · 保存会先校验语法再重新开始' : '未修改' }}
+            </span>
+            <span v-else-if="currentStep" class="rd-code-pos">
+              第 {{ currentStep.lineno }} 行 · 第 {{ currentStep.no }} 步
+            </span>
+            <div class="rd-code-acts">
+              <template v-if="editing">
+                <button type="button" class="rd-mini primary" :disabled="saving"
+                        title="保存并重新开始（Ctrl+S）" @click="saveAndRun">
+                  {{ saving ? '校验中…' : '保存并重新开始' }}
+                </button>
+                <button type="button" class="rd-mini" :disabled="saving" @click="cancelEdit">
+                  取消
+                </button>
+              </template>
+              <template v-else>
+                <button type="button" class="rd-mini" :disabled="!canEdit" :title="editHint"
+                        @click="startEdit()">编辑</button>
+                <button v-if="backups.length" type="button" class="rd-mini" :disabled="!canEdit"
+                        title="把上一次保存前的版本放回去，然后重新开始" @click="restorePrev">
+                  恢复上一版
+                </button>
+              </template>
+            </div>
+          </div>
         </div>
-        <div ref="codeEl" class="rd-code-body">
+        <div v-if="editing" class="rd-code-body rd-edit">
+          <!-- 行号单独一列，跟着 textarea 一起滚。改代码时最需要的就是「我现在在第几行」，
+               而这正是报错里给的那个数字。 -->
+          <div ref="editLnEl" class="rd-edit-ln">
+            <span v-for="n in editLineCount" :key="n" class="rd-ln">{{ n }}</span>
+            <!-- 文本域底部有 40px 内距（留出最后一行贴着底边也能点），行号列补同样的高度，
+                 否则滚到文件末尾时行号会提前停住，和代码错开。 -->
+            <span class="rd-edit-ln-pad"></span>
+          </div>
+          <textarea ref="editEl" v-model="draft" class="rd-edit-box" spellcheck="false"
+                    @scroll="syncEditScroll"
+                    @keydown.tab.prevent="insertIndent"
+                    @keydown.ctrl.s.prevent="saveAndRun"
+                    @keydown.meta.s.prevent="saveAndRun"
+                    @keydown.esc.prevent="cancelEdit"></textarea>
+        </div>
+        <div v-else ref="codeEl" class="rd-code-body">
           <div v-for="line in codeLines" :key="line.no"
                :class="['rd-line', lineClass(line)]" :data-line="line.no">
             <!-- 断点槽：只对「能执行的行」可点。Settings、注释、空行没有对应步骤，
@@ -139,7 +180,28 @@ const restarting = ref(false)
 const listEl = ref(null)
 const codeEl = ref(null)
 const kwEl = ref(null)
-// 断点：步骤号集合。前端是唯一真相，每次增删都把完整列表推给后端，
+
+// ---------- 就地改代码 ----------
+// 编辑的永远是当前这一份用例文件，不换文件：调试页的诉求是「这一行写错了」，
+// 关键字定义通常也在同一份脚本里。改别的文件请去编辑器。
+const editing = ref(false)
+const draft = ref('')
+const saving = ref(false)
+const editEl = ref(null)
+const editLnEl = ref(null)
+// 最近一次 source_of 的返回：mtime 用于乐观锁，backups 决定「恢复上一版」要不要出现。
+const source = ref({})
+
+const backups = computed(() => source.value?.backups || [])
+// 执行中不给改：suite 早解析进内存了，改了不影响这一轮，只会让人以为生效了。
+const canEdit = computed(() => ['failed', 'paused', 'breakpoint', 'done', 'stopped']
+  .includes(state.value.status))
+const editHint = computed(() => (canEdit.value
+  ? '改完保存，先用项目自己的解释器校验语法，再重新开始'
+  : '执行中不能改，先暂停或停止'))
+const editLineCount = computed(() => draft.value.split('\n').length)
+const dirty = computed(() => editing.value
+  && draft.value !== codeLines.value.map(line => line.text).join('\n'))// 断点：步骤号集合。前端是唯一真相，每次增删都把完整列表推给后端，
 // 不做增量——连点两下时增量容易丢事件，而断点是用户能直接看见的东西。
 const breaks = ref(new Set())
 const breakCount = computed(() => breaks.value.size)
@@ -222,6 +284,8 @@ let breaksLoaded = false
 
 async function toggleBreak(stepNo) {
   if (!stepNo) return
+  // 正在改代码时行号已经不可信（改一行全体下移），这时候下断点必然下错位置。
+  if (editing.value) return
   const before = new Set(breaks.value)
   const next = new Set(before)
   if (next.has(stepNo)) next.delete(stepNo)
@@ -282,13 +346,137 @@ async function loadCode() {
   if (!workspace.value || !state.value.file) return
   try {
     const { data } = await api.getTestSource(workspace.value, state.value.file)
+    // mtime 是这一版内容的「身份证」：保存时带回去，中间被重新生成过就冲突。
+    source.value = data || {}
     codeLines.value = String(data.content || '').split('\n').map((text, i) => ({
       no: i + 1, text,
     }))
     codeError.value = ''
   } catch (error) {
+    source.value = {}
     codeLines.value = []
     codeError.value = (error?.response?.data?.error) || '源码读不出来，右侧只显示步骤列表'
+  }
+}
+
+// ---------- 就地改代码 ----------
+
+function startEdit() {
+  if (!canEdit.value) {
+    ElMessage.warning(editHint.value)
+    return
+  }
+  // 进编辑前先记住只读态滚到哪了。原地编辑的意思就是「页面不变」：
+  // 滚动位置得原样带过去，否则一进编辑就回到第一行，看代码的人会当场丢上下文。
+  const keepScroll = codeEl.value ? codeEl.value.scrollTop : 0
+  draft.value = codeLines.value.map(line => line.text).join('\n')
+  editing.value = true
+  nextTick(() => {
+    const el = editEl.value
+    if (!el) return
+    el.focus()
+    const lines = draft.value.split('\n')
+    // 行高在 CSS 里固定成 20px，和只读态逐行等距，所以这里可以直接按像素换算。
+    const lineHeight = parseFloat(getComputedStyle(el).lineHeight) || 20
+    // 光标落在「视口顶上那一行」，而不是第 1 行，也不是失败那一行——
+    // 用户看到的画面和光标位置必须对得上。
+    const target = Math.min(lines.length,
+      Math.max(1, Math.floor(keepScroll / lineHeight) + 1))
+    const head = lines.slice(0, target - 1)
+      .reduce((sum, text) => sum + text.length + 1, 0)
+    el.setSelectionRange(head, head + (lines[target - 1] || '').length)
+    const applyScroll = () => {
+      el.scrollTop = keepScroll
+      syncEditScroll()
+    }
+    applyScroll()
+    // 刚挂载的那一帧内容还没排版，scrollTop 会被钳成 0；下一帧再校一次。
+    requestAnimationFrame(() => {
+      if (Math.abs(el.scrollTop - keepScroll) > 2) applyScroll()
+    })
+  })
+}
+
+function insertIndent() {
+  const el = editEl.value
+  if (!el) return
+  const { selectionStart: start, selectionEnd: end } = el
+  const value = draft.value
+  const selected = value.slice(start, end)
+  if (selected.includes('\n')) {
+    // 选中多行：每行行首都补两个空格，选中范围跟着走。
+    const lineStart = value.lastIndexOf('\n', start - 1) + 1
+    const block = value.slice(lineStart, end)
+    const shifted = block.split('\n').map(line => `  ${line}`).join('\n')
+    setDraftAndSelection(value.slice(0, lineStart) + shifted + value.slice(end),
+      lineStart, lineStart + shifted.length)
+    return
+  }
+  // 单行/无选中：插入两个空格。Robot 的行内分隔符就是至少两个空格，
+  // Tab 字符它根本不认，所以这里不能插真正的 \t。
+  setDraftAndSelection(`${value.slice(0, start)}  ${value.slice(end)}`, start + 2, start + 2)
+}
+
+function setDraftAndSelection(text, start, end) {
+  draft.value = text
+  nextTick(() => {
+    const el = editEl.value
+    if (!el) return
+    el.setSelectionRange(start, end)
+    syncEditScroll()
+  })
+}
+
+function cancelEdit() {
+  if (saving.value) return
+  if (dirty.value && !window.confirm('放弃这次的修改？')) return
+  editing.value = false
+  draft.value = ''
+}
+
+function syncEditScroll() {
+  if (editLnEl.value && editEl.value) editLnEl.value.scrollTop = editEl.value.scrollTop
+}
+
+async function saveAndRun() {
+  if (saving.value) return
+  if (!dirty.value) {
+    editing.value = false
+    return
+  }
+  saving.value = true
+  try {
+    const { data } = await api.saveTestSource({
+      workspace: workspace.value,
+      path: state.value.file,
+      content: draft.value,
+      mtime: source.value?.mtime,
+      runId: runId.value,
+    })
+    const ms = data.checked?.ms || 0
+    ElMessage.success(ms
+      ? `语法校验通过（${(ms / 1000).toFixed(1)}s），正在重新开始`
+      : '已保存，正在重新开始')
+    // 内容变了，步骤号和行号的对应关系也变了，旧断点没有意义。
+    // 编辑态由 restart 收尾：起不来时它会把这个状态还回来，草稿还在。
+    await restart({ keepBreaks: false })
+  } catch (error) {
+    // 校验没过时后端根本没写盘，停在编辑态，光标和内容都还在。
+    ElMessage.error(errorText(error))
+  } finally {
+    saving.value = false
+  }
+}
+
+async function restorePrev() {
+  try {
+    const { data } = await api.restoreTestSource({
+      workspace: workspace.value, path: state.value.file, runId: runId.value,
+    })
+    ElMessage.success(`已恢复 ${data.restored}，正在重新开始`)
+    await restart({ keepBreaks: false })
+  } catch (error) {
+    ElMessage.error(errorText(error))
   }
 }
 
@@ -325,20 +513,27 @@ async function stopRun() {
   }
 }
 
-async function restart() {
+async function restart(options = {}) {
   restarting.value = true
+  // 起不来的话（比如改了用例标题、旧 id 找不到了）要把编辑态还回去：
+  // 内容已经写盘了，草稿还在 draft 里，让人能接着改比退回只读更合理。
+  const wasEditing = editing.value
+  editing.value = false
   try {
-    const keep = new Set(breaks.value)
+    // 断点是这次调试里的「意图」，不该因为重开一轮就丢掉——但源码改过之后
+    // 步骤号整体位移了，旧断点会落到别的步骤上，那种情况必须由调用方明确传 false。
+    const keep = options.keepBreaks === false ? new Set() : new Set(breaks.value)
     const { data } = await api.startDebugRun({
       workspace: workspace.value,
       cases: [route.query.case].filter(Boolean),
       mode: 'pause',
     })
     apply(data)
-    // 断点是这次调试里的「意图」，不该因为重开一轮就丢掉。
     if (keep.size) {
       breaks.value = keep
       await api.setDebugBreaks(data.run_id, [...keep]).catch(() => {})
+    } else if (breaks.value.size) {
+      breaks.value = new Set()
     }
     router.replace({ path: '/testrun/debug', query: {
       ...route.query, run: data.run_id,
@@ -346,6 +541,7 @@ async function restart() {
     startPoll()
     await loadCode()
   } catch (error) {
+    editing.value = wasEditing
     ElMessage.error(errorText(error))
   } finally {
     restarting.value = false
@@ -358,6 +554,9 @@ function errorText(error) {
 }
 
 function leave() {
+  if (editing.value && dirty.value && !window.confirm('还有未保存的修改，退出就丢了。确定退出？')) {
+    return
+  }
   // 退出就是放弃这次调试：留着子进程会让下一次执行报「已经有一次在跑」。
   api.controlDebugRun(runId.value, 'stop').catch(() => {})
   router.push('/recording/runs')
@@ -561,9 +760,74 @@ onBeforeUnmount(() => {
   color: var(--muted);
 }
 .rd-code-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rd-code-pos { margin-left: auto; flex: none; font-variant-numeric: tabular-nums; }
+.rd-code-meta { margin-left: auto; flex: none; display: flex; align-items: center; gap: 10px; }
+.rd-code-pos { flex: none; font-variant-numeric: tabular-nums; }
+.rd-code-dirty { flex: none; color: var(--warn, #b57d00); }
+
+/* 头部的小按钮：这一行原本只有文字，加整块 el-button 会把 32px 撑高。
+   做成矮一号的描边块，和左边的文件路径同一视觉重量。 */
+.rd-code-acts { display: flex; align-items: center; gap: 6px; }
+.rd-mini {
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid var(--line-ctl);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rd-mini:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.rd-mini:disabled { opacity: .4; cursor: default; }
+.rd-mini.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+.rd-mini.primary:hover:not(:disabled) { background: var(--accent-hover, var(--accent)); color: #fff; }
 
 .rd-code-body { flex: 1; overflow: auto; padding: 6px 0 40px; background: var(--bg-page); }
+
+/* 编辑态：行号一列 + 文本域一列。字体和行高必须和只读态一致，
+   否则「切到编辑」那一下整份代码会跳一格，看不出哪行是刚才失败的那行。 */
+.rd-edit { display: flex; padding: 6px 0 0; overflow: hidden; }
+/* 左边留 37px：只读态每行有 3px 左边框 + 断点槽 8+14 + gap 12，不补上这几px，
+   切过去文字会横向挪一下。 */
+.rd-edit-ln {
+  flex: none;
+  width: 46px;
+  margin-left: 37px;
+  overflow: hidden;
+  text-align: right;
+  font-family: var(--mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 12.5px;
+  line-height: 20px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-page);
+  user-select: none;
+}
+.rd-edit-ln .rd-ln { display: block; }
+.rd-edit-ln-pad { display: block; height: 40px; }
+.rd-edit-box {
+  flex: 1;
+  min-width: 0;
+  /* 上内距必须是 0：只读态每行自己的 padding 已经去掉了，首行位置由容器那 6px 决定。 */
+  padding: 0 14px 40px 12px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: var(--bg-page);
+  color: var(--ink);
+  font-family: var(--mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 12.5px;
+  line-height: 20px;
+  tab-size: 4;
+  white-space: pre;
+  overflow: auto;
+}
 
 /* 下半栏：当前关键字的正文。和上面共用同一套 .rd-line 样式，
    只是因为换了容器，行号、缩进、高亮色都能直接对齐。 */
@@ -614,10 +878,13 @@ onBeforeUnmount(() => {
 .rd-line {
   display: flex;
   gap: 12px;
-  padding: 1px 14px 1px 0;
+  /* 行高固定成 20px、去掉上下 1px 内距：编辑态是 textarea，它只能是 line-height
+     的整数倍。以前是 1.55（19.4px）+ 上下各 1px = 21.4px/行，两个状态每行差
+     1.4px，滚到 200 行就错位十几行——「一进编辑就跳一下」就是这么来的。 */
+  padding: 0 14px 0 0;
   font-family: var(--mono, ui-monospace, "Cascadia Code", Consolas, monospace);
   font-size: 12.5px;
-  line-height: 1.55;
+  line-height: 20px;
   border-left: 3px solid transparent;
   white-space: pre;
 }

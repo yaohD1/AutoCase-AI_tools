@@ -39,7 +39,7 @@ class SliderModelVarsTest(unittest.TestCase):
 
     def test_writes_base_and_name_but_never_the_key(self):
         with self._patch_model('gpt-6-luna', 'https://4router.ai/v1'):
-            rel, state = emit._write_slider_model_vars(self.root, TARGET)
+            rel, state, ref = emit._write_slider_model_vars(self.root, TARGET)
 
         self.assertEqual(rel, '../../.autocase/slider_model.resource')
         self.assertEqual(state, 'created')
@@ -53,7 +53,7 @@ class SliderModelVarsTest(unittest.TestCase):
         with self._patch_model('ark-code-latest', 'https://ark.cn-beijing.volces.com/api/coding/v3'):
             emit._write_slider_model_vars(self.root, TARGET)
         with self._patch_model('gpt-6-luna', 'https://4router.ai/v1'):
-            rel, state = emit._write_slider_model_vars(self.root, TARGET)
+            rel, state, ref = emit._write_slider_model_vars(self.root, TARGET)
 
         self.assertEqual(state, 'updated')
         text = (self.root / '.autocase' / 'slider_model.resource').read_text(encoding='utf-8')
@@ -63,7 +63,7 @@ class SliderModelVarsTest(unittest.TestCase):
     def test_same_model_twice_is_reused(self):
         with self._patch_model('gpt-6-luna', 'https://4router.ai/v1'):
             emit._write_slider_model_vars(self.root, TARGET)
-            _, state = emit._write_slider_model_vars(self.root, TARGET)
+            _, state, _ref = emit._write_slider_model_vars(self.root, TARGET)
         self.assertEqual(state, 'reused')
 
     def test_script_imports_the_vars_file(self):
@@ -92,6 +92,80 @@ class SliderModelVarsTest(unittest.TestCase):
             resolve=mock.Mock(return_value=None),
         ):
             self.assertIsNone(emit._write_slider_model_vars(self.root, TARGET))
+
+
+class SliderStepModelTest(unittest.TestCase):
+    """步骤里单独指定的滑块模型要压过全局设置。
+
+    真实问题：用户在「登录网管」动作的滑块步骤里把模型换成
+    `doubao-vision/deepseek-v4-1-flash-261017`（存在 `.autocase/actions.json`
+    的 `steps[n].slider.model`），但生成时只读全局 `slider_model()`，
+    脚本写出去的 `slider_model.resource` 仍是 `4rount-hyper/gpt-6-luna`。
+    """
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='ac-slider-step-'))
+        self.addCleanup(shutil.rmtree, str(self.root), True)
+        (self.root / TARGET).parent.mkdir(parents=True)
+
+    def _patch(self, model, base, key='sk-must-not-be-written'):
+        resolved = _Resolved(model, base)
+        resolved.api_key = key
+        return mock.patch.multiple(
+            'app.services.models_config',
+            slider_model=mock.Mock(return_value='4rount-hyper/gpt-6-luna'),
+            resolve=mock.Mock(return_value=resolved),
+        )
+
+    def test_actions_step_model_wins(self):
+        actions = {'ae510f87a48': {'steps': [
+            {'no': 1, 'type': 'fill'},
+            {'no': 4, 'type': 'slider',
+             'slider': {'model': 'doubao-vision/deepseek-v4-1-flash-261017'}},
+        ]}}
+        ref, refs = emit._slider_model_ref([], actions)
+        self.assertEqual(ref, 'doubao-vision/deepseek-v4-1-flash-261017')
+        self.assertEqual(refs, ['doubao-vision/deepseek-v4-1-flash-261017'])
+
+    def test_top_level_slider_is_collected_too(self):
+        steps = [{'no': 3, 'type': 'slider', 'slider': {'model': 'a/b'}}]
+        self.assertEqual(emit._slider_model_ref(steps, None)[0], 'a/b')
+
+    def test_without_step_model_nothing_is_returned(self):
+        self.assertEqual(('', []), emit._slider_model_ref([{'type': 'click'}], {}))
+
+    def test_duplicates_collapse_but_conflicts_are_reported(self):
+        actions = [{'steps': [
+            {'type': 'slider', 'slider': {'model': 'a/b'}},
+            {'type': 'slider', 'slider': {'model': 'a/b'}},
+            {'type': 'slider', 'slider': {'model': 'c/d'}},
+        ]}]
+        ref, refs = emit._slider_model_ref([], actions)
+        self.assertEqual(ref, 'a/b')
+        self.assertEqual(refs, ['a/b', 'c/d'], '冲突要让调用方看得见（resource 只能写一个）')
+
+    def test_vars_file_takes_base_from_the_step_model(self):
+        with self._patch('deepseek-v4', 'https://ark.example/v3'):
+            rel, state, ref = emit._write_slider_model_vars(
+                self.root, TARGET, 'doubao-vision/deepseek-v4')
+        self.assertEqual('doubao-vision/deepseek-v4', ref)
+        text = (self.root / '.autocase' / 'slider_model.resource').read_text(encoding='utf-8')
+        self.assertIn('${SLIDER_MODEL_BASE_URL}    https://ark.example/v3', text)
+        self.assertIn('${SLIDER_MODEL_NAME}    deepseek-v4', text)
+        self.assertNotIn('sk-must-not-be-written', text, 'Key 仍然不能进脚本')
+
+    def test_env_follows_the_step_model_provider(self):
+        # 跨 provider：base 变了必须整组重写，否则旧 Key 打新端点必然 401
+        (self.root / '.env').write_text(
+            'SLIDER_MODEL_BASE_URL=https://4router.ai/v1\n'
+            'SLIDER_MODEL_NAME=gpt-6-luna\n'
+            'SLIDER_MODEL_API_KEY=sk-old\n', encoding='utf-8')
+        with self._patch('deepseek-v4', 'https://ark.example/v3', key='sk-new'):
+            emit._write_slider_env(str(self.root), 'doubao-vision/deepseek-v4')
+        text = (self.root / '.env').read_text(encoding='utf-8')
+        self.assertIn('SLIDER_MODEL_BASE_URL=https://ark.example/v3', text)
+        self.assertIn('SLIDER_MODEL_NAME=deepseek-v4', text)
+        self.assertIn('SLIDER_MODEL_API_KEY=sk-new', text)
 
 
 class SliderEnvSwitchTest(unittest.TestCase):

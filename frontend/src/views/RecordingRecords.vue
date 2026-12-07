@@ -235,6 +235,7 @@
               <div v-for="item in selected.platform_files" :key="item.path" class="rec-platform-row">
                 <code>{{ item.path }}</code>
                 <span class="rec-platform-state">{{ platformStateName(item.state) }}</span>
+                <span v-if="item.note" class="rec-platform-note">{{ item.note }}</span>
               </div>
             </div>
             <div class="rec-hint">内容没变就直接复用，不会重复写；模板更新过时才会覆盖</div>
@@ -1009,6 +1010,8 @@ function errorText(error) {
   white-space: nowrap;
 }
 .rec-platform-state { flex: none; color: var(--muted); font-family: var(--mono); }
+/* 补充说明（目前是「滑块模型 xxx」）：不能 flex:1，否则会把 path 挤成一截省略号 */
+.rec-platform-note { flex: none; color: var(--faint); font-family: var(--sans); }
 .rec-hint { margin-top: 6px; color: var(--faint); font-size: 11.5px; line-height: 1.5; }
 
 /* 提交盒：钉在底栏，和上方内容用一条细线分开 */
