@@ -219,6 +219,11 @@ class DebugRun:
             'steps': self.steps,
             'error': None,
             'test': self.case.get('title') or '',
+            # 用例文件路径必须落盘：跑完被注销后，父进程只能靠这份 state.json 重建
+            # 一份只读的 DebugRun（case 是空的）。少了这一项，重启后 /debug 接口回的
+            # file 就是空串，前端拿它去保存会得到「没有指定文件」——界面上的代码还在，
+            # 点保存却报错，看起来毫无道理。
+            'file': file,
         })
         _atomic_write(self.dir / 'control.json', {'mode': self.mode, 'rev': self.rev,
                                                   'stop': False, 'breaks': []})
@@ -277,7 +282,9 @@ class DebugRun:
             'steps': steps,
             'error': raw.get('error') or self.error,
             'test': raw.get('test') or self.case.get('title') or '',
-            'file': self.case.get('file') or '',
+            # 内存里的 DebugRun 有 case，落盘重建的那份没有：优先用 state.json 里的，
+            # 它才是「这次调试到底在跑哪个文件」的唯一可靠来源。
+            'file': raw.get('file') or self.case.get('file') or '',
             'mode': self.mode,
             'rev': self.rev,
             'matched': self.matched,

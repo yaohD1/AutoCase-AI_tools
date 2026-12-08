@@ -211,6 +211,17 @@ class FileProtocolTest(unittest.TestCase):
         self.assertEqual(state['total'], 6)
         self.assertEqual(len(state['steps']), 6)
 
+    def test_file_survives_registry_drop(self):
+        """注销后重建的那份 DebugRun 没有 case，路径只能从 state.json 里读回来。
+
+        少了它，/debug 接口回的 file 是空串：界面上代码还在、也能点「编辑」，
+        一保存就得到「没有指定文件」——前端拿空路径去 PUT，后端自然拒。
+        """
+        dbg = self._dbg().prepare(mode='pause')
+        rundebug.drop('t1')
+        again = rundebug.DebugRun('t1', None, {}, dbg.dir.parent)
+        self.assertEqual(again.state()['file'], 'case.robot')
+
     def test_set_breaks_writes_without_bumping_rev(self):
         """加断点不能动 rev：rev 是「放行」的计数器，加个断点把暂停中的执行放跑就错了。"""
         dbg = self._dbg().prepare(mode='pause')

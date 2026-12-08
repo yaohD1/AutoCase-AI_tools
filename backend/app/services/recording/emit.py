@@ -92,6 +92,13 @@ FRAMEWORK_RULES = {
         '- 打开页面 Go To；点击 Click Element；输入 Input Text / Input Password；'
         '下拉用 Select From List By Label（或 By Value），不要用 Click Element 点原生 select。\n'
         '- 任何交互前先 Wait Until Element Is Visible（超时 10s）。\n'
+        '- 输入框（Input Text / Input Password）还要多等一行 Wait Until Element Is Enabled：'
+        '「看得见」不等于「能输入」——弹窗刚打开时输入框已经渲染出来，但表单还在等选项/详情接口，'
+        '这时字段是 disabled，Input Text 会直接抛 '
+        'InvalidElementStateException: Element is not currently interactable，且不会重试。写法：\n'
+        '  Wait Until Element Is Enabled    ${x}    10s\n'
+        '  Input Text    ${x}    <值>\n'
+        '  平台侧还会再兜一层（漏写会补上），但请自己写：多写一行不会被执行两遍。\n'
         '- 点开下拉菜单（行内「更多」、操作列的三点）再点菜单项，是两次独立的点击：'
         '触发器一次 Click Element，菜单项再一次 Click Element，两次都要写。\n'
         '- 断言/等待映射：visible → Wait Until Element Is Visible；hidden → Wait Until Element Is Not Visible；'
@@ -557,6 +564,58 @@ def _ensure_retry_calls(text, retry_map):
     return body, fixed
 
 
+# 输入前补一行「等可编辑」。为什么不是只靠隐式等待：Selenium 的隐式等待只管
+# 「元素找得到」，不管它是不是 disabled，Input Text 会在 clear() 之后的 send_keys 上
+# 直接抛 InvalidElementStateException: Element is not currently interactable，且不重试。
+# 也试过「可见 + 可编辑」两条都补：同一条用例（新增下挂设备的设备名称框）在两条都通过
+# 的情况下仍然失败（380ms 就倒），说明那个框在那一刻的状态不是靠等待能解决的——
+# 所以这里只保留一条，剩下的人工加 Sleep 更省事。
+INPUT_WAIT_TIMEOUT = '10s'
+_INPUT_CALL_RE = re.compile(r'^(\s*)(Input Text|Input Password|Press Keys)\s+(\S+)(\s+.*)?$')
+_WAIT_ENABLED_RE = re.compile(r'^(\s*)Wait Until Element Is Enabled\s+(\S+)')
+# 这些「定位」是 Selenium 的特殊值（往当前活动元素上打键），不是元素，别去等它。
+_INPUT_NO_WAIT = frozenset(('none', '${empty}'))
+
+
+def _has_enabled_wait(out, locator):
+    """紧邻的这一条（中间允许空行/注释）是不是已经等过同一定位的「可编辑」。
+
+    只认紧邻：中间隔着一次点击的等待，对这一步没有保证，重写一遍更稳妥。
+    """
+    for index in range(len(out) - 1, -1, -1):
+        body = out[index].strip()
+        if not body or body.startswith('#'):
+            continue
+        match = _WAIT_ENABLED_RE.match(out[index])
+        return bool(match and match.group(2) == locator)
+    return False
+
+
+def _ensure_input_waits(text, timeout=INPUT_WAIT_TIMEOUT):
+    """给漏写的输入补一行 `Wait Until Element Is Enabled`，返回 (text, 补了几处)。
+
+    为什么由平台补而不是靠提示词：写手对 Click 已经养成了先等的习惯，对 Input Text
+    基本不写（它觉得「框就在那儿」）。漏一行的代价是整条用例失败，补多一行的代价
+    只是一次几乎不耗时的 enabled 查询，所以这里宁可按行兜住。
+
+    幂等：紧邻的上一条（中间允许空行/注释）已经是同一定位的等待就不再插。
+    """
+    out, added = [], 0
+    for line in text.splitlines():
+        match = _INPUT_CALL_RE.match(line)
+        if match:
+            locator = match.group(3)
+            if locator.lower() not in _INPUT_NO_WAIT and not _has_enabled_wait(out, locator):
+                out.append('%sWait Until Element Is Enabled    %s    %s' % (
+                    match.group(1), locator, timeout))
+                added += 1
+        out.append(line)
+    merged = '\n'.join(out)
+    if text.endswith('\n') and not merged.endswith('\n'):
+        merged += '\n'
+    return merged, added
+
+
 def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_vars=None,
                       groups=None):
     """把 IR 整理成 agent 能直接用的形式：每一步只带需要的定位与意图，不带内部字段。
@@ -917,6 +976,33 @@ def _candidates_for_prompt(target, framework):
     return out
 
 
+# 只允许复用「平台自己生成的目录」。业务目录里的老封装看着现成，拖进来的却是一条
+# 不可控的依赖链：`测试用例层/登录/公共的前置后置.resource` 开头就带 8 个 Resource 和
+# 一个 Variables 模块（几十个全局变量，含它自己的地址和账号），还带自己的
+# SeleniumLibrary 参数。复用它等于把「连哪个环境、用哪个账号、库怎么配」交给别的文件，
+# 换个环境录制就会登错地方；而 .autocase 下的东西是跟着这次生成一起写出来的。
+REUSABLE_ROOT = '.autocase/'
+
+
+def reusable_allowed(item):
+    """这条「可复用封装」能不能收进任务书。路径统一成 / 分隔，容忍 ./ 和 ${CURDIR} 前缀。"""
+    path = str((item or {}).get('file') or '').replace('\\', '/').strip()
+    while path.startswith('./'):
+        path = path[2:]
+    return path.startswith(REUSABLE_ROOT) or ('/' + REUSABLE_ROOT) in path
+
+
+# note 里出现这些说法，等于在指挥写手「别写录制的登录，去调公共前置」。
+# 只过滤 reusable 不够：写手根本拿不到 reusable，但 note 是原样传给它的，
+# 第 1、2 步就会被写成 Suite Setup，录制下来的登录白录。
+_REUSE_NOTE_WORDS = ('suite setup', '公共前置', '公共的前置后置', '勿重复登录', '无需重复登录')
+
+
+def note_commands_reuse(note):
+    low = str(note or '').lower()
+    return any(word in low for word in _REUSE_NOTE_WORDS)
+
+
 PLAN_RULES = (
     '规划要求：\n'
     '- 你只做这几件事：定写入路径、定项目风格、给每一步一句施工说明、写一句总结目标'
@@ -927,8 +1013,13 @@ PLAN_RULES = (
     '- not_doing：2～4 条本次明确不做的（例如「不改公共封装」「不新增依赖」「不整理旧用例」），'
     '写具体，不要写「不做无关修改」这种空话；确实没有就空数组。\n'
     '- 任务书里的每个 file / symbol / import 必须来自你真正读过的文件，不许编造。'
-    'reusable 只填「读过的参考用例里本来就在调用、并且覆盖了该步全部意图」的封装；'
+    'reusable 只填「读过的参考用例里本来就在调用、并且覆盖了该步全部意图」的封装，'
+    '而且**只收 `.autocase/` 下的**（平台自己生成的库与资源）；'
+    '测试用例层 / 页面对象层里的老关键字一律不收，即使它们看起来正好覆盖这些步骤'
+    '——那些文件会连带引入它们自己的数据模块、账号和库参数，换环境录制就登错地方。'
     '其余情况留空数组，不要专门去找。\n'
+    '- 录制步骤里有「打开浏览器 / 登录」时，不要把它改写成 Suite Setup 或公共前置，'
+    '也不要在 note 里写「复用 / 勿重复登录」。录制下来的定位和动作就是这次要写的东西。\n'
     '- steps 要覆盖每一个录制步骤，顺序一致。标 reuse 时把要传的参数写进 args。'
     '每个步骤都要写 note，说清这一步做什么；只有录制里的 assert / wait 步骤才写断言或等待要求，'
     'click / fill 这类步骤不要自己加断言。upload 的 note 写「把哪个文件导进哪个控件」，'
@@ -1465,7 +1556,8 @@ def _normalize_plan(plan, target_path, workspace=None, framework=None, flow_step
                 step[key] = item[key]
         steps.append(step)
     data['steps'] = steps
-    data['reusable'] = [x for x in (data.get('reusable') or []) if isinstance(x, dict)][:50]
+    data['reusable'] = [x for x in (data.get('reusable') or [])
+                        if isinstance(x, dict) and reusable_allowed(x)][:50]
 
     # 目标与边界：模型给的一句话目标和「本次不做」。空着就不显示，不硬凑。
     summary = str(data.get('summary') or '').strip()[:300]
@@ -2290,6 +2382,10 @@ def _normalize_rf_script(root, target_path, steps, actions=None,
     text, retry_fixed = _ensure_retry_calls(text, retry_map)
     if retry_fixed:
         notes.append('补上点击重试 %d 处' % retry_fixed)
+    # 输入前的「等可编辑」同样不指望写手：漏一行的后果是整条用例倒在这一步。
+    text, input_fixed = _ensure_input_waits(text)
+    if input_fixed:
+        notes.append('补上输入前等待 %d 行' % input_fixed)
     if text == raw:
         return notes
     path.write_text(text, encoding='utf-8')
@@ -2747,13 +2843,26 @@ def _plan_for_prompt(plan):
       提示词开头得专门写一句「不要拿它当主文件」，那句话本身就是这个冲突的代价。
 
     `_note_fix` 之类是 planner 自己的修订备注，只对写 planner 的人有意义。
+
+    第四件要拦的是 note 里的「复用指挥」：planner 读到项目里的公共前置之后，会把
+    「Suite Setup 打开环境并登录 / 同一封装已含账号密码与滑块，勿重复登录」写进第 1、2 步的
+    note。写手拿不到 reusable，但 note 是原样传下去的，照着写就把录制下来的登录整段换掉。
+    这类 note 不删掉整条（写手仍需要知道有这一步），而是换成中性说法——
+    它要的是「这一步做什么」，不是「去调哪个封装」。
     """
     if not plan:
         return plan
     out = {}
     if plan.get('steps'):
-        out['steps'] = [{'no': item.get('no'), 'note': item.get('note')}
-                        for item in plan['steps'] if item.get('note')]
+        out['steps'] = []
+        for item in plan['steps']:
+            note = item.get('note')
+            if not note:
+                continue
+            if note_commands_reuse(note):
+                note = ('按录制下来的定位逐条写这一步，不要换成 Suite Setup '
+                        '或项目里现成的登录封装')
+            out['steps'].append({'no': item.get('no'), 'note': note})
     # 风险和缺口是给人看的结论，写手看到会试图「顺手处理掉」，反而跑偏。
     return out
 

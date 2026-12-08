@@ -675,8 +675,10 @@ const activeFolder = ref('')
 const expandedDirs = reactive(new Set())
 const run = ref(null)
 const history = ref([])
-// 运行记录面板：默认展开；默认只看当前工作区（换项目后不至于把别人的记录混进来）。
-const historyOpen = ref(true)
+// 运行记录面板：默认收起。从任务书生成后跳进来，第一件事是勾用例、点执行，
+// 20 条历史铺在左下只会把报告区挤窄；标题行（含条数、范围、刷新）始终在，
+// 想看历史点一下「运行记录」就展开。默认范围仍只看当前工作区。
+const historyOpen = ref(false)
 const historyScope = ref('workspace')
 // 生成完脚本跳过来时的定位状态：file 是相对工作区的路径，cases 是勾上的条数。
 // missing 非空表示「文件确实写了，但这一次没枚举出来」，提示条要换个说法。

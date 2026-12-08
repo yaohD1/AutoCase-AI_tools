@@ -304,7 +304,12 @@ async function toggleBreak(stepNo) {
 
 function apply(data) {
   if (!data) return
+  const knownFile = state.value.file
   state.value = { ...EMPTY, ...data }
+  // 跑完被注销的调试记录只能靠落盘的 state.json 重建，老版本没在里面存 file，
+  // 回的是空串。代码区早就按原路径读出来了，这时把路径丢掉，界面看着一切正常，
+  // 点「保存」却变成「没有指定文件」。空值不覆盖已知路径。
+  if (!state.value.file && knownFile) state.value.file = knownFile
   // 断点只在首次加载时从后端同步：轮询间隔里用户刚点的那一下还没回写完成，
   // 每轮都覆盖会让红点闪一下又消失。之后前端就是唯一真相。
   if (!breaksLoaded && Array.isArray(data.breaks)) {
@@ -442,6 +447,11 @@ async function saveAndRun() {
   if (saving.value) return
   if (!dirty.value) {
     editing.value = false
+    return
+  }
+  // 没有文件路径就没有「保存」这回事，先去后端拿不到的答案也没意义。
+  if (!state.value.file) {
+    ElMessage.error('这次调试记录里没有用例文件路径，退出后重新发起调试执行再改代码')
     return
   }
   saving.value = true

@@ -117,6 +117,25 @@ def _config_slice(values):
     return {key: _clean(values.get(key), 1000) for key in CONFIG_KEYS}
 
 
+def _group_brief(groups):
+    """分组只比「用户改得到的部分」：id、名字、说明。
+
+    两边的形状天生不一样：会话侧 `groups_snapshot()` 给的是**连续段视图**，每段还带
+    from / to / count（成员数、起止步号）；存档侧只存 id / name / desc（成员靠步骤上的
+    group 字段）。形状不一直接比，只要分过组就永远「不相等」——刚存完立刻又判脏，
+    弹窗还说「分组名改了」，其实谁也没改。所以先把两边都收敛成同一份简报再比。
+    段的边界变化不用管：步骤本身变了，steps 那一项就会判出来。
+    """
+    out = []
+    for item in (groups or []):
+        if not isinstance(item, dict):
+            continue
+        out.append({'id': item.get('id') or '',
+                    'name': item.get('name') or '',
+                    'desc': item.get('desc') or ''})
+    return out
+
+
 def fingerprint(steps, groups=None, actions=None, teardown=None, config=None):
     """步骤 + 分组 + 局部动作 + 后置处理 + 配置 的语义指纹。
 
@@ -126,7 +145,7 @@ def fingerprint(steps, groups=None, actions=None, teardown=None, config=None):
     return _digest({
         'v': FINGERPRINT_VERSION,
         'steps': _canon(steps or []),
-        'groups': _canon(groups or []),
+        'groups': _canon(_group_brief(groups)),
         'actions': _canon(actions or []),
         'teardown': _canon(teardown),
         'config': _canon(_config_slice(config)),
@@ -168,7 +187,7 @@ def _changed_hints(draft, cur_config, cur_steps, cur_groups, cur_actions, cur_te
         after = _clean((cur_config or {}).get(key))
         if before != after:
             hints.append('%s改了' % CONFIG_LABELS.get(key, key))
-    if _canon(draft.groups() or []) != _canon(cur_groups or []):
+    if (_canon(_group_brief(draft.groups())) != _canon(_group_brief(cur_groups))):
         hints.append('分组名改了')
     if _canon(draft.local_actions() or []) != _canon(cur_actions or []):
         hints.append('动作定义改了')

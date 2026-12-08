@@ -921,6 +921,81 @@ class RetryPromptTest(unittest.TestCase):
         self.assertEqual(fixed, text)
 
 
+class InputWaitTest(unittest.TestCase):
+    """输入前补一行「等可编辑」。
+
+    真实事故：新增下挂设备那一步，Input Text 设备名称框抛
+    InvalidElementStateException: Element is not currently interactable。
+    隐式等待只等「找得到」，写手对 Input Text 又基本不写前置等待，所以由平台兜这一层。
+    「可见 + 可编辑」两条也试过：同一条用例在两条都通过的情况下仍然失败（380ms 就倒），
+    那个框当时的怪状态不是等待能解决的，加 Sleep 更实在——所以这里只留一条。
+    """
+
+    def test_adds_enabled_wait_before_input(self):
+        text = '*** Test Cases ***\n演示\n    Input Text    ${名称}    test\n'
+        fixed, count = emit._ensure_input_waits(text)
+        self.assertEqual(count, 1)
+        self.assertIn('\n    Wait Until Element Is Enabled    ${名称}    10s\n'
+                      '    Input Text    ${名称}    test\n', fixed)
+
+    def test_idempotent(self):
+        text = '    Input Text    ${名称}    test\n'
+        once, count = emit._ensure_input_waits(text)
+        self.assertEqual(count, 1)
+        twice, count2 = emit._ensure_input_waits(once)
+        self.assertEqual(count2, 0)
+        self.assertEqual(twice, once)
+
+    def test_skips_when_already_waited_even_with_comment(self):
+        text = ('    Wait Until Element Is Enabled    ${名称}    10s\n'
+                '    # 名称输入 test\n'
+                '    Input Text    ${名称}    test\n')
+        fixed, count = emit._ensure_input_waits(text)
+        self.assertEqual(count, 0)
+        self.assertEqual(fixed, text)
+
+    def test_different_locator_still_waits(self):
+        """前一行等的是别的元素（比如先等弹窗），这一步照样要补。"""
+        text = ('    Wait Until Element Is Enabled    ${弹窗}    10s\n'
+                '    Input Text    ${名称}    test\n')
+        fixed, count = emit._ensure_input_waits(text)
+        self.assertEqual(count, 1)
+        self.assertIn('Wait Until Element Is Enabled    ${名称}', fixed)
+
+    def test_press_keys_on_active_element_is_left_alone(self):
+        """Press Keys    None    ENTER 是往当前活动元素打键，None 不是定位。"""
+        text = '    Press Keys    None    ENTER\n'
+        fixed, count = emit._ensure_input_waits(text)
+        self.assertEqual(count, 0)
+        self.assertEqual(fixed, text)
+
+    def test_password_and_press_keys_get_the_wait(self):
+        text = ('    Input Password    ${密码}    abc\n'
+                '    Press Keys    ${名称}    ENTER\n')
+        fixed, count = emit._ensure_input_waits(text)
+        self.assertEqual(count, 2)
+        self.assertEqual(fixed.count('Wait Until Element Is Enabled'), 2)
+
+    def test_applied_by_normalize(self):
+        """走一遍真正的归一化入口：补的行要真的落进文件。"""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(root), True)
+        target = 'tests/input_wait.robot'
+        path = root / target
+        path.parent.mkdir(parents=True)
+        path.write_text('*** Test Cases ***\n用例\n    Go To    https://x/#/\n'
+                        '    Input Text    ${名称}    test\n', encoding='utf-8')
+        notes = emit._normalize_rf_script(str(root), target, [{'no': 1, 'type': 'goto',
+                                                              'url': 'https://x/#/'}])
+        text = path.read_text(encoding='utf-8')
+        self.assertIn('Wait Until Element Is Enabled    ${名称}    10s', text)
+        self.assertTrue(any('补上输入前等待' in note for note in notes), notes)
+        # 再归一化一次不应该叠加
+        emit._normalize_rf_script(str(root), target, [{'no': 1, 'type': 'goto',
+                                                       'url': 'https://x/#/'}])
+        self.assertEqual(path.read_text(encoding='utf-8').count('Wait Until Element Is Enabled'), 1)
+
+
 class EvaluateIndexRewriteTest(unittest.TestCase):
     """模型爱写 ${list}[${i} - 1]，Robot 会把它当变量下标解析后直接报错。
 
@@ -954,6 +1029,57 @@ class EvaluateIndexRewriteTest(unittest.TestCase):
         text = "    ${n}=    Evaluate    $numbers[int($index) - 1]"
         out, count = emit._fix_evaluate_index(text)
         self.assertEqual((out, count), (text, 0))
+
+
+class ReusableScopeTest(unittest.TestCase):
+    """任务书里的「可复用封装」只收 .autocase/。
+
+    业务目录里的老前置看着现成，实际拖进来的是一条不可控的依赖链：那个 resource 开头
+    带 8 个 Resource 和一个 Variables 模块（含它自己的登录地址和账号），还有自己的
+    SeleniumLibrary 参数。复用等于把「连哪个环境、用哪个账号」交给别的文件，
+    换个环境录制就登错地方。.autocase 下的东西是跟着这次生成写出来的，可以放心收。
+    """
+
+    def test_platform_dir_is_allowed(self):
+        self.assertTrue(emit.reusable_allowed({'file': '.autocase/libraries/FilesLibrary.py'}))
+        self.assertTrue(emit.reusable_allowed({'file': './.autocase/libraries/TableLibrary.py'}))
+        self.assertTrue(emit.reusable_allowed(
+            {'file': '${CURDIR}/../../../.autocase/locators/公共/公共页面元素.resource'}))
+        self.assertTrue(emit.reusable_allowed({'file': '.autocase\\libraries\\SliderLibrary.py'}))
+
+    def test_business_dirs_are_rejected(self):
+        for path in ('测试用例层/登录/公共的前置后置.resource',
+                     '页面对象层/登录/登录页面操作.resource',
+                     '测试数据层/公共数据.py'):
+            self.assertFalse(emit.reusable_allowed({'file': path}), path)
+
+    def test_normalize_drops_out_of_scope_entries(self):
+        plan = {'reusable': [
+            {'file': '.autocase/libraries/FilesLibrary.py', 'symbol': 'download_file'},
+            {'file': '测试用例层/登录/公共的前置后置.resource',
+             'symbol': '打开浏览器并登录网管HA'},
+        ], 'steps': []}
+        out = emit._normalize_plan(plan, 'p/m.robot')
+        self.assertEqual(['download_file'], [x['symbol'] for x in out['reusable']])
+
+    def test_note_pushing_reuse_never_reaches_the_writer(self):
+        """写手拿不到 reusable，但 note 是原样传下去的——这里必须换掉。"""
+        plan = {'steps': [
+            {'no': 1, 'note': 'Suite Setup 打开 123.135 环境并登录'},
+            {'no': 2, 'note': '同一封装已含账号密码与滑块，勿重复登录'},
+            {'no': 3, 'note': '点击一级菜单「终端管理」'},
+            {'no': 4, 'note': '调用已封装的动作「登录网管」'},
+        ]}
+        out = emit._plan_for_prompt(plan)
+        # 步骤一条不少：写手还要靠它知道「有这两步」，只是不能被告知去调封装。
+        self.assertEqual([1, 2, 3, 4], [s['no'] for s in out['steps']])
+        text = json.dumps(out['steps'], ensure_ascii=False)
+        self.assertNotIn('Suite Setup 打开', text)
+        self.assertNotIn('勿重复登录', text)
+        self.assertIn('按录制下来的定位逐条写', out['steps'][0]['note'])
+        # 正常说明原样保留：调用录制下来的动作是合法写法，不能误伤。
+        self.assertEqual('点击一级菜单「终端管理」', out['steps'][2]['note'])
+        self.assertEqual('调用已封装的动作「登录网管」', out['steps'][3]['note'])
 
 
 if __name__ == '__main__':

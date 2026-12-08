@@ -106,6 +106,26 @@ class SameContentTest(unittest.TestCase):
         draft = fake_draft(python=None)
         self.assertFalse(drafts.state(session, config=CONFIG, draft=draft)['dirty'])
 
+    def test_group_segment_view_is_not_a_change(self):
+        """会话侧给的是「连续段视图」（每段带 from/to/count），存档侧只存 id/name/desc。
+
+        形状不同不能被判成「分组名改了」——真实草稿（「下挂设备」83 步那批）刚保存完
+        再点停止，弹窗就是这么误报的：用户什么都没改，却被告知分组名改了。
+        """
+        segments = [{'id': 'g1', 'name': '进入页面', 'desc': '',
+                     'from': 1, 'to': 2, 'count': 2}]
+        info = check(session=fake_session(groups=segments))
+        self.assertFalse(info['dirty'])
+        self.assertEqual(info['changed'], [])
+
+    def test_digest_ignores_segment_geometry(self):
+        """段号 / 成员数是算出来的：同一份分组，几何不同也必须同一个 digest。"""
+        brief = [{'id': 'g1', 'name': '进入页面'}]
+        segments = [{'id': 'g1', 'name': '进入页面', 'desc': '',
+                     'from': 1, 'to': 2, 'count': 2}]
+        self.assertEqual(drafts.fingerprint(STEPS, brief),
+                         drafts.fingerprint(STEPS, segments))
+
     def test_digest_tracks_content_not_revalidation(self):
         """digest 是给前端记「这一版已经点过不保存」用的：内容没变就必须相同。"""
         plain = check()['digest']
