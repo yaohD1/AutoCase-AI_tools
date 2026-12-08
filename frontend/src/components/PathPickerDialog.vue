@@ -117,7 +117,7 @@
         >
           <template #prepend>新建</template>
         </el-input>
-        <div class="picker-hint">{{ nameHint }}</div>
+        <div :class="['picker-hint', { 'is-error': !!invalidReason }]">{{ nameHint }}</div>
       </div>
     </div>
 
@@ -157,6 +157,12 @@ const emit = defineEmits(['update:modelValue', 'select', 'loaded'])
 
 const DEFAULT_EXT = { 'robot-selenium': '.robot', 'playwright-ts': '.spec.ts' }
 const MARK_LABELS = { git: 'Git', node: 'Node', playwright: 'Playwright', python: 'Python', robot: 'Robot' }
+// 文件名主体上限。Windows 单个文件名是 255 个 UTF-16 字符，但中文名通常还带目录，
+// 80 已经足够描述清楚，再长只会让路径列和报告标题都放不下。
+const MAX_NAME = 80
+// Windows 文件名不允许的字符。以前只挡了 `/` 和 `\`，但 `:` `?` `*` 这些同样写不进去，
+// 原来是等 emit 报错才暴露，用户看到的只是「失败」。
+const BAD_CHARS = ['/', '\\', ':', '*', '?', '"', '<', '>', '|']
 
 const path = ref('')
 // dirs/files 属于哪个目录。点「选择」会先改 path 再确认，所以要用独立变量记住列表来源。
@@ -183,12 +189,42 @@ const defaultFile = computed(() => {
 })
 
 // 只允许填文件名，子目录请在列表里进入，避免拼出工作区外的路径。
-const invalidName = computed(() => /[\\/]/.test(newName.value.trim()) || newName.value.includes('..'))
+const illegalChars = computed(() => BAD_CHARS.filter(ch => newName.value.includes(ch)))
+const invalidName = computed(() => illegalChars.value.length > 0 || newName.value.trim().includes('..'))
+// 为什么不能确定，逐条说清楚。以前只把按钮置灰、hint 里放一句笼统的「只能填写文件名」，
+// 粘贴一个带 `/` 的标题进来，看起来就像「粘贴没生效」。
+const invalidReason = computed(() => {
+  const name = newName.value.trim()
+  if (!name) return ''
+  const parts = []
+  if (illegalChars.value.length) {
+    // `/` 和 `\` 单独说明：它们是路径分隔符，含义是「放进子目录」，和其余非法字符不同。
+    const seps = illegalChars.value.filter(ch => ch === '/' || ch === '\\')
+    const others = illegalChars.value.filter(ch => ch !== '/' && ch !== '\\')
+    if (seps.length) parts.push('不能包含 / 或 \\（要放进子目录，请先在列表里进入该目录）')
+    if (others.length) parts.push(`不能包含 ${others.join(' ')}`)
+  }
+  if (name.includes('..')) parts.push('不能包含 ..')
+  return parts.join('；')
+})
+/** `a/b.robot` → ['a/b', '.robot']；没有扩展名时第二项为空串。 */
+function splitExt(name) {
+  const cut = name.lastIndexOf('.')
+  return cut > 0 ? [name.slice(0, cut), name.slice(cut)] : [name, '']
+}
 const normalisedName = computed(() => {
   let name = newName.value.trim().replace(/^\/+/, '')
   if (!name || invalidName.value) return ''
   if (!name.includes('.')) name += DEFAULT_EXT[props.framework] || '.robot'
-  return name
+  // 截断只砍主体、保住扩展名：`很长很长的名字.robot` 不能变成 `很长很长的名.rob`。
+  const [body, ext] = splitExt(name)
+  return body.length > MAX_NAME ? `${body.slice(0, MAX_NAME)}${ext}` : name
+})
+const truncated = computed(() => {
+  const raw = newName.value.trim()
+  if (!raw || invalidName.value) return false
+  const full = raw.includes('.') ? raw : `${raw}${DEFAULT_EXT[props.framework] || '.robot'}`
+  return splitExt(full)[0].length > MAX_NAME
 })
 const pendingPath = computed(() => {
   if (props.mode !== 'file') return path.value
@@ -198,16 +234,25 @@ const pendingPath = computed(() => {
 })
 const pendingLabel = computed(() => {
   if (props.mode === 'dir') return path.value ? `相对路径：${path.value}` : '将选择根目录本身'
+  if (invalidReason.value) return `文件名不合法：${invalidReason.value}`
   if (!pendingPath.value) return '请选择文件或填写新文件名'
   return `目标文件：${pendingPath.value}`
 })
-// 目录模式永远可以确认（根目录本身也是合法工作区）；文件模式必须先有目标路径。
-const confirmDisabled = computed(() => (props.mode === 'dir' ? loading.value || !!error.value : !pendingPath.value || invalidName.value))
+// 文件模式下「确定」只要用户动了手就能点：填了非法名也让点，点了再把原因弹出来。
+// 灰按钮无法解释自己为什么灰——上次的「粘贴后按钮还是黑的」就是这么来的。
+const hasTarget = computed(() => !!selectedFile.value || !!newName.value.trim())
+const confirmDisabled = computed(() => {
+  if (props.mode === 'dir') return loading.value || !!error.value
+  return !props.workspace || !hasTarget.value
+})
 const nameHint = computed(() => {
-  if (invalidName.value) return '只能填写文件名，请在列表里进入子目录。'
+  if (invalidReason.value) return invalidReason.value
   if (!normalisedName.value) return `留空则在 ${path.value || '工作区根目录'} 下选择已有文件。`
   const exists = files.value.some(file => file.path === pendingPath.value)
-  return exists ? '该文件已存在，生成时会提示是否覆盖。' : `将写入 ${pendingPath.value}`
+  // 截断后的完整名字在 footer 的「目标文件：…」里已经显示了，这里不重复一遍，
+  // 否则一行提示会顶满整个弹窗宽度。
+  const cut = truncated.value ? `名字超过 ${MAX_NAME} 字，已按上限截断。` : ''
+  return exists ? `${cut}该文件已存在，生成时会提示是否覆盖。` : `${cut}将写入 ${pendingPath.value}`
 })
 
 function markLabel(mark) { return MARK_LABELS[mark] || mark }
@@ -314,7 +359,17 @@ function choose(target) {
 }
 
 function confirm() {
-  if (props.mode === 'file' && !pendingPath.value) return
+  if (props.mode === 'file') {
+    // 按钮在填了非法名时仍可点，所以校验挪到这里：点一下就知道哪儿不对，比灰着强。
+    if (invalidReason.value) {
+      ElMessage.warning(invalidReason.value)
+      return
+    }
+    if (!pendingPath.value) {
+      ElMessage.warning('请选择列表里的文件，或填写一个新的文件名')
+      return
+    }
+  }
   emit('select', {
     path: pendingPath.value,
     // dirs 是「当前列表所属目录」的子目录；dirsOf 让调用方判断它是否就是刚选中的目录。
@@ -368,6 +423,8 @@ function confirm() {
 
 .picker-new { display:flex; flex-direction:column; gap:6px; }
 .picker-hint { color:var(--muted); font-size:12px; line-height:1.5; }
+/* 非法文件名的说明要能被一眼看到：贴在输入框下面、用错误色，而不是和普通提示同色。 */
+.picker-hint.is-error { color:var(--danger); }
 
 .picker-footer { display:flex; align-items:center; justify-content:space-between; gap:16px; }
 .picker-target { min-width:0; color:var(--ink-2); font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

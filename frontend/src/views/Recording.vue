@@ -1137,10 +1137,36 @@
                 <!-- 调用卡：把这次调用的实参摊开。不同调用点通常只差这一两个值，
                      不显示的话用户得逐个点开才发现「这里传的还是 admin」。 -->
                 <div v-if="step.type === 'call'" class="call-args">
-                  <span v-for="arg in callArgs(step)" :key="arg.key" class="call-arg">
-                    <span class="call-arg-key">{{ arg.key }}</span>
-                    <span class="call-arg-value">{{ arg.value || '（空）' }}</span>
-                  </span>
+                  <template v-for="arg in callArgs(step)" :key="arg.key">
+                    <!-- 编辑态：就地变成输一件小事。改一个「（空）」不该占一整个弹窗。 -->
+                    <span v-if="isArgEditing(step, arg)" class="call-arg is-editing" @click.stop>
+                      <span class="call-arg-key">{{ arg.key }}</span>
+                      <el-input
+                        :ref="setArgInput"
+                        v-model="argEdit.value"
+                        size="small"
+                        class="call-arg-input"
+                        :maxlength="500"
+                        :placeholder="`${arg.key} 的值`"
+                        @keyup.enter="commitArgEdit"
+                        @keyup.esc="cancelArgEdit"
+                        @blur="commitArgEdit"
+                      />
+                    </span>
+                    <!-- 非编辑态：点一下就地改。悬停才给可点反馈，平时还是安静的标签。 -->
+                    <button
+                      v-else
+                      type="button"
+                      :class="['call-arg', { 'is-editable': canEdit && !actionEdit.open }]"
+                      :title="canEdit && !actionEdit.open
+                        ? `改「${arg.key}」这一次传的值`
+                        : '当前不能编辑参数'"
+                      @click.stop="startArgEdit(step, arg)"
+                    >
+                      <span class="call-arg-key">{{ arg.key }}</span>
+                      <span class="call-arg-value">{{ arg.value || '（空）' }}</span>
+                    </button>
+                  </template>
                   <span v-if="!callArgs(step).length" class="call-noarg">无参数</span>
                   <span v-if="callMissing(step)" class="call-missing" title="动作库里找不到这个动作，解封或删除它">动作已删除</span>
                 </div>
@@ -7156,6 +7182,60 @@ function callArgs(step) {
   return keys.map((key) => ({ key, value: (step.args || {})[key] }))
 }
 
+// ---- 实参就地编辑 ----
+// 调用卡上的参数以前只能点右侧那支铅笔、在弹窗里改。改一个「（空）」要开一层
+// 对话框、点保存、再等列表刷新，录制的节奏就断了。现在点 chip 直接变成输入框。
+const argEdit = reactive({ no: 0, key: '', value: '', committing: false })
+// 用函数式 ref 存，不用 `ref="argInputRef"`：这个输入框在 v-for 里，
+// 字符串 ref 会被 Vue 收集成数组，Array.prototype.focus 不存在，聚焦会直接抛错。
+let argInputEl = null
+function setArgInput(el) { argInputEl = el }
+
+function isArgEditing(step, arg) {
+  return argEdit.no === step.no && argEdit.key === arg.key
+}
+
+function startArgEdit(step, arg) {
+  if (actionEditBlocked()) return
+  if (!canEdit.value) return
+  // 已经在这一格上：再点一次就是聚焦，不要把刚敲的字清掉。
+  if (isArgEditing(step, arg)) return
+  argEdit.no = step.no
+  argEdit.key = arg.key
+  argEdit.value = arg.value == null ? '' : String(arg.value)
+  nextTick(() => argInputEl?.focus())
+}
+
+function cancelArgEdit() {
+  argEdit.no = 0
+  argEdit.key = ''
+  argEdit.value = ''
+}
+
+async function commitArgEdit() {
+  // blur 和 Enter 会连着来：Enter 提交后输入框已消失，第二次进来时 no 已经是 0。
+  const no = argEdit.no
+  const key = argEdit.key
+  if (!no || !key || argEdit.committing) return
+  const step = steps.value.find((item) => item.no === no)
+  if (!step) return cancelArgEdit()
+  const before = (step.args || {})[key]
+  const next = String(argEdit.value == null ? '' : argEdit.value)
+  if (next === String(before == null ? '' : before)) return cancelArgEdit()
+  argEdit.committing = true
+  try {
+    // 后端支持只传一个键（其余保持原样），不用把整份实参回传，免得覆盖别人刚改的值。
+    const { data } = await api.updateRecordingCallArgs(no, { [key]: next })
+    applySession(data)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    argEdit.committing = false
+    // 提交期间用户可能已经点开了另一格：只清掉自己这一格的编辑态。
+    if (argEdit.no === no && argEdit.key === key) cancelArgEdit()
+  }
+}
+
 async function insertAction(action) {
   if (actionEditBlocked()) return
   try {
@@ -12746,6 +12826,14 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .kind-action { background:var(--call-soft); color:var(--call); }
 .call-args { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:6px; }
 .call-arg { display:inline-flex; align-items:center; gap:4px; max-width:100%; padding:1px 7px; border-radius:5px; background:var(--call-soft); font-size:11.5px; line-height:1.7; }
+/* chip 是 button：去掉原生边框/底色，只保留上面那套外观。 */
+button.call-arg { border:0; font-family:inherit; text-align:left; color:inherit; }
+.call-arg.is-editable { cursor:text; }
+.call-arg.is-editable:hover { box-shadow:inset 0 0 0 1px var(--call); }
+/* 编辑态不要那层内边距：输入框自己带，chip 再撑一圈会显得比行高还高。 */
+.call-arg.is-editing { padding:0; background:transparent; }
+.call-arg-input { width:170px; }
+.call-arg-input :deep(.el-input__wrapper) { min-height:22px; padding:0 6px; }
 .call-arg-key { color:var(--call); font-weight:600; }
 .call-arg-value { color:var(--ink-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:190px; }
 
