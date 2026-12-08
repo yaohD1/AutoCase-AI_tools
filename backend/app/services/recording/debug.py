@@ -67,6 +67,8 @@ INTENT_LABELS = {
     'enabled': '元素可用',
     'url_contains': '地址包含',
     'page_text_contains': '页面包含文字',
+    'page_text_not_contains': '页面不含文字',
+    'absent': '元素不存在',
     'page_ready': '页面加载完成',
     'sleep': '固定等待',
 }

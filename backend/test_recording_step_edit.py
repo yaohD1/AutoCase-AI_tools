@@ -150,7 +150,7 @@ class DownloadEditTest(_Base):
                                            'parse': 'xlsx', 'min_rows': 3, 'timeout': 60}})
         self.assertEqual(session._steps[0]['expect'], {
             'name': '导出_*.xlsx', 'min_bytes': 2048, 'parse': 'xlsx',
-            'min_rows': 3, 'min_rows_var': '', 'timeout': 60})
+            'min_rows': 3, 'min_rows_var': '', 'header_rows': 0, 'timeout': 60})
 
     def test_bad_parse_falls_back_and_numbers_are_clamped(self):
         session = self.session([self._step()])
@@ -323,12 +323,35 @@ class ClickEditTest(_Base):
 
 
 class UnsupportedTypeTest(_Base):
-    def test_simple_value_step_does_not_accept_target_alias(self):
-        """换元素对点击 / 四类手工步骤和断言开放；输入（fill）仍要重录那一步。"""
+    def test_fill_accepts_target_alias(self):
+        """输入框拾错了、或这步定位失效，要能就地换元素——不必重录整段。
+
+        真实场景：录制时把「请输入下挂设备名称」当成了目标，复核后每个候选都是 0 个，
+        界面只能改值、没地方换定位，只能删掉重录。
+        """
+        step = ir.make_step('fill', no=1, target=_target('用户名', tag='input'), value='a')
+        session = self.session([step], picks=[
+            {'seq': 1, 'target': _target('密码', mark='new', tag='input'),
+             '_frame': None, 'page_index': 0}])
+        session.update_step(1, {'target_alias': '密码', 'value': 'b'})
+        self.assertEqual(session._steps[0]['value'], 'b')
+        self.assertEqual(session._steps[0]['target']['alias'], '密码')
+
+    def test_fill_target_only_does_not_require_value(self):
+        """只想换输入框时，不该被「值必须是字符串」拦住。"""
+        step = ir.make_step('fill', no=1, target=_target('用户名', tag='input'), value='留着')
+        session = self.session([step], picks=[
+            {'seq': 1, 'target': _target('密码', mark='new', tag='input'),
+             '_frame': None, 'page_index': 0}])
+        session.update_step(1, {'target_alias': '密码'})
+        self.assertEqual(session._steps[0]['value'], '留着')
+        self.assertEqual(session._steps[0]['target']['alias'], '密码')
+
+    def test_fill_still_rejects_unknown_keys(self):
         step = ir.make_step('fill', no=1, target=_target('用户名', tag='input'), value='a')
         session = self.session([step])
         with self.assertRaises(RecordingError):
-            session.update_step(1, {'target_alias': '用户名'})
+            session.update_step(1, {'label': '用户名'})
 
     def test_assert_rejects_target_alias_key(self):
         """断言换元素走的是 intent.target，不是 target_alias：两个入口并存会打架。"""

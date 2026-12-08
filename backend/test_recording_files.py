@@ -430,7 +430,7 @@ class SessionGuardTest(unittest.TestCase):
         self._run('_add_download', {
             'target': '选择文件',
             'expect': {'name': '  *.xlsx  ', 'min_bytes': -5, 'parse': 'PDF', 'min_rows': 99999999,
-                       'timeout': 9999},
+                       'header_rows': 999, 'timeout': 9999},
         })
         expect = self.session._steps[0]['expect']
         self.assertEqual(expect['name'], '*.xlsx')
@@ -438,6 +438,7 @@ class SessionGuardTest(unittest.TestCase):
         # 认不出来的校验方式退回 none，不能因为一个字段让整步插不进去。
         self.assertEqual(expect['parse'], 'none')
         self.assertEqual(expect['min_rows'], 1000000)
+        self.assertEqual(expect['header_rows'], 50)
         self.assertEqual(expect['timeout'], 180)
 
     def test_download_accepts_min_rows_var(self):
@@ -490,6 +491,16 @@ class MinRowsVariableTest(unittest.TestCase):
 
     def test_negative_clamps_to_zero(self):
         self.assertEqual(replay.min_rows_of({'min_rows_var': 'total'}, {'total': -5}), 0)
+
+    def test_header_rows_are_added_to_the_variable(self):
+        # 页面「共 41 条」+ 1 行表头 = 文件应有 42 行。
+        # 不加表头的话，少导一条（40 条 + 表头 = 41 行）照样能过 `≥ 41`。
+        self.assertEqual(
+            replay.min_rows_of({'min_rows_var': 'total', 'header_rows': 1}, {'total': '41'}), 42)
+
+    def test_header_rows_ignored_for_fixed_number(self):
+        # 固定数字模式填的就是文件行数，再补表头会把用户的意图翻倍。
+        self.assertEqual(replay.min_rows_of({'min_rows': 2, 'header_rows': 1}, {}), 2)
 
 
 if __name__ == '__main__':

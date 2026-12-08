@@ -609,6 +609,10 @@ batchDeleteTestcases(ids) {
   saveRecordingDraft(payload) {
     return api.post('/automation/recording/drafts', payload)
   },
+  // 停止录制 / 去生成之前查一次「跟上一次存档比有没有改动」。只读，不落库。
+  checkRecordingDraft(payload) {
+    return api.post('/automation/recording/draft-state', payload)
+  },
   listRecordingDrafts() {
     return api.get('/automation/recording/drafts')
   },

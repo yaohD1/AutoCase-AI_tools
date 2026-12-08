@@ -548,7 +548,8 @@ def _diagnose_assert(page, card, step, framework, text):
     same = _same_as_primary(counted, primary)
 
     if intent.get('type') in ('text_contains', 'text_equals', 'value_equals',
-                              'page_text_contains', 'url_contains'):
+                              'page_text_contains', 'page_text_not_contains', 'absent',
+                              'url_contains'):
         # 内容类断言失败永远是「改脚本会把问题盖住」：要么产品真的变了，要么这是个 bug。
         return _blocked(card, 'assertion',
                         '页面内容与录制时不一致；改断言会把本次变化当作预期',

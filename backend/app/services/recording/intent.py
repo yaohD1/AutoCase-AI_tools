@@ -11,10 +11,11 @@ from app.services.recording.ir import (CAPTURE_MODES, CELL_MATCHES, CONDITION_IN
                                        PAGE_READY, POLL_INTENT_TYPES, READY_STATES,
                                        ROW_SCOPES, check_var_name)
 
-# 需要目标元素的意图。url_contains / page_text_contains 不需要目标。sleep 只需要秒数。
-NEEDS_TARGET = {'visible', 'hidden', 'text_contains', 'text_equals', 'value_equals', 'enabled',
+# 需要目标元素的意图。url_contains / page_text_contains / page_text_not_contains 不需要目标。
+NEEDS_TARGET = {'visible', 'hidden', 'absent', 'text_contains', 'text_equals', 'value_equals', 'enabled',
                 'wait_visible', 'wait_hidden'}
-NEEDS_VALUE = {'text_contains', 'text_equals', 'value_equals', 'url_contains', 'page_text_contains'}
+NEEDS_VALUE = {'text_contains', 'text_equals', 'value_equals', 'url_contains', 'page_text_contains',
+               'page_text_not_contains'}
 MAX_SLEEP_SECONDS = 60
 # 轮询等待的上限。设备重启这类场景常见 300~600 秒，留到 1 小时。
 MAX_WAIT_SECONDS = 3600
@@ -34,6 +35,8 @@ TYPE_HINTS = {
     'enabled': '某个元素可用、未被禁用（需要 target）',
     'url_contains': '当前地址包含 value（不需要 target）',
     'page_text_contains': '整个页面的文字里包含 value（不需要 target）',
+    'page_text_not_contains': '整个页面的文字里不包含 value（不需要 target；查询后验证数据消失用它）',
+    'absent': '页面上找不到某个元素（需要 target；比整页文字准，不受筛选条件回显干扰）',
     'wait_visible': '（已废弃，用 visible + timeout 代替）',
     'wait_hidden': '（已废弃，用 hidden + timeout 代替）',
     'sleep': '固定等待 seconds 秒',
@@ -69,10 +72,13 @@ def build_prompt(text, aliases):
         '可用的 type 只有：' + ', '.join(CONDITION_INTENT_TYPES) + '\n'
         '各类型的含义：\n%s\n'
         '字段：type（必填）、target（已录元素别名，只能从下面的别名里选；不需要 target 的类型必须省略或写 null）、'
-        'value（文字或值，text_contains / text_equals / value_equals / url_contains / page_text_contains 必填）、'
+        'value（文字或值，text_contains / text_equals / value_equals / url_contains / page_text_contains / '
+        'page_text_not_contains 必填）、'
         'seconds（仅 sleep 使用，0 到 %d 之间的数字）。\n'
         '%s\n'
         '描述里说的是「页面上出现/包含某段文字」而不是某个具体元素时，用 page_text_contains，不要硬选一个别名。\n'
+        '描述里说「不包含 / 不出现 / 找不到 / 消失了」时：说的是整页某段文字用 page_text_not_contains，'
+        '指的是某个具体元素用 absent，都不要用 hidden（hidden 只表示「元素在但看不见」）。\n'
         '已录元素别名：\n%s\n'
         '描述：%s\n' % (type_lines, MAX_SLEEP_SECONDS, POLL_FIELD_HINT, alias_lines, text)
     )

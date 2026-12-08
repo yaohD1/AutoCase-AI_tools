@@ -20,7 +20,12 @@ JS_VISIBLE_TEXT = (
     "el => (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') "
     "? (el.value || '') : (el.innerText || el.textContent || '')"
 )
-JS_BODY_TEXT = "() => (document.body ? (document.body.innerText || '') : '')"
+# 整页文字的口径要跟「真正执行时」一致，否则录制时说成立、跑起来失败：
+#   Robot 的 Wait Until Page (Does Not) Contain 用 XPath `//*[contains(., text)]`，
+#   Playwright 的 toContainText 用元素 textContent —— 两者都包含被隐藏的文本。
+# 所以这里也用 textContent，不再用 innerText（innerText 只算可见文本，会比执行侧宽松，
+# 尤其「数据还在 DOM 里但被隐藏」时会出现「验证通过、回放不通过」）。
+JS_BODY_TEXT = "() => (document.body ? (document.body.textContent || '') : '')"
 # 读「提取变量」的元素时用这一条，和回放的 element_value 逐字对应：输入类控件读
 # value，其余读可见文本。两值比较里的数字是拿这条读出来的，口径差一点就对不上。
 JS_ELEMENT_VALUE = (
@@ -107,6 +112,11 @@ def _check(frame, target, intent):
             text = _norm(frame.evaluate(JS_BODY_TEXT))
             return _result(kind, value in text, text, expected=value,
                            detail=None if value in text else '当前页面文字里没有这段内容')
+        if kind == 'page_text_not_contains':
+            text = _norm(frame.evaluate(JS_BODY_TEXT))
+            has = value in text
+            return _result(kind, not has, text, expected=value,
+                           detail='当前页面文字里还有这段内容' if has else None)
         if kind == 'url_contains':
             url = frame.url or ''
             return _result(kind, value in url, url, expected=value)
@@ -123,6 +133,10 @@ def _check(frame, target, intent):
         locator, chosen = _locator(frame, target)
         total = locator.count()
         if total == 0:
+            # absent 的成立条件就是「找不到」：不能沿用其余类型的「匹配不到 = 不成立」，
+            # 否则这个断言在录制时永远验证不通过、回放时却通过，两边口径对不上。
+            if kind == 'absent':
+                return _result(kind, True, '不存在', expected=value, chosen=chosen, matches=0)
             return _result(kind, False, None, expected=value, chosen=chosen, matches=0,
                            detail='当前页面上匹配不到这个元素')
         return _check_with_locator(kind, value, locator, chosen)
@@ -133,6 +147,9 @@ def _check(frame, target, intent):
 
 
 def _check_with_locator(kind, value, locator, chosen):
+    if kind == 'absent':
+        # 走到这里说明 count > 0：元素还在页面上，断言不成立。
+        return _result(kind, False, '存在', chosen=chosen, detail='这个元素还在页面上')
     if kind in ('visible', 'wait_visible'):
         visible = locator.is_visible()
         return _result(kind, visible, '可见' if visible else '不可见', chosen=chosen)

@@ -103,6 +103,16 @@ def _assert_line(step):
     if kind == 'page_text_contains':
         return ['  await expect(page.locator(%s)).toContainText(%s%s)'
                 % (js('body'), js(value), opts)]
+    if kind == 'page_text_not_contains':
+        return ['  await expect(page.locator(%s)).not.toContainText(%s%s)'
+                % (js('body'), js(value), opts)]
+    if kind == 'absent':
+        # 元素不存在：toHaveCount(0) 会轮询到匹配数归零，比 not.toBeVisible 明确
+        # （后者对「从未出现过」和「存在但隐藏」一视同仁）。
+        expr = locator_expr(step.get('target'))
+        if not expr:
+            return ['  // 无法投影的断言（没有可用定位）：absent']
+        return ['  await expect(%s).toHaveCount(0%s)' % (expr, opts)]
     if kind == 'sleep':
         return ['  await page.waitForTimeout(%d)' % int(float(intent.get('seconds') or 0) * 1000)]
 

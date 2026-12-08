@@ -22,7 +22,14 @@ DOWNLOAD_PARSERS = ('none', 'xlsx', 'csv')
 # 断言 / 等待的意图类型，固定 schema。代码片段由生成 agent 按框架写。
 INTENT_TYPES = (
     'visible', 'hidden', 'text_contains', 'text_equals', 'value_equals', 'enabled',
-    'url_contains', 'page_text_contains', 'wait_visible', 'wait_hidden', 'sleep',
+    'url_contains', 'page_text_contains',
+    # 「不在了」这一方向。查询/筛选之后验证数据消失，正着断言没法表达：
+    # page_text_contains 只能证明「有」，而 hidden 名义上也管不存在，落地时
+    # （录制校验 / 生成语句）却要求元素先存在，所以单独给两个类型。
+    #   page_text_not_contains：整页可见文字里不含某段文字，不用拾取元素；
+    #   absent：某个元素在页面上找不到，比文字准（不受查询条件回显干扰）。
+    'page_text_not_contains', 'absent',
+    'wait_visible', 'wait_hidden', 'sleep',
     # 表格行断言：同一行里多列同时成立。目标不是单个元素，条件也不止一条，
     # 所以单独一个类型，**只由面板直接给**——自然语言解析看不到页面结构，
     # 让它产出这个类型只会编出不存在的表头（见 MANUAL_INTENT_TYPES）。
@@ -225,8 +232,9 @@ def make_step(step_type, no, target=None, value=None, label=None, url=None, page
     selector 空表示按常见图片命名猜一遍（猜不到会报错让人拾取，不静默跳过）。
     upload 的 file 是 {'path', 'name', 'size', 'sha256', 'selector'}：path 是工作区相对路径，
     selector 是从拾取到的按钮出发找到的 input[type=file] 的 CSS 路径（回放优先用它）。
-    download 的 expect 是 {'name', 'min_bytes', 'parse', 'min_rows', 'min_rows_var', 'timeout'}，
-    留空表示有文件即可。min_rows_var 非空时行数取自变量，min_rows 那个固定数字作废。
+    download 的 expect 是 {'name', 'min_bytes', 'parse', 'min_rows', 'min_rows_var', 'header_rows', 'timeout'}，
+    留空表示有文件即可。min_rows_var 非空时行数取自变量，min_rows 那个固定数字作废；
+    header_rows 是文件里的表头行数（变量取的是页面「共 N 条」，不含表头），回放时加在变量值上。
     """
     if step_type not in STEP_TYPES:
         raise ValueError('unknown step type: %s' % step_type)

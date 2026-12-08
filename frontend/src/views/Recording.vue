@@ -224,6 +224,7 @@
       append-to-body
       class="dlg save-draft-dialog"
       :close-on-click-modal="false"
+      @closed="onSaveDialogClosed"
     >
       <template #header>
         <div class="sd-head">
@@ -1017,17 +1018,9 @@
                 : ''"
             >{{ actionEdit.open ? index + 1 : step.no }}</div>
             <div class="step-body">
-              <!-- 就地编辑：只改值，不动定位 -->
+              <!-- 就地编辑：只改值，不动定位（输入步骤走完整表单，见 FORM_EDIT_TYPES） -->
               <div v-if="editing && editing.no === step.no" class="step-editor">
-                <el-input
-                  v-if="step.type === 'fill'"
-                  v-model="editing.value"
-                  size="small"
-                  placeholder="输入值"
-                  @keyup.enter="saveEdit"
-                  @keyup.esc="cancelEdit"
-                />
-                <template v-else-if="step.type === 'select'">
+                <template v-if="step.type === 'select'">
                   <el-input v-model="editing.value" size="small" placeholder="选项值（value）" @keyup.enter="saveEdit" />
                   <el-input v-model="editing.label" size="small" placeholder="选项文本（可选）" @keyup.enter="saveEdit" />
                 </template>
@@ -1157,14 +1150,17 @@
                     <button
                       v-else
                       type="button"
-                      :class="['call-arg', { 'is-editable': canEdit && !actionEdit.open }]"
-                      :title="canEdit && !actionEdit.open
-                        ? `改「${arg.key}」这一次传的值`
+                      :class="['call-arg', {
+                        'is-editable': canEdit,
+                        'is-missing': !arg.value
+                      }]"
+                      :title="canEdit
+                        ? (arg.value ? `改「${arg.key}」这一次传的值` : `「${arg.key}」还没填，点一下填写`)
                         : '当前不能编辑参数'"
                       @click.stop="startArgEdit(step, arg)"
                     >
                       <span class="call-arg-key">{{ arg.key }}</span>
-                      <span class="call-arg-value">{{ arg.value || '（空）' }}</span>
+                      <span class="call-arg-value">{{ arg.value || '未填' }}</span>
                     </button>
                   </template>
                   <span v-if="!callArgs(step).length" class="call-noarg">无参数</span>
@@ -1549,7 +1545,8 @@
                 :icon="EditPen"
                 :disabled="!canEdit"
                 :title="FORM_EDIT_TYPES.has(step.type)
-                  ? '编辑这一步的配置（参数 / 元素 / 文件）'
+                  ? (step.type === 'fill' ? '改目标和输入内容（换输入框就重新拾取）'
+                    : '编辑这一步的配置（参数 / 元素 / 文件）')
                   : (step.type === 'click' ? '改定位 / 执行前等待' : '编辑这一步的值')"
                 @click="startEdit(step)"
               />
@@ -2104,6 +2101,20 @@
               </el-select>
               <span class="poll-unit">行</span>
             </div>
+            <!-- 页面上的「共 N 条」是数据条数，导出文件里还有一行表头。不把表头补上，
+                 「至少 N 行」会被表头凑数：少导一条数据（N-1 条 + 表头）照样通过。 -->
+            <div v-if="draft.downloadParse !== 'none' && draft.downloadRowsUseVar" class="poll-row">
+              <span class="poll-label">表头</span>
+              <el-input-number
+                v-model="draft.downloadHeaderRows"
+                :min="0"
+                :max="10"
+                controls-position="right"
+                size="small"
+                style="width: 100px"
+              />
+              <span class="poll-unit">行（加在变量值上）</span>
+            </div>
             <div
               v-if="draft.downloadParse !== 'none' && draft.downloadRowsUseVar && !captureVars.length"
               class="field-hint is-warn"
@@ -2262,7 +2273,7 @@
             </div>
             <div v-if="showTargetPicker && !draft.target && !canInspect" class="field-hint is-warn">
               浏览器已关闭，拾不到元素了。要加带元素的断言，得重新开始一次录制；
-              不需要元素的可以先加：地址包含、整页文字、两值比较。
+              不需要元素的可以先加：地址包含、整页文字（含/不含）、两值比较。
             </div>
             <!-- 值跟上面那行同一套列：目标行的标签列已经占掉 68px，
                  值输入框如果还是通栏，两行的左缘就会差一截。 -->
@@ -2634,7 +2645,7 @@
                          :title="canPlan ? '停止录制并关闭面板，回 AutoCase 主窗口点「生成任务书」' : (generating ? '正在生成，请等主窗口完成' : (generateBlockReason || '暂不可生成'))"
                          @click="goGenerateInConfig">去生成任务书</el-button>
               <el-button v-else size="small" type="primary" :loading="generating"
-                         :disabled="!canPlan" @click="runPlan(false)">生成任务书</el-button>
+                         :disabled="!canPlan" @click="startPlan">生成任务书</el-button>
             </span>
           </template>
           <template v-else>
@@ -2919,7 +2930,7 @@
           class="generate-btn"
           type="primary"
           :disabled="!canPlan"
-          @click="runPlan(false)"
+          @click="startPlan"
         >
           生成任务书
         </el-button>
@@ -3674,7 +3685,8 @@
         <div class="gd-body">
           <div class="gd-section"><span>{{ actionStepEdit.title }}</span></div>
           <div v-if="!actionStepEdit.fields.length" class="gd-empty">这一步没有可在这里改的参数。</div>
-          <div v-for="field in actionStepEdit.fields" :key="field.key" class="gd-field">
+          <div v-for="field in actionStepEdit.fields" :key="field.key"
+               :class="['gd-field', { 'has-hint': actionStepEdit.hints[field.key] || field.hint }]">
             <span class="gd-label">{{ field.label }}</span>
             <el-switch v-if="field.kind === 'switch'" v-model="actionStepEdit.values[field.key]" size="small" />
             <el-select
@@ -3803,7 +3815,9 @@ const FRAMEWORKS = [
   { value: 'robot-selenium', label: 'Robot Framework（SeleniumLibrary）', short: 'Robot Framework' },
   { value: 'playwright-ts', label: 'Playwright TypeScript', short: 'Playwright TS' }
 ]
-const ASSERT_TYPES = ['visible', 'hidden', 'text_contains', 'text_equals', 'value_equals', 'enabled', 'url_contains', 'page_text_contains', 'row_match', 'values_match']
+// 「不在了」用两个类型表达，不要用 hidden：查询后验证数据消失时，文字版不用拾取、
+// 元素版更准（不受筛选条件回显干扰），而 hidden 要求元素先存在。
+const ASSERT_TYPES = ['visible', 'hidden', 'absent', 'text_contains', 'text_equals', 'value_equals', 'enabled', 'url_contains', 'page_text_contains', 'page_text_not_contains', 'row_match', 'values_match']
 // 行范围：任意一行（默认，抗插队/分页）、只认首行（最新一条）、自定义第几行。
 // custom 用在「表里就固定这几条、我认第 2 行」的场景：any 会放宽到全表，first 又对不上。
 const ROW_SCOPES = [
@@ -3814,16 +3828,18 @@ const ROW_SCOPES = [
 // 合并前的老类型 wait_visible / wait_hidden 只会从历史数据里读到，不再出现在下拉里，
 // 落到表单时由 LEGACY_WAIT 拆成 visible / hidden + 「允许等待」。
 const SLEEP_TYPES = ['sleep']
-const NEEDS_TARGET = new Set(['visible', 'hidden', 'text_contains', 'text_equals', 'value_equals', 'enabled', 'wait_visible', 'wait_hidden', 'values_match'])
-const NEEDS_VALUE = new Set(['text_contains', 'text_equals', 'value_equals', 'url_contains', 'page_text_contains'])
+const NEEDS_TARGET = new Set(['visible', 'hidden', 'absent', 'text_contains', 'text_equals', 'value_equals', 'enabled', 'wait_visible', 'wait_hidden', 'values_match'])
+const NEEDS_VALUE = new Set(['text_contains', 'text_equals', 'value_equals', 'url_contains', 'page_text_contains', 'page_text_not_contains'])
 // 「是不是等待」不再看类型，而是看有没有给最长等待：给了就等到成立，没给就是立即判定。
 const MAX_WAIT_SECONDS = 3600
 const MAX_POLL_INTERVAL = 300
 const MAX_SLEEP_SECONDS = 60
 const INTENT_LABELS = {
-  visible: '元素可见', hidden: '元素隐藏', text_contains: '文字包含', text_equals: '文字等于',
+  visible: '元素可见', hidden: '元素隐藏', absent: '元素不存在',
+  text_contains: '文字包含', text_equals: '文字等于',
   value_equals: '值等于', enabled: '元素可用', url_contains: '地址包含',
-  page_text_contains: '页面包含文字', wait_visible: '等待出现', wait_hidden: '等待消失', sleep: '固定等待',
+  page_text_contains: '页面包含文字', page_text_not_contains: '页面不含文字',
+  wait_visible: '等待出现', wait_hidden: '等待消失', sleep: '固定等待',
   page_ready: '等待加载', row_match: '表格行包含', values_match: '两值比较'
 }
 // 「等待加载」的三档，与后端 ir.READY_STATES 一一对应。默认 load：
@@ -3856,12 +3872,14 @@ const PW_ORDER = ['testid', 'role', 'row_scoped', 'label', 'placeholder', 'role_
 // rf_row_scoped 排在 rf_xpath 之后：它本身是用文本 xpath 组出来的，
 // 只有「文本在页面上不唯一」时才比裸文本强，不能压过一条本来就唯一的语义定位。
 // rf_id_loose 是「带数字、分不清是业务键还是自增序号」的 id，让位给 testid / 干净 id /
-// name / aria / label，但排在文本 xpath 之前——id 是元素身份，比文本匹配更接近元素本身。
+// name / aria / label，也让位给 placeholder / 文本 xpath —— 后者是用户看得见、改版会跟着改的，
+// 而 input-v-673 这类序号每次渲染都变，排在前面就会静默失效（弹窗一重开 id 就不存在了）。
+// 要按 id 走，用户在「定位详情」里手选即可。
 // rf_class_part 是 class 里剥掉构建哈希的名字（_itemMenu_）：比文本弱，但比 css 结构路径强。
 // rf_num_wild 是「文本里的数字换成通配」的版本（916终端总数 → 只认终端总数），
 // 比原样文本耐得住数据更新，但不如 class 名字直接，所以让 class 先出。
-const RF_ORDER = ['rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_id_loose',
-  'rf_xpath', 'rf_text_leaf', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild', 'rf_css']
+const RF_ORDER = ['rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_xpath',
+  'rf_text_leaf', 'rf_id_loose', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild', 'rf_css']
 const FRAGILE_KINDS = ['css', 'rf_css']
 // 文本里写着会变的数字（916终端总数），排序时沉到结构化候选之后。
 // 和后端 locators.prefer_key 是同一套规则，两边差一条就会「弹窗说用 A、脚本写 B」。
@@ -4123,6 +4141,9 @@ async function applyLoadedDraft() {
 }
 
 const session = ref(null)
+// 上一次从会话里补进 config.title 的那个名字。只用来判断「标题还是我补的那个、没被用户改过」，
+// 不是给界面展示的——补进来的名字被改过之后，后续轮询就不许再覆盖它。
+let draftTitleSynced = ''
 const starting = ref(false)
 const stopping = ref(false)
 // 已经有步骤时点「开始」：先问一句保留还是覆盖，别默默清空。
@@ -5212,6 +5233,13 @@ function applySession(data) {
   // 新步骤落地的那一轮就检查定位：录得快时，等回到列表再点准星，页面早不是当时的样子了。
   const fresh = freshSteps(data.steps)
   session.value = data
+  // 存档名随会话回来：config 是每个窗口各自的一份，保存发生在别的窗口（面板）时这里拿不到，
+  // 只能靠快照里的 draft_title 补。只在「本窗口还没名字」或「上次补进来的那个名字没被改过」
+  // 时才写——用户自己改过的标题不能被下一轮轮询覆盖。
+  if (data.draft_title && (!config.title || config.title === draftTitleSynced)) {
+    config.title = data.draft_title
+    draftTitleSynced = data.draft_title
+  }
   // 回放失败：把失败那一步所在的段展开。段默认是收起的（见上面的设置），
   // 不展开的话用户只看到一条红条，真正要看的那一步还藏在折叠里。
   // 只在新出现一个失败编号时做一次，否则用户手动收起后会被反复撑开。
@@ -6348,13 +6376,154 @@ const draftTip = computed(() => {
   return `更新${name}${count ? ` · ${count} 步` : ''}${when ? ` · ${when}` : ''}`
 })
 
+// ---- 未保存检测：停止录制 / 去生成任务书之前先问一句 -------------------------
+// 步骤只活在当前会话里：没存成存档，停完关窗、或者开始下一次录制就找不回来了。
+// 后端比的是「语义指纹」（剔掉复核会变的 count / status 那一类字段），这里只负责
+// 问一句、存一次。存档本身仍是一次快照，浏览器和录制状态都不动。
+let draftWaiter = null
+// 用户点过「不保存，继续」的那一版内容：停止之后马上又点「生成任务书」时，
+// 内容没变就不再问第二遍；真改了内容才会重新问。存过一次就清空。
+let draftSkipped = ''
+let draftChecking = false
+
+function draftConfig() {
+  return {
+    title: (config.title || '').trim(),
+    workspace: (config.workspace || '').trim(),
+    framework: config.framework,
+    target_path: (config.targetPath || '').trim(),
+    model: config.model,
+    python: (config.python || '').trim()
+  }
+}
+
+function draftChangeText(info) {
+  if (info.never_saved) {
+    return '这次录制还没有存档，停止后这些步骤只在本次有效（关窗或重新开录就找不回来了）。'
+  }
+  const when = info.saved_at ? `上次存档 ${draftTime(info.saved_at)}` : '上次存档之后'
+  const bits = []
+  if (info.saved_steps !== info.current_steps) {
+    bits.push(`步骤从 ${info.saved_steps} 变成 ${info.current_steps}`)
+  }
+  if (info.changed && info.changed.length) bits.push(info.changed.join('、'))
+  return `${when}又有改动：${bits.join('；') || '内容变了'}。`
+}
+
+// 三选一：保存并继续 / 不保存继续 / 取消（右上叉或 Esc）。
+// 用 distinguishCancelAndClose 才分得清「按钮取消」和「关掉弹窗」——
+// 前者是「不保存，继续」，后者是「算了，别停」。
+async function askUnsavedDraft(info) {
+  const message = [
+    draftChangeText(info),
+    '现在存一下？停止之后浏览器会关，没存的部分就只剩内存里那一份。'
+  ].join('\n')
+  try {
+    await ElMessageBox.confirm(message, '还有改动没保存', {
+      confirmButtonText: '保存并继续',
+      cancelButtonText: '不保存，继续',
+      distinguishCancelAndClose: true,
+      closeOnClickModal: false,
+      type: 'warning',
+      customClass: 'unsaved-draft-box'
+    })
+    return 'save'
+  } catch (action) {
+    return action === 'cancel' ? 'skip' : 'cancel'
+  }
+}
+
+async function persistDraft(name) {
+  savingDraft.value = true
+  try {
+    const { data } = await api.saveRecordingDraft({ ...draftConfig(), title: name })
+    draftSaved.value = data.draft
+    // 录制名称和用例名称是同一个字段：保存后回填，生成时用的就是它。
+    config.title = name
+    if (session.value) session.value = { ...session.value, draft_id: data.draft.id }
+    draftSkipped = ''
+    ElMessage.success(`已存档「${name}」· ${data.draft.step_count} 步`)
+    return true
+  } catch (error) {
+    // 存不下来就别继续：继续下去这些改动就真丢了。
+    ElMessage.error('存档失败，已停在原地：' + errorText(error))
+    return false
+  } finally {
+    savingDraft.value = false
+  }
+}
+
+// 没名字时借现有命名弹窗：存档必须有名字（列表里唯一的辨认依据），
+// 存完由 commitSaveDraft 回调 resolve，接着做原来的动作。
+function openSaveDraftAndWait() {
+  if (actionEditBlocked()) return Promise.resolve(false)
+  if (savingDraft.value || !steps.value.length) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    draftWaiter = resolve
+    openSaveDraft()
+  })
+}
+
+function finishDraftWaiter(ok) {
+  const resolve = draftWaiter
+  draftWaiter = null
+  if (resolve) resolve(ok)
+}
+
+function onSaveDialogClosed() {
+  finishDraftWaiter(false)
+}
+
+async function saveDraftInline(info) {
+  const name = (config.title || '').trim() || String((info && info.title) || '').trim()
+  if (!name) return openSaveDraftAndWait()
+  if (!config.title) config.title = name
+  return persistDraft(name)
+}
+
+// 任何「会丢步骤」的收尾都先过这里。返回 false 表示用户选择取消，调用方必须停手。
+async function ensureDraftSaved() {
+  // 一步没录就没什么可丢的；否则每次点停止都弹一次，反而让人学会闭眼确认。
+  if (!steps.value.length) return true
+  // 连点两个出口时别叠出两个确认框：后一个直接当作取消。
+  if (draftChecking) return false
+  draftChecking = true
+  let info
+  try {
+    const { data } = await api.checkRecordingDraft(draftConfig())
+    info = data
+  } catch (error) {
+    // 状态查不出来不该拦着收尾：说一声放行，别让人卡在一个网络错误上。
+    ElMessage.warning('没能确认存档状态：' + errorText(error))
+    return true
+  } finally {
+    draftChecking = false
+  }
+  if (!info || !info.dirty) return true
+  // 同一版内容刚被「不保存，继续」过一次：别追着再问。
+  if (info.digest && info.digest === draftSkipped) return true
+  const action = await askUnsavedDraft(info)
+  if (action === 'cancel') return false
+  if (action === 'skip') {
+    draftSkipped = info.digest || ''
+    return true
+  }
+  return saveDraftInline(info)
+}
+
+async function startPlan() {
+  if (!(await ensureDraftSaved())) return
+  runPlan(false)
+}
+
 function openSaveDraft() {
   if (actionEditBlocked()) return
   if (savingDraft.value || !steps.value.length) return
   saveDialog.value = {
     open: true,
     // 默认带出用例名称：两者本来就是同一个名字，用户只改需要改的部分。
-    name: (config.title || '').trim(),
+    // 默认带出名字：本窗口的用例名称 → 会话记着的存档名（面板保存过、这里是另一个窗口）。
+    name: (config.title || '').trim() || ((session.value && session.value.draft_title) || ''),
     steps: steps.value.length,
     host: hostOf(session.value && session.value.base_url ? session.value.base_url : config.baseUrl),
     updating: !!(session.value && session.value.draft_id)
@@ -6389,19 +6558,15 @@ async function commitSaveDraft() {
   }
   savingDraft.value = true
   try {
-    const { data } = await api.saveRecordingDraft({
-      title: name,
-      workspace: config.workspace.trim(),
-      framework: config.framework,
-      target_path: config.targetPath.trim(),
-      model: config.model,
-      python: (config.python || '').trim()
-    })
+    const { data } = await api.saveRecordingDraft({ ...draftConfig(), title: name })
     draftSaved.value = data.draft
     // 录制名称和用例名称是同一个字段：保存后回填，生成时用的就是它。
     config.title = name
     if (session.value) session.value = { ...session.value, draft_id: data.draft.id }
     saveDialog.value = { ...saveDialog.value, open: false }
+    // 从「保存并继续」进来的：存完接着做原来的事（停止 / 去生成）。
+    finishDraftWaiter(true)
+    draftSkipped = ''
     ElMessage.success(`已存档「${name}」· ${data.draft.step_count} 步 · 在「记录 → 录制记录」里查看`)
   } catch (error) {
     ElMessage.error(errorText(error))
@@ -6438,8 +6603,10 @@ function stopConfirmText() {
   }
 }
 
-function stopRecording() {
+async function stopRecording() {
   if (stopping.value || stopDialog.visible) return
+  // 停止是不可逆的收尾：先确认存档，别让人点完才发现步骤只在内存里。
+  if (!(await ensureDraftSaved())) return
   // 回放中还开着浏览器，直接停录制会和回放抢同一个页面（后端那条 stop 也会先收掉回放，
   // 这里先发一次让 UI 立刻有反应，不用等确认弹窗走完）。
   if (replayRunning.value) stopReplay()
@@ -6456,8 +6623,10 @@ function stopRecording() {
 // 面板里的「去生成任务书」：任务书正文要铺开读，面板这扇窄窗口放不下，所以这里
 // 先按停止的方式把录制收掉（面板与录制浏览器一起关），人回到 AutoCase 主配置页
 // 再点「生成任务书」。多一次点击，换来的是不会在关窗时把正在跑的规划一起打断。
-function goGenerateInConfig() {
+async function goGenerateInConfig() {
   if (stopping.value || stopDialog.visible) return
+  // 这一步会先停掉录制再关面板：同样先确认存档。
+  if (!(await ensureDraftSaved())) return
   const total = steps.value.length
   const kept = total ? `已录制的 ${total} 个步骤会保留。` : ''
   const draft = actionEdit.open ? '动作编辑里未保存的改动会一起丢弃。' : ''
@@ -7196,7 +7365,8 @@ function isArgEditing(step, arg) {
 }
 
 function startArgEdit(step, arg) {
-  if (actionEditBlocked()) return
+  // 动作编辑展开着也允许填实参：实参是调用点自己的数据，不是动作定义的草稿，
+  // 不会和「未保存」的改动打架。以前这里拦了一道，用户就只能在两个弹窗之间来回切。
   if (!canEdit.value) return
   // 已经在这一格上：再点一次就是聚焦，不要把刚敲的字清掉。
   if (isArgEditing(step, arg)) return
@@ -7210,6 +7380,23 @@ function cancelArgEdit() {
   argEdit.no = 0
   argEdit.key = ''
   argEdit.value = ''
+}
+
+/**
+ * 实参改了，动作编辑里那份「按旧实参填好的预览」也要跟着变。
+ *
+ * 展开动作内容时，子步骤的 value 是按当时的实参照抄过来的（空实参就是空串），
+ * 不刷新这一份的话，用户刚填的值在展开区里仍然显示为空，看起来像没生效。
+ */
+function syncArgPreview(no, key, value) {
+  if (!actionEdit.open || actionEdit.callNo !== no) return
+  const entry = (actionEdit.flow || []).find((item) => item.no === no && item.kind === 'step')
+  if (entry) entry.step = { ...entry.step, args: { ...(entry.step.args || {}), [key]: value } }
+  for (const item of actionEdit.items) {
+    if (!(item.paramKeys || []).includes(key)) continue
+    if (item.step.value) continue // 已经有字面值的字段不是这一参数填进去的
+    item.step = { ...item.step, value }
+  }
 }
 
 async function commitArgEdit() {
@@ -7227,6 +7414,7 @@ async function commitArgEdit() {
     // 后端支持只传一个键（其余保持原样），不用把整份实参回传，免得覆盖别人刚改的值。
     const { data } = await api.updateRecordingCallArgs(no, { [key]: next })
     applySession(data)
+    syncArgPreview(no, key, next)
   } catch (error) {
     ElMessage.error(errorText(error))
   } finally {
@@ -7457,13 +7645,19 @@ function openActionStepEdit(index) {
   if (fields.some((field) => field.kind === 'model') && !visionModels.value.length) loadVisionModels()
   const values = {}
   const hints = {}
+  // 判断「这一步是不是参数化的」只能看 item.paramKeys（后端给的参数归属表），
+  // 不能看值里有没有 `{{...}}`：动作内容打开时已经按本次调用的实参填过一遍，
+  // 实参为空时值就是空串，用值判断会漏掉——用户于是能改、点保存、再被后端拒，
+  // 连着弹三条红 toast 却不知道错在哪。
+  const paramKeys = item.paramKeys || []
   for (const field of fields) {
     const value = actionStepValue(item.step, field.key)
     values[field.key] = field.kind === 'switch' ? !!value : value
     // 参数化的值只读：`{{input_v_1}}` 被改成常量后，动作的对外参数表就和步骤对不上，
-    // 其它调用点会拿到一个没人用的参数。后端也会拒，这里先拦住让用户看得见原因。
-    if (['value', 'label'].includes(field.key) && /\{\{[^}]+\}\}/.test(String(value == null ? '' : value))) {
-      hints[field.key] = '这一步的值来自动作参数，不能在这里改；要改成常量请先把它移出动作'
+    // 其它调用点会拿到一个没人用的参数。后端也会拒，这里先拦住并说清楚该去哪改。
+    if (['value', 'label'].includes(field.key) && paramKeys.length) {
+      hints[field.key] = `这一步的值来自动作参数 ${paramKeys.join('、')}，不能在这里改成常量；`
+        + '要改这次填什么，点上面调用卡上的参数标签；要写死常量，请先把这一步移出动作。'
     }
   }
   Object.assign(actionStepEdit, {
@@ -7966,10 +8160,13 @@ const EDITABLE = {
   click: ['settle', 'retry', 'target_alias']
 }
 // 复杂配置走「步骤表单」：字段多、要拾取、要选文件或读表，行内一行放不下。
-// 简单值（输入内容 / 秒数 / 地址）仍然就地改，不逼用户开表单。
+// 简单值（秒数 / 地址 / 键名）仍然就地改，不逼用户开表单。
 // 断言也算复杂：它要改的是「期望什么」，不是一行值能表达的。
 // 提取变量同样走表单：改名和重新拾取都得在完整表单里做，行内没有这两样。
-const FORM_EDIT_TYPES = new Set(['assert', 'wait', 'slider', 'captcha', 'upload', 'download', 'capture'])
+// 输入也走表单：它和「插入 → 输入」共用一套字段（目标 + 拾取 + 输入内容）。
+// 行内只给一个值输入框的话，输入框拾错了、定位失效了，就没地方改——只能重录。
+const FORM_EDIT_TYPES = new Set(['assert', 'wait', 'slider', 'captcha', 'upload', 'download',
+                                 'capture', 'fill'])
 
 function editableFields(step) {
   if (!canEdit.value) return []
@@ -8470,7 +8667,7 @@ function draftSignature(d) {
     d.captchaAttempts, d.captchaTimeout, d.captchaModel,
     d.uploadAsset && d.uploadAsset.path,
     d.downloadName, d.downloadMinKb, d.downloadParse, d.downloadRows, d.downloadTimeout,
-    d.downloadRowsUseVar, d.downloadRowsVar,
+    d.downloadRowsUseVar, d.downloadRowsVar, d.downloadHeaderRows,
     // 提取变量的三样：改名、换取值方式、换取第几个，都算「改过」。
     d.captureMode, d.captureNth, d.captureVar,
     d.actionValue,
@@ -8599,6 +8796,9 @@ function openDraft(kind, afterNo = null, editNo = null) {
     downloadMinKb: 1,
     downloadParse: 'none',
     downloadRows: 2,
+    // 导出文件里的表头行数。页面上的「共 N 条」是数据条数，文件里还有一行表头；
+    // 只在变量模式下加到校验值上（固定数字模式填的就是文件行数，不额外加）。
+    downloadHeaderRows: 1,
     // 行数也可以引用一个已提取的变量：导出条数本身是页面上的数时，写死只会在数据变多时误报。
     // 只引用、不在这儿拾取——变量统一在工具栏「提取变量」里建，两种入口各建一套会变成两个来源。
     downloadRowsUseVar: false,
@@ -8629,11 +8829,13 @@ function openDraft(kind, afterNo = null, editNo = null) {
     matchRightPick: { mode: 'number', nth: 1 },
     // 两个拾取按钮共用一个 picking 状态，用它区分这次点的是哪个。
     pickField: '',
-    // 高级默认收起，不勾就是立即断言。默认 30 秒比框架默认的 5 秒实用；
-    // 刷新默认不勾——刷新会重置表单和登录态，只会让条件更难成立。
-    allowWait: false,
+    // 默认勾上「等到成立」10 秒。理由：断言失败最常见的原因是页面/查询还没回来，
+    // 而不是真的不成立；10 秒正好等于脚本里 SeleniumLibrary 的 timeout，不会让任何
+    // 现在能过的断言变严（填 5 秒反而更严）。条件一成立就立刻通过，不会白等满。
+    // 高级区仍然收起，但摘要会写「最多 10 秒」，不展开也看得见。
+    allowWait: true,
     pollOpen: false,
-    timeout: 30,
+    timeout: 10,
     interval: 5,
     reload: false,
     parsed: null,
@@ -8723,6 +8925,11 @@ function openDraftForStep(step) {
     d.downloadRows = expect.min_rows == null ? 2 : Number(expect.min_rows)
     d.downloadRowsVar = expect.min_rows_var || ''
     d.downloadRowsUseVar = !!d.downloadRowsVar
+    // 老断言没有这个字段。变量模式下按 1 回填：打开就能看到「表头 1 行」并直接保存，
+    // 不用先去猜这个 0 是什么意思。固定数字模式一律 0（填的就是文件行数）。
+    d.downloadHeaderRows = expect.header_rows == null
+      ? (d.downloadRowsUseVar ? 1 : 0)
+      : Number(expect.header_rows)
     d.downloadTimeout = expect.timeout == null ? 30 : Number(expect.timeout)
   } else if (kind === 'capture') {
     const cfg = step.capture || {}
@@ -8734,6 +8941,10 @@ function openDraftForStep(step) {
   } else if (kind === 'ready') {
     d.state = intent.state || 'load'
     d.readyTimeout = intent.timeout == null ? READY_TIMEOUT_DEFAULT : Number(intent.timeout)
+  } else if (kind === 'fill') {
+    // 和「插入 → 输入」同一套字段：目标（可重新拾取）+ 输入内容。
+    d.target = (step.target && step.target.alias) || ''
+    d.actionValue = step.value == null ? '' : String(step.value)
   } else {
     // 断言 / 等待：老数据里的 wait_visible 拆成 visible + 「允许等待」，
     // 和解析结果落到表单时同一套映射（LEGACY_WAIT）。
@@ -8832,6 +9043,9 @@ function buildDraftEditPayload(current) {
     return { target_alias: current.target, var: name,
       mode: current.captureMode, nth: current.captureNth, wait: current.captureWait }
   }
+  if (current.kind === 'fill') {
+    return { target_alias: current.target, value: current.actionValue ?? '' }
+  }
   // 断言 / 等待：整条意图替换。换类型、改期望值、行断言改列都在里面。
   return { intent: buildFormIntent(current) }
 }
@@ -8900,7 +9114,7 @@ function needsValue(type) { return NEEDS_VALUE.has(type) }
 // 同一个输入框在不同类型下要的是不同的东西：文字、值、地址。
 // 写上具体名字，用户不用回头看上面选的是哪种断言。
 const VALUE_LABELS = { text_contains: '文字', text_equals: '文字', value_equals: '值',
-  url_contains: '地址', page_text_contains: '文字' }
+  url_contains: '地址', page_text_contains: '文字', page_text_not_contains: '文字（整页都不该出现）' }
 function valueLabel(type) { return VALUE_LABELS[type] || '值' }
 
 async function parseDraft() {
@@ -8938,7 +9152,9 @@ function applyParsed(current, intent) {
   current.target = intent.target || null
   current.value = intent.value || ''
   if (intent.seconds != null) current.seconds = Number(intent.seconds)
-  current.allowWait = !!legacy || intent.timeout != null
+  // 解析结果也走「默认等到成立」：模型没给 timeout 时（它只在描述里明确说了秒数才给），
+  // 不能把默认值清成 false——那会让用户刚看到的 10 秒悄悄退回隐式等待。
+  current.allowWait = true
   if (intent.timeout != null) current.timeout = Number(intent.timeout)
   if (intent.interval != null) current.interval = Number(intent.interval)
   if (intent.reload != null) current.reload = !!intent.reload
@@ -9348,7 +9564,8 @@ function buildFormIntent(current) {
     }
     intent.seconds = seconds
   }
-  // 勾了「允许等待」才带 timeout：不勾就是立即断言，回放时 5 秒内不成立即失败。
+  // 勾了「允许等待」才带 timeout：不勾就回到框架默认的显式等待
+  // （Playwright 5 秒、SeleniumLibrary 10 秒，界面上看不到也改不了）。
   if (type !== 'sleep' && current.allowWait) {
     const timeout = Number(current.timeout)
     if (!(timeout > 0 && timeout <= MAX_WAIT_SECONDS)) {
@@ -9609,6 +9826,9 @@ function downloadExpect(current) {
     // 用变量时固定数字也归零：两个都留着，回放到底读哪个会变成猜。
     min_rows: parse === 'none' || useVar ? 0 : Number(current.downloadRows) || 0,
     min_rows_var: useVar ? varName : '',
+    // 表头只加在变量上：变量取的是页面「共 N 条」（数据行），文件里还有表头；
+    // 固定数字模式填的就是文件行数，再补表头会把用户的意图翻倍。
+    header_rows: useVar ? (Number(current.downloadHeaderRows) || 0) : 0,
     timeout: current.downloadTimeout,
   }
 }
@@ -9878,7 +10098,14 @@ function stepDescription(step) {
       if (cfg.name) bits.push(String(cfg.name))
       if (cfg.parse && cfg.parse !== 'none') {
         const unit = cfg.parse === 'xlsx' ? 'Excel' : 'CSV'
-        bits.push(`${unit} 至少 ${cfg.min_rows || 0} 行`)
+        const head = Number(cfg.header_rows) || 0
+        // 变量模式以前只显示 min_rows（恒为 0），看起来像「没设校验」。
+        // 写成「至少 total+1 行」：变量名和表头都要露出来。
+        if (cfg.min_rows_var) {
+          bits.push(`${unit} 至少 ${cfg.min_rows_var}${head ? `+${head}` : ''} 行`)
+        } else {
+          bits.push(`${unit} 至少 ${cfg.min_rows || 0} 行`)
+        }
       }
       if (cfg.min_bytes) bits.push(`≥ ${formatBytes(cfg.min_bytes)}`)
       const tail = bits.length ? ` · ${bits.join(' · ')}` : ' · 有文件即可'
@@ -12830,6 +13057,10 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 button.call-arg { border:0; font-family:inherit; text-align:left; color:inherit; }
 .call-arg.is-editable { cursor:text; }
 .call-arg.is-editable:hover { box-shadow:inset 0 0 0 1px var(--call); }
+/* 没填的参数是「待办」，不是普通值：虚线框 + 高亮字，别让它混在一排灰字里被忽略。
+   生成时这里会原样落成空字符串，用户必须自己发现，所以得主动喊一声。 */
+.call-arg.is-missing { background:transparent; border:1px dashed var(--call); }
+.call-arg.is-missing .call-arg-value { color:var(--call); font-weight:600; }
 /* 编辑态不要那层内边距：输入框自己带，chip 再撑一圈会显得比行高还高。 */
 .call-arg.is-editing { padding:0; background:transparent; }
 .call-arg-input { width:170px; }
@@ -12928,6 +13159,12 @@ button.call-arg { border:0; font-family:inherit; text-align:left; color:inherit;
 
 .gd-body { display:flex; flex-direction:column; }
 .gd-field { display:flex; align-items:center; gap:10px; margin-bottom:10px; }
+/* 带说明的字段：说明另起一行。挤在输入框右边时，一句完整的话只剩十几列宽，
+   会被折成四五行的窄条（参数引用那条提示尤其长）。 */
+.gd-field.has-hint { flex-wrap:wrap; align-items:flex-start; }
+.gd-field.has-hint .field-hint { flex:0 0 calc(100% - 62px); margin:2px 0 0 62px; }
+.gd-field.has-hint .el-input,
+.gd-field.has-hint .el-select { flex:1; min-width:0; }
 .gd-label { flex:none; width:52px; text-align:right; font-size:12.5px; color:var(--muted); }
 /* 名字栏右侧挂一颗「AI 起名」：按钮要跟着输入框一起收紧，不能被挤到换行。 */
 .gd-name-row { flex:1; min-width:0; display:flex; align-items:center; gap:8px; }
@@ -12996,4 +13233,10 @@ button.call-arg { border:0; font-family:inherit; text-align:left; color:inherit;
 .stop-foot { font-size:12px; color:var(--faint); text-align:right; }
 
 @keyframes closing-spin { to { transform:rotate(360deg); } }
+</style>
+
+<style>
+/* ElMessageBox 是 Teleport 到 body 的，scoped 样式到不了它；
+   用自定义类名限定范围，别污染全局。正文里有「变化：…」这一行，按 \n 换行。 */
+.unsaved-draft-box .el-message-box__message p { white-space:pre-line; line-height:1.65; }
 </style>

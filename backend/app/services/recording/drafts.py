@@ -7,6 +7,7 @@
 保留 `target.snap`（role / name / testid / css 等定位信号）。恢复时原样灌回会话，
 生成任务书和调试回放都只吃这些纯数据，不依赖内存里的页面引用。
 """
+import hashlib
 import json
 from datetime import datetime
 
@@ -58,6 +59,166 @@ def _lean_actions(actions):
 def _clean(value, limit=None):
     text = str(value or '').strip()
     return text[:limit] if limit else text
+
+
+# ---- 未保存检测 -------------------------------------------------------------
+# 「跟上一次保存比有没有变」不能拿 steps_json 直接比：count / relation / status 是
+# 「在页面上数出来的运行值」，手选候选、重新拾取、旧路径的复核都会改它们；保存时
+# _lean_target 还会剥掉 shot / matches。两边一比，刚存完立刻又判「脏」。
+# 所以比的是「用户能编辑的那部分」：剔除会自变的字段后做规范哈希。
+# 不落库（不加列）：老存档没有指纹字段照样能比，存档侧现算一次就行。
+_VOLATILE_KEYS = frozenset((
+    'candidates',      # 候选清单：测量值，换一条、重数一次都会变
+    'primary',         # rank() 的产物，跟着候选一起变
+    'status', 'page_gone', 'unverified', 'revalidated_at',
+    'shot', 'matches',  # 保存时本来就会被剥掉（_lean_target）
+))
+
+FINGERPRINT_VERSION = 1
+
+# 存档里同样会存这几项配置，改了也该提示——不然改了工作区再续录，人还以为在旧目录。
+CONFIG_KEYS = ('title', 'workspace', 'framework', 'target_path', 'model', 'python')
+CONFIG_LABELS = {
+    'title': '用例名称', 'workspace': '工作区', 'framework': '框架',
+    'target_path': '目标文件', 'model': '生成模型', 'python': 'Python',
+}
+
+
+def _canon(value):
+    """收敛成可哈希的规范形：剔掉会自变的字段，空值统一成「没有」。
+
+    空值统一是必须的：存档里被剥掉的字段读出来是 None，会话里可能是 '' 或 []，
+    不统一的话每存一次都会显示「有改动」。
+    """
+    if isinstance(value, dict):
+        out = {}
+        for key in sorted(value):
+            if key in _VOLATILE_KEYS:
+                continue
+            item = _canon(value[key])
+            if item is None or item == '' or item == [] or item == {}:
+                continue
+            out[key] = item
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_canon(item) for item in value]
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _digest(payload):
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _config_slice(values):
+    values = values if isinstance(values, dict) else {}
+    return {key: _clean(values.get(key), 1000) for key in CONFIG_KEYS}
+
+
+def fingerprint(steps, groups=None, actions=None, teardown=None, config=None):
+    """步骤 + 分组 + 局部动作 + 后置处理 + 配置 的语义指纹。
+
+    不含 picks（可引用元素）：拾取是「加一个可用定位」，不改已录的步骤语义，
+    为它弹一次「要不要保存」只会打断录制。要保它也简单，把 picks 加进 payload 即可。
+    """
+    return _digest({
+        'v': FINGERPRINT_VERSION,
+        'steps': _canon(steps or []),
+        'groups': _canon(groups or []),
+        'actions': _canon(actions or []),
+        'teardown': _canon(teardown),
+        'config': _canon(_config_slice(config)),
+    })
+
+
+def _session_material(session):
+    """当前会话里参与比较的四样东西。绕过 __init__ 造的会话也要能用，一律 getattr。"""
+    read_actions = getattr(session, 'local_actions', None)
+    actions = read_actions() if callable(read_actions) else []
+    read_teardown = getattr(session, 'teardown_definition', None)
+    teardown = read_teardown() if callable(read_teardown) else None
+    groups = session.groups_snapshot() if hasattr(session, 'groups_snapshot') else []
+    return session.ir(), groups, actions, teardown
+
+
+def _draft_material(draft):
+    config = {key: getattr(draft, key, None) for key in CONFIG_KEYS}
+    return draft.steps(), draft.groups(), draft.local_actions(), draft.teardown(), config
+
+
+def _changed_hints(draft, cur_config, cur_steps, cur_groups, cur_actions, cur_teardown):
+    """给界面看的「改在哪」，最多几条，够人判断就行。"""
+    hints = []
+    saved_steps = draft.steps()
+    saved_count, cur_count = len(saved_steps), len(cur_steps)
+    if saved_count != cur_count:
+        hints.append('步骤 %d → %d' % (saved_count, cur_count))
+    else:
+        saved_canon = _canon(saved_steps)
+        cur_canon = _canon(cur_steps)
+        for index, (before, after) in enumerate(zip(saved_canon, cur_canon)):
+            if before != after:
+                no = cur_steps[index].get('no') or index + 1
+                hints.append('第 %s 步有改动' % no)
+                break
+    for key in CONFIG_KEYS:
+        before = _clean(getattr(draft, key, None))
+        after = _clean((cur_config or {}).get(key))
+        if before != after:
+            hints.append('%s改了' % CONFIG_LABELS.get(key, key))
+    if _canon(draft.groups() or []) != _canon(cur_groups or []):
+        hints.append('分组名改了')
+    if _canon(draft.local_actions() or []) != _canon(cur_actions or []):
+        hints.append('动作定义改了')
+    if _canon(draft.teardown()) != _canon(cur_teardown):
+        hints.append('后置处理改了')
+    return hints
+
+
+def state(session, config=None, draft=None):
+    """当前会话相对上一次存档，有没有未保存的改动。
+
+    返回：has_draft / draft_id / title / saved_at / saved_steps / current_steps /
+    dirty / never_saved / changed[]。`dirty` 为真表示「现在停或去生成，这些改动就丢了」。
+
+    `draft` 可以直接传进来（测试、或调用方手里已经有那条存档）：不传就按会话上的
+    `_draft_id` 去查；会话没存过档时自然是「没存过」那一支。
+    """
+    steps, groups, actions, teardown = _session_material(session)
+    cur_config = _config_slice(config)
+    if draft is None:
+        draft_id = getattr(session, '_draft_id', None)
+        draft = db.session.get(RecordingDraft, draft_id) if draft_id else None
+    out = {
+        'has_draft': draft is not None,
+        'draft_id': draft.id if draft is not None else None,
+        'title': (draft.title or '') if draft is not None else _clean(cur_config.get('title')),
+        'saved_at': draft.updated_at.isoformat() + 'Z' if draft is not None and draft.updated_at else None,
+        'saved_steps': len(draft.steps()) if draft is not None else 0,
+        'current_steps': len(steps),
+        'never_saved': draft is None and bool(steps),
+        'dirty': False,
+        # 当前内容的指纹：前端记住用户点过「不保存，继续」的那一版，
+        # 后续再点停止/生成时内容没变就不再问第二遍。
+        'digest': '',
+        'changed': [],
+    }
+    if draft is None:
+        # 没存过：有步骤就算「会丢」，一条没录没什么可丢的。
+        out['dirty'] = bool(steps)
+        out['digest'] = fingerprint(steps, groups, actions, teardown, cur_config)
+        if steps:
+            out['changed'] = ['还没存档过']
+        return out
+    saved = fingerprint(*_draft_material(draft))
+    current = fingerprint(steps, groups, actions, teardown, cur_config)
+    out['digest'] = current
+    out['dirty'] = saved != current
+    if out['dirty']:
+        out['changed'] = _changed_hints(draft, cur_config, steps, groups, actions, teardown)
+    return out
 
 
 def save(session, config=None, title=None):
@@ -123,6 +284,9 @@ def save(session, config=None, title=None):
 
     # 记住这条：本次录制之后再点「保存步骤」就是更新它，不在列表里堆副本。
     session._draft_id = draft.id
+    # 名字一起记到会话上：前端每个窗口的 config 各自独立，只有保存的那个窗口知道名字，
+    # 配置页 / 刷新后的窗口要靠快照里的 draft_title 回填。
+    session._draft_title = draft.title
     return draft
 
 

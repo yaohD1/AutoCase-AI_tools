@@ -1679,6 +1679,30 @@ def debug_replay_stream():
     return resp
 
 
+@recording_bp.route('/automation/recording/draft-state', methods=['POST'])
+def recording_draft_state():
+    """当前会话相对上一次存档有没有未保存的改动。
+
+    停止录制、去生成任务书之前各查一次：这些操作一执行，没存下来的步骤就只剩内存里
+    那一份，关窗口或重新开录就没了。
+    POST 不是为了写，而是配置（用例名称、工作区、目标文件、模型、Python）只存在前端，
+    要比对就得让它带过来。这里全程只读：不落库、不动会话、不碰浏览器。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return jsonify({'has_draft': False, 'draft_id': None, 'title': '', 'saved_at': None,
+                        'saved_steps': 0, 'current_steps': 0, 'dirty': False,
+                        'never_saved': False, 'digest': '', 'changed': []}), 200
+    body = request.get_json(silent=True) or {}
+    config = body.get('config') if isinstance(body.get('config'), dict) else body
+    try:
+        info = drafts.state(session, config=config)
+    except Exception as exc:  # noqa: BLE001 - 状态查不出来不该拦住用户收尾
+        logger.warning('检查录制存档状态失败：%s', exc)
+        return _error('检查存档状态失败：%s' % exc, 500)
+    return jsonify(info), 200
+
+
 @recording_bp.route('/automation/recording/drafts', methods=['POST'])
 def save_recording_draft():
     """把当前会话存成一条录制存档（草稿）。
@@ -1902,6 +1926,9 @@ def resume_recording_draft(draft_id):
             restore_actions=drafts.local_actions_of(draft),
             restore_groups=drafts.groups_of(draft),
             draft_id=draft.id,
+            # 名字随会话走：续录后主窗口 / 面板任一个都能看到这次录制叫什么，
+            # 不再依赖「谁保存过谁才有名字」。
+            draft_title=draft.title,
             theme=(body.get('theme') or '').strip().lower() or None,
         )
     except RecordingBusy as exc:
@@ -1941,6 +1968,7 @@ def load_recording_draft(draft_id):
             restore_teardown=drafts.teardown_of(draft),
             restore_actions=drafts.local_actions_of(draft),
             restore_groups=drafts.groups_of(draft),
+            draft_title=draft.title,
         )
     except RecordingBusy as exc:
         return _error(str(exc), 409)

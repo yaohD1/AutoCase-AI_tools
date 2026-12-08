@@ -173,6 +173,26 @@ class IntentTest(unittest.TestCase):
         got = intent.validate({'type': 'page_text_contains', 'value': 'x', 'target': '不存在'}, [])
         self.assertIsNone(got['target'])
 
+    def test_page_text_not_contains_needs_value_but_no_target(self):
+        # 查询后验证数据消失：整页文字断言不需要拾取元素，只填一段文字。
+        got = intent.validate({'type': 'page_text_not_contains', 'value': '460880000000055'}, [])
+        self.assertIsNone(got['target'])
+        self.assertEqual(got['value'], '460880000000055')
+        with self.assertRaises(intent.IntentError):
+            intent.validate({'type': 'page_text_not_contains'}, [])
+        # 和 page_text_contains 一样：模型硬塞的别名要丢掉，不能变成假目标。
+        got = intent.validate({'type': 'page_text_not_contains', 'value': 'x', 'target': '不存在'}, [])
+        self.assertIsNone(got['target'])
+
+    def test_absent_needs_target(self):
+        got = intent.validate({'type': 'absent', 'target': '提交'}, self.ALIASES)
+        self.assertEqual(got['target'], '提交')
+        # 元素不存在也要指出是哪个元素：没有目标就无从判断。
+        with self.assertRaises(intent.IntentError):
+            intent.validate({'type': 'absent'}, self.ALIASES)
+        with self.assertRaises(intent.IntentError):
+            intent.validate({'type': 'absent', 'target': '不存在'}, self.ALIASES)
+
     def test_sleep_bounds(self):
         self.assertEqual(intent.validate({'type': 'sleep', 'seconds': '2'}, [])['seconds'], 2.0)
         with self.assertRaises(intent.IntentError):
@@ -616,6 +636,23 @@ class FrameworkTest(unittest.TestCase):
                                            framework='   ').snapshot()['framework'])
 
 
+class DraftTitleTest(unittest.TestCase):
+    """存档名要挂在会话上回给前端。
+
+    前端每个窗口各有一份 config，保存只写进「点保存的那个窗口」。面板里保存完，
+    回到配置页（另一个窗口）名字是空的——只能靠快照里的 draft_title 补。
+    """
+
+    def test_snapshot_carries_draft_title(self):
+        session = RecordingSession('http://example.test/', draft_title='终端资产导入导出4610')
+        self.assertEqual(session.snapshot()['draft_title'], '终端资产导入导出4610')
+
+    def test_empty_title_is_null(self):
+        session = RecordingSession('http://example.test/', draft_title='   ')
+        self.assertIsNone(session.snapshot()['draft_title'])
+        self.assertIsNone(RecordingSession('http://example.test/').snapshot()['draft_title'])
+
+
 class DegradeAfterStopTest(unittest.TestCase):
     """停止即关浏览器之后，`set_degraded` 还得能用。
 
@@ -688,6 +725,24 @@ class StopKeepsPanelForSpinnerTest(unittest.TestCase):
         self.assertTrue(value['closing'])
         self.assertFalse(value['close_done'])
         self.assertFalse(value['browser_open'])
+
+    def test_stop_does_not_revalidate_locators(self):
+        """停止时不再重数定位。
+
+        旧行为：把每个目标按「停止那一刻的页面」重数并写回。弹窗 / 下拉里的元素
+        此刻天然不在，唯一命中的候选被写成 0、primary 清空、status 掉成 ambiguous；
+        回放随即报「目标没有可用的定位」（真实故障：input-v-673 那一步）。
+        """
+        session = self._session()
+        seen = {}
+        session._mark_stopped = lambda status, revalidate: (
+            seen.setdefault('revalidate', revalidate), {'status': status})[1]
+        session._safe_shutdown = lambda: None
+        session._commands = queue.Queue()
+        session._commands.put(('stop', {}, queue.Queue(maxsize=1)))
+
+        session._drain_commands()
+        self.assertFalse(seen['revalidate'])
 
     def test_embed_keeps_its_window(self):
         """嵌入模式的面板就是用户的操作界面，停止不能把人从正在看的页面上踢走。"""

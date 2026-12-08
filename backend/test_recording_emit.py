@@ -586,6 +586,46 @@ class EmitTest(unittest.TestCase):
             self.assertIn('page_text_contains', prompt, framework)
 
 
+    def test_prompt_maps_negative_assertions_for_both_frameworks(self):
+        """「数据不在了」有两种写法：整页不含文字、元素不存在。
+
+        提示词必须各自给出原生关键字。否则模型会拿 hidden / Element Should Not Be Visible
+        顶替——那两个关键字要求元素先存在，查询后元素被移除时会直接报错，而不是通过。
+        """
+        text_step = ir.make_step('assert', no=1)
+        text_step['intent'] = {'type': 'page_text_not_contains', 'target': None,
+                               'value': '460880000000055', 'seconds': None}
+        rf = emit._prompt({'framework': 'robot-selenium',
+                           'steps': emit._steps_for_prompt([text_step], 'robot-selenium')})
+        self.assertIn('Wait Until Page Does Not Contain', rf)
+        self.assertIn('page_text_not_contains', rf)
+        pw = emit._prompt({'framework': 'playwright-ts',
+                           'steps': emit._steps_for_prompt([text_step], 'playwright-ts')})
+        self.assertIn('not.toContainText', pw)
+
+        absent_step = ir.make_step('assert', no=2)
+        absent_step['intent'] = {'type': 'absent', 'target': None, 'value': None, 'seconds': None}
+        rf2 = emit._prompt({'framework': 'robot-selenium',
+                            'steps': emit._steps_for_prompt([absent_step], 'robot-selenium')})
+        self.assertIn('Wait Until Page Does Not Contain Element', rf2)
+        pw2 = emit._prompt({'framework': 'playwright-ts',
+                            'steps': emit._steps_for_prompt([absent_step], 'playwright-ts')})
+        self.assertIn('toHaveCount(0)', pw2)
+
+    def test_prompt_counts_header_rows_for_download(self):
+        """导出文件的表头要算进行数：变量取的是页面「共 N 条」，文件里还多一行表头。
+
+        漏掉这一行，「至少 N 行」会被表头凑数——少导一条数据也照样通过。
+        """
+        step = ir.make_step('download', no=1, target=_rf_step()['target'],
+                            expect={'name': '', 'min_bytes': 0, 'parse': 'xlsx',
+                                    'min_rows': 0, 'min_rows_var': 'total',
+                                    'header_rows': 1, 'timeout': 30})
+        for framework in ('robot-selenium', 'playwright-ts'):
+            prompt = emit._prompt({'framework': framework,
+                                   'steps': emit._steps_for_prompt([step], framework)})
+            self.assertIn('header_rows', prompt, framework)
+
     def test_prompt_maps_reload_for_both_frameworks(self):
         """刷新在脚本里不等于「打开同一个地址」，提示词必须给出各自的关键字，
         否则模型会写成 Go To / page.goto(page.url())，SPA 里可能根本不重载。"""

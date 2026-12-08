@@ -25,17 +25,20 @@ PW_SEMANTIC_KINDS = ('role', 'label', 'placeholder', 'role_bare', 'text', 'testi
 # 否则 div 按钮、菜单项、图标按钮只能掉到 rf_css（详见 test_recording_locator_parity）。
 # rf_row_scoped 排在 rf_xpath 之后：它本身是用文本 xpath 组出来的，
 # 只有在「文本在页面上不唯一」时才比裸文本强，所以绝不能压过一条本来就唯一的语义定位。
-# rf_id_loose 排在 rf_label 之后、rf_xpath 之前：id 是元素身份，比文本匹配更接近「元素本身」，
-# 但它含长数字串、有可能是自增序号，所以让位给 testid / 干净 id / name / aria / label。
+# rf_id_loose 排在语义文本（rf_xpath / rf_text_leaf）之后：这类 id 含数字，可能是业务键
+# （order-20261028-001），也可能是框架每次渲染都重算的序号（input-v-673）。字符串上分不出
+# 这两种，而 placeholder / 文本 xpath 是用户看得见、改版时也跟着改的东西——不像自增序号那样
+# 静默失效。真实故障：Element Plus 的 input-v-673 压在唯一的 placeholder 之前被选中，
+# 弹窗一重开 id 就变，回放 fill 等 10 秒超时。真要按 id 定位，用户在「定位详情」里手选即可。
 # rf_class_part 排在 rf_row_scoped 之后、rf_css 之前：class 名字是「标记语言里的命名」，
 # 比文本 xpath 弱（文本是用户看到的东西），但比 css 结构路径强得多——它不依赖元素在第几个位置。
 # rf_num_wild 排在 rf_class_part 之后、rf_css 之前：它是「文本定位把数字换成通配」的版本，
 # 比原样的文本稳（数字不变它也能命中），但仍不如 class 名字直接，所以让 class 先出。
-RF_KINDS = ('rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_id_loose',
-            'rf_xpath', 'rf_text_leaf', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild',
+RF_KINDS = ('rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_xpath',
+            'rf_text_leaf', 'rf_id_loose', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild',
             'rf_css')
-RF_SEMANTIC_KINDS = ('rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_id_loose',
-                     'rf_xpath', 'rf_class_part')
+RF_SEMANTIC_KINDS = ('rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_xpath',
+                     'rf_id_loose', 'rf_class_part')
 # 排序优先级：Playwright 组在前，RF 组在后。rank() 给出的主定位只用于 Playwright 预览。
 PRIORITY = PW_KINDS + RF_KINDS
 RF_PREFERENCE = RF_KINDS
@@ -94,8 +97,8 @@ _DYNAMIC_ID = re.compile(
 )
 
 # 含长数字串、但前缀是语义的：可能是业务键（order-20261028-001、user-100），
-# 也可能是自增序号（btn-1234、input-3）。录的时候分不清，就不丢——降级成
-# rf_id_loose 排在语义属性之后。最坏是回放时找不到元素（明确失败、好查），
+# 也可能是自增序号（btn-1234、input-v-673）。录的时候分不清，就不丢——降级成
+# rf_id_loose，排在语义属性和语义文本之后。最坏是回放时找不到元素（明确失败、好查），
 # 而丢掉它只会退到 css 结构路径，那才会静默点错。
 _ID_WITH_NUMBER = re.compile(r'\d{3,}')
 

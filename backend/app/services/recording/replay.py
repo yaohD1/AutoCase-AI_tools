@@ -381,6 +381,11 @@ def _assert_once(intent, target, page, framework, timeout, variables=None):
         # 整页文字断言没有目标元素：body 的文字里包含即可，和生成时写的 expect(body).toContainText 同口径。
         expect(page.locator('body')).to_contain_text(value, timeout=timeout)
         return None
+    if kind == 'page_text_not_contains':
+        # 反向：整页可见文字里不许出现。用 not_to_contain_text 而不是「取文本再判断」，
+        # 这样 timeout 是真的在轮询（列表删完那一下才返回），不是睡满再判一次。
+        expect(page.locator('body')).not_to_contain_text(value, timeout=timeout)
+        return None
     if kind == 'values_match':
         # 放在解析目标之前：右值可能是另一个变量，那种情况下这一步根本没有元素。
         return _match_values(intent, target, page, framework, timeout, variables)
@@ -392,6 +397,10 @@ def _assert_once(intent, target, page, framework, timeout, variables=None):
             chosen = dict(chosen, narrowed=True)
     if kind in ('visible', 'wait_visible'):
         expect(loc).to_be_visible(timeout=timeout)
+    elif kind == 'absent':
+        # 元素不存在即成立。to_have_count(0) 会一直轮询到「匹配数归零」，
+        # 比 to_be_hidden 更明确：后者对「从未出现过」和「存在但不可见」一视同仁。
+        expect(loc).to_have_count(0, timeout=timeout)
     elif kind in ('hidden', 'wait_hidden'):
         expect(loc).to_be_hidden(timeout=timeout)
     elif kind == 'enabled':
@@ -540,7 +549,10 @@ def min_rows_of(expect_conf, variables):
         rows = int(float(str(raw).replace(',', '').strip()))
     except (TypeError, ValueError):
         raise ReplayError('行数变量 %s 的值不是数字：%r' % (var, raw)) from None
-    return max(0, rows)
+    # 变量取的是页面上的「共 N 条」，导出文件里还有表头。加上它才是文件应有的行数；
+    # 不加的话表头会顶替掉「少一条数据」的差值，校验形同虚设。
+    header = max(0, int(conf.get('header_rows') or 0))
+    return max(0, rows) + header
 
 
 def _do_download(step, page, framework, run_dir, variables=None):

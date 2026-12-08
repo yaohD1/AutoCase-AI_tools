@@ -420,7 +420,9 @@ STATUS_TONES = {'unique': 'ok', 'fragile': 'warn', 'ambiguous': 'bad'}
 # 就地编辑允许改的字段。参数类字段只改值；target_alias 是「换元素」的入口——
 # 传的是拾取到的别名，后端解析成完整 target 再替换（见 _replace_step_target）。
 EDITABLE_FIELDS = {
-    'fill': ('value',),
+    # 输入：改要填的内容，也换目标元素（拾错输入框、或这步的定位失效了）。
+    # 以前只给 value，等于「定位坏了只能重录」，而输入框是最容易点错的一类元素。
+    'fill': ('value', 'target_alias'),
     'select': ('value', 'label'),
     'goto': ('url',),
     'sleep': ('seconds',),
@@ -563,6 +565,10 @@ def _clean_expect(expect):
         'parse': parse,
         'min_rows': _clamp(expect.get('min_rows'), 0, 1000000, 0),
         'min_rows_var': min_rows_var,
+        # 导出文件通常自带表头，而 min_rows_var 取的是页面上的「共 N 条」（数据行）。
+        # 不补这几行，「至少 N 行」会被表头凑数：少导一条（N-1 条 + 表头）照样通过。
+        # 只在变量模式里生效，固定数字模式填的就是文件行数，用户自己心里有数。
+        'header_rows': _clamp(expect.get('header_rows'), 0, 50, 0),
         'timeout': _clamp(expect.get('timeout'), 5, 180, 30),
     }
 
@@ -591,7 +597,7 @@ class RecordingSession(object):
                  ask_daemon=None, ask_model=None, ask_config=None, workspace=None,
                  framework=None, panel_float=False, panel_width=520,
                  restore_steps=None, draft_id=None, theme=None, restore_teardown=None,
-                 restore_actions=None, restore_groups=None):
+                 restore_actions=None, restore_groups=None, draft_title=None):
         self.id = uuid.uuid4().hex
         self.base_url = base_url
         # 这次录制要按哪个框架生成。以前它只活在前端 state 和面板 URL 里，后端每次请求
@@ -703,6 +709,9 @@ class RecordingSession(object):
         self._alias_keys = {}
         # 存档续录：这份会话是从哪条草稿恢复的，再次保存时覆盖同一条。
         self._draft_id = draft_id
+        # 存档名。前端每个窗口各存一份 config，面板里保存的名字主窗口看不到，
+        # 所以把名字挂在会话上一起回给所有窗口（保存 / 续录时写入）。
+        self._draft_title = (draft_title or '').strip() or None
         # 恢复后浏览器的第一次导航对应存档里的「打开页面」，不能再记一条 goto。
         self._restored = False
         # 后置处理：{'action': <动作 id>, 'args': {...}}，指向动作库里一个具名动作。
@@ -758,7 +767,7 @@ class RecordingSession(object):
                   ask_daemon=None, ask_model=None, ask_config=None, workspace=None,
                   framework=None, panel_float=False, panel_width=520,
                   restore_steps=None, draft_id=None, theme=None, restore_teardown=None,
-                  restore_actions=None, restore_groups=None):
+                  restore_actions=None, restore_groups=None, draft_title=None):
         with cls._current_lock:
             current = cls._current
             if current is not None and current.status in ('starting', 'recording'):
@@ -775,7 +784,8 @@ class RecordingSession(object):
                       restore_teardown=restore_teardown,
                       # 这两个漏传过一次：步骤恢复了，但步骤上只有组 id、名字在 groups 里，
                       # 结果续录进来每一段都叫「分组」；只收拢的动作也变成「动作已删除」。
-                      restore_actions=restore_actions, restore_groups=restore_groups)
+                      restore_actions=restore_actions, restore_groups=restore_groups,
+                      draft_title=draft_title)
         with cls._current_lock:
             cls._current = session
         session._thread.start()
@@ -789,7 +799,8 @@ class RecordingSession(object):
     @classmethod
     def restore_only(cls, base_url='', workspace=None, framework=None,
                      restore_steps=None, draft_id=None,
-                     restore_teardown=None, restore_actions=None, restore_groups=None):
+                     restore_teardown=None, restore_actions=None, restore_groups=None,
+                     draft_title=None):
         """只把存档的步骤装进会话，**不启动浏览器**，直接停在 stopped。
 
         用途是「只想重新生成一次任务书」：从记录页点一下，步骤就出现在录制页，
@@ -814,7 +825,8 @@ class RecordingSession(object):
                       workspace=workspace, framework=framework,
                       restore_steps=restore_steps, draft_id=draft_id,
                       restore_teardown=restore_teardown,
-                      restore_actions=restore_actions, restore_groups=restore_groups)
+                      restore_actions=restore_actions, restore_groups=restore_groups,
+                      draft_title=draft_title)
         # 线程不启动，但 _thread 对象要留着：_call 用 is_alive() 判断，未启动就是 False。
         session.status = 'stopped'
         session._closed = True
@@ -1086,6 +1098,9 @@ class RecordingSession(object):
                 # 这份会话是从哪条存档恢复的 / 存过哪条：前端据此把按钮写成
                 # 「更新存档」，也避免同一段录制在列表里堆出好几条。
                 'draft_id': getattr(self, '_draft_id', None),
+                # 存档名：前端每个窗口的 config 各自独立，名字只写进保存时那个窗口，
+                # 别的窗口（配置页 / 刷新后）拿不到。挂在快照上统一回给它们。
+                'draft_title': getattr(self, '_draft_title', None),
             }
 
     def _browser_open(self):
@@ -2224,12 +2239,15 @@ class RecordingSession(object):
                 if 'expect' in changes:
                     step['expect'] = _clean_expect(changes.get('expect'))
             else:  # fill / select
-                value = changes.get('value')
-                if not isinstance(value, str):
-                    raise RecordingError('值必须是字符串')
-                if len(value) > MAX_VALUE_LENGTH:
-                    raise RecordingError('值最长 %d 个字符' % MAX_VALUE_LENGTH)
-                step['value'] = value
+                # 只换元素（target_alias）时不带 value：这时候不该逼前端把原值回传，
+                # 否则「只想换个输入框」会被判成「值必须是字符串」。
+                if 'value' in changes:
+                    value = changes.get('value')
+                    if not isinstance(value, str):
+                        raise RecordingError('值必须是字符串')
+                    if len(value) > MAX_VALUE_LENGTH:
+                        raise RecordingError('值最长 %d 个字符' % MAX_VALUE_LENGTH)
+                    step['value'] = value
                 if 'label' in changes:
                     label = changes.get('label')
                     step['label'] = (label or '').strip() or None
@@ -3631,10 +3649,17 @@ class RecordingSession(object):
                 if name == 'stop':
                     if self.status == 'recording':
                         if self._replay_running():
-                            # 回放中点「停止」：先把回放收掉。不停的话
-                            # `_revalidate_all` 会带着回放抢同一个页面，两边都在跳页签。
+                            # 回放中点「停止」：先把回放收掉，否则它还在驱动页面，
+                            # 而 stop 接下来要关浏览器。
                             self._stop_replay_now()
-                        result = self._mark_stopped('stopped', revalidate=True)
+                        # 停止时**不再**复核定位（revalidate=False）。
+                        # 旧行为会把每个目标按「停止那一刻的页面」重数一遍并写回：
+                        # 弹窗 / 下拉 / 抽屉里的元素此刻天然不在页面上，于是唯一命中的候选
+                        # 被写成 0 个、primary 清空、status 从 unique 掉成 ambiguous；
+                        # 回放随后一条候选都挑不出来，报「目标没有可用的定位」。
+                        # 生成侧本来就不看 status（emit._pick_locator 只按候选 + pick_for 挑），
+                        # 所以复核的收益只有一条界面提示，代价却是把好定位改坏。
+                        result = self._mark_stopped('stopped', revalidate=False)
                         # 停止 = 结束：浏览器不再保留，生成 / 回放 / 改步骤都不需要它。
                         # 嵌入模式例外：那个浏览器就是用户的操作界面（被测页在 iframe 里），
                         # 关掉等于把人从正在看的页面上踢出去，所以仍然留着。
@@ -3737,9 +3762,12 @@ class RecordingSession(object):
 
         浏览器由调用方决定去留：用户点「停止」时会在拿到快照后调 `_shutdown`
         （嵌入模式除外），其余路径（闲置超时 / 手关窗口 / 取消）本来就已经关了。
+
+        `revalidate` 目前所有调用方都传 False（停止不再重数定位，见 stop 命令处）。
+        参数留着是为了将来做「手动复核」时不改签名。
         """
         self._process_inbox()
-        # 先抓登录态，再重校验定位：重校验会跳页面，抓晚了拿到的可能不是录制时那份。
+        # 先抓登录态，再（如果要求）重校验定位：重校验会跳页面，抓晚了拿到的可能不是录制时那份。
         self._capture_storage_state()
         with self._lock:
             self.status = 'stopping'
@@ -6219,8 +6247,8 @@ class RecordingSession(object):
         page = self._page_of(frame) or self._current_page()
         if page is None:
             raise RecordingError('浏览器里没有可用的页面')
-        # 这两类断言没有目标元素：一个看整页文字，一个看地址。
-        if kind in ('page_text_contains', 'url_contains'):
+        # 这几类断言没有目标元素：两个看整页文字，一个看地址。
+        if kind in ('page_text_contains', 'page_text_not_contains', 'url_contains'):
             return verify.check(self._text_frame(page), None, intent)
         if target is None:
             raise RecordingError('没有名为 %r 的元素' % intent.get('target'))
@@ -6349,6 +6377,13 @@ class RecordingSession(object):
             return page.main_frame
 
     def _revalidate_all(self):
+        """把每个目标按当前页面重数一遍。
+
+        **目前没有自动调用方**：停止录制不再走这里（见 stop 命令处的说明）——
+        它会把「此刻不在页面上」写成 0 命中和 ambiguous，把弹窗里的定位改坏。
+        保留这份实现，是因为它仍是唯一一处「全部目标重新计数」的代码，
+        将来要做「手动复核 / 生成前预检」可以直接复用；复用时务必先处理全 0 的情况。
+        """
         # 同一个目标可能被多个步骤引用（例如点击后又被断言引用），只能按目标去重；
         # 并且必须用记录它的那个框架重新计数，否则会把主定位误清空。
         with self._lock:
