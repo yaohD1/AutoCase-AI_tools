@@ -1324,6 +1324,12 @@ class RecordingSession(object):
 
         只读、不上指令队列：起名要等模型几秒到十几秒，塞进录制线程会让这段时间里
         用户的所有操作都卡住。深拷贝是因为读的线程和录制线程同时可能在改这些 dict。
+
+        拷的是 `public_step()` 的结果，不是原始步骤：录制出来的步骤上挂着
+        `_frame` / `_doc`（Playwright 的 Frame / Document，拾取和合并判断要用），
+        直接 deepcopy 会顺着引用把 Frame 内部的对象一起拷，报
+        `cannot pickle '_queue.SimpleQueue' object`。快照和存档都靠 public_step
+        过滤下划线字段躲过这一劫，这里漏了会直接让「AI 起名 / AI 分组」整个挂掉。
         """
         want = []
         for no in (nos or []):
@@ -1339,7 +1345,7 @@ class RecordingSession(object):
             by_no = {}
             for step in getattr(self, '_steps', []) or []:
                 by_no.setdefault(step.get('no'), step)
-            return [copy.deepcopy(by_no[no]) for no in want if no in by_no]
+            return [copy.deepcopy(ir.public_step(by_no[no])) for no in want if no in by_no]
 
         if lock is None:
             return build()
@@ -1350,7 +1356,8 @@ class RecordingSession(object):
         """AI 分组要读的步骤：给了 nos 就按流程顺序取这些，没给就是整条流程。
 
         和 steps_for_naming 一样只读、不进录制线程的指令队列——分组要等模型几十秒，
-        排进队列会把这段时间的录制操作全卡住。
+        排进队列会把这段时间的录制操作全卡住。同样只拷 `public_step()` 的结果，
+        否则步骤上的 `_frame` / `_doc` 会把 Playwright 对象带进 deepcopy。
         """
         want = None
         if nos:
@@ -1367,7 +1374,7 @@ class RecordingSession(object):
             for step in getattr(self, '_steps', []) or []:
                 if want is not None and step.get('no') not in want:
                     continue
-                out.append(copy.deepcopy(step))
+                out.append(copy.deepcopy(ir.public_step(step)))
             return out
 
         if lock is None:

@@ -315,5 +315,45 @@ class PlanTest(unittest.TestCase):
         self.assertIn('并在新标签页打开', text)
 
 
+class InternalRefTest(unittest.TestCase):
+    """录制出来的步骤上挂着 `_frame` / `_doc`（Playwright 的 Frame / Document）。
+
+    这两个字段是给拾取和合并判断用的，`public_step()` 会把下划线开头的键过滤掉，
+    所以快照和存档一直没暴露问题。但分组/起名以前是**直接 deepcopy 原始步骤**，
+    于是顺着 `_frame` 把 Frame 内部的对象也拷了进去，接口报
+    「服务器内部错误：cannot pickle '_queue.SimpleQueue' object」。
+
+    复现时用一个真的 SimpleQueue 当替身：它和真 Frame 一样不可序列化，
+    只要代码里还有裸 deepcopy，这里就会失败。
+    """
+
+    def _session_with_refs(self):
+        import queue
+        steps = [step(1, 'goto'), step(2, 'click', '登录')]
+        steps[1]['_frame'] = queue.SimpleQueue()
+        steps[1]['_doc'] = object()
+        return make_session(steps)
+
+    def test_grouping_ignores_internal_refs(self):
+        out = self._session_with_refs().steps_for_grouping()
+        self.assertEqual([1, 2], [s['no'] for s in out])
+        self.assertNotIn('_frame', out[1])
+        self.assertNotIn('_doc', out[1])
+        # 业务字段要还在：分组靠 alias / snap / type 说话。
+        self.assertEqual('登录', out[1]['target']['alias'])
+
+    def test_naming_ignores_internal_refs(self):
+        out = self._session_with_refs().steps_for_naming([2])
+        self.assertEqual([2], [s['no'] for s in out])
+        self.assertNotIn('_frame', out[0])
+
+    def test_returned_steps_are_independent_copies(self):
+        """仍然要是深拷贝：读的时候录制线程可能正在改同一个 dict。"""
+        session = self._session_with_refs()
+        out = session.steps_for_grouping()
+        out[1]['target']['alias'] = '改过了'
+        self.assertEqual('登录', session._steps[1]['target']['alias'])
+
+
 if __name__ == '__main__':
     unittest.main()
