@@ -174,16 +174,27 @@ primary secondary small large left right center middle inner outer
 header footer body title name label icon image wrap main side dark light
 """.split())
 
-# 组件库给自己所有组件都打的前缀（ant-badge、el-input、t-icon…）：全站同名，
-# 唯一也只能说明「页面上只有一个」，不能说明是哪一个。Angular 的 _ngcontent-xxx
-# 更是每个元素都有，必须挡掉——它对定位零信息量，却会把每条候选都命中一遍。
+# 组件库的 class 前缀分两类，处理方式也不同：
+#
+# ① 构建哈希型（css-1l86wfl、sc-bdVaJa、_ngcontent-c12、ng-tns-c1-0）：
+#    名字本身就是哈希 / 实例序号，换个版本或换次渲染就变，生成出来只会误导，直接丢掉。
+#
+# ② 语义型（v-field__input、el-input__inner、ant-btn-primary、t-icon）：
+#    以前也一起丢掉，理由是「全站同名，唯一也只能说明页面上只有一个」。但那是个
+#    「唯一性」的结论，不是「这名字没用」的结论：**组件库的 class 不依赖元素在第几个位置**，
+#    而 css 结构路径（div:nth-of-type(4) > …）一改布局就指到别人。所以现在照常生成候选，
+#    只标一个 vendor（界面提示「组件库类名」），排在自己写的 class 名字之后、css 之前。
+#    唯一的时候照样会被采用——这正是「class 比 css 稳」的那一半价值。
 #
 # 分隔符必须写进正则：只写 `t` 会把 tab / title / tooltip 全吃掉，只写 `el`
 # 会把 element-xxx 吃掉——前缀再准，少了边界就是一场误伤。
-_CLASS_VENDOR = re.compile(
-    r'^(?:_ng(?:content|host)|'
-    r'(?:ant|antd|arco|el|iv|van|nut|t|mui|chakra|semi|swiper|slick|leaflet|monaco|ace|'
-    r'sc|css|emotion|styled|jsx|ng|v|vue)[-_])',
+_CLASS_VENDOR_HASH = re.compile(
+    r'^(?:_ng(?:content|host)|ng-|sc-|css-|emotion-|styled-|jsx-|svelte-)',
+    re.I,
+)
+_CLASS_VENDOR_UI = re.compile(
+    r'^(?:ant|antd|arco|el|iv|van|nut|t|mui|chakra|semi|swiper|slick|leaflet|monaco|ace|'
+    r'v|vue)[-_]',
     re.I,
 )
 # 名字本身要有点信息量：至少 4 个字母，且有一个片段长到不可能是 md / sm / xl 这种缩写。
@@ -250,10 +261,16 @@ def class_stem(token):
     # 这些恰好也都是 Tailwind 的写法，顺手挡掉。
     if any(ch in token for ch in '[]()/:\\"\'=~^$*+|!@#%&{},;<>'):
         return None, False
-    if _CLASS_VENDOR.match(token):
+    if _CLASS_VENDOR_HASH.match(token):
         return None, False
 
     if '_' in token:
+        # 双下划线是 BEM 的「元素」分隔符（v-field__input、el-input__inner），
+        # 后面跟的是元素名，不是构建哈希。不先认这一步的话，input / inner 会被
+        # 当成「短短的小写串」剥掉，剩个 `v-field_` 去 *= 匹配——一条候选横跨同一个
+        # 组件的所有子元素，命中数虚高，反而不如直接写整词。
+        if '__' in token:
+            return (token, True) if _class_ok(token) else (None, False)
         parts = token.split('_')
         # 从第一个「后面全是哈希/行号」的位置切开：_name_hash_31 → _name_
         for i in range(1, len(parts)):
@@ -284,11 +301,22 @@ def class_stem(token):
     return (token, True) if _class_ok(token) else (None, False)
 
 
+def is_vendor_class(stem):
+    """这个 class 名字是组件库给的（v-field__input、el-input__inner），不是项目的命名。
+
+    照样当候选生成，只用来排位和提示：组件库的名字描述的是「这是个什么控件」，
+    项目自己的名字才描述「这是哪一个」。前者比 css 结构路径稳（不依赖位置），
+    但比项目自己的 class 泛（同一个弹窗里五个输入框都叫 v-field__input）。
+    """
+    return bool(_CLASS_VENDOR_UI.match(stem or ''))
+
+
 def class_stems(raw):
-    """一个元素的 class 属性 → 最多两条 [(stem, exact)]，长的（更具体的）在前。
+    """一个元素的 class 属性 → 最多两条 [(stem, exact)]，项目自己的名字在前。
 
     同一元素上 `_itemMenu_ _itemMenuIcon_` 这种父子组件同时挂的情况很常见，
-    取名字最长的那个才指向真正的那个组件。
+    取名字最长的那个才指向真正的那个组件；但「项目自己的」永远排在「组件库的」前面——
+    后者更泛（v-field__input 是这个弹窗里所有输入框共有的），先给用户看更具体的那条。
     """
     out = []
     seen = set()
@@ -298,7 +326,7 @@ def class_stems(raw):
             continue
         seen.add(stem)
         out.append((stem, exact))
-    out.sort(key=lambda item: -len(item[0]))
+    out.sort(key=lambda item: (is_vendor_class(item[0]), -len(item[0])))
     return out[:CLASS_STEM_MAX]
 
 
@@ -559,10 +587,19 @@ def build_specs(snap):
     # ---- class 名字候选：两套框架各一条 ----
     # 放在语义候选之后、css 结构路径之前（顺序由 PRIORITY 决定，与这里的追加顺序无关）。
     # 只对「class 里有名字」的元素生成：见 class_stem 的判据。
+    # 组件库的名字（v-field__input / el-input__inner）也生成，但打 vendor 标记：
+    # 它比 css 结构路径稳（不依赖位置），比项目自己的 class 泛（同一个弹窗里的输入框共有），
+    # 所以排在自己写的名字之后，界面上也标出来让人知道这条是「控件类型」而不是「哪一个」。
     for stem, exact in class_stems(snap.get('class_raw')):
-        specs.append(_pw_spec('class_part', 'locator', [class_selector(stem, exact)]))
-        specs.append(_spec('rf_class_part', 'locator', ['xpath=' + class_xpath(stem, exact)],
-                           'rf class:' + stem))
+        vendor = is_vendor_class(stem)
+        pw_spec = _pw_spec('class_part', 'locator', [class_selector(stem, exact)])
+        rf_spec = _spec('rf_class_part', 'locator', ['xpath=' + class_xpath(stem, exact)],
+                        'rf class:' + stem)
+        if vendor:
+            pw_spec['vendor'] = True
+            rf_spec['vendor'] = True
+        specs.append(pw_spec)
+        specs.append(rf_spec)
 
     # ---- Robot Framework 组：把同一份快照里的每个语义信号投影成等价 xpath ----
     # 只投影「可证明等价」的属性（testid / id / name / aria-label / placeholder / label 关联 / 文本），
@@ -849,6 +886,10 @@ def prefer_key(candidate, framework):
         order, floor = PW_KINDS, PW_KINDS.index('class_part')
     kind = candidate.get('kind')
     idx = order.index(kind) if kind in order else len(order)
+    if candidate.get('vendor'):
+        # 组件库的 class（v-field__input）：同是 class，但比项目自己的名字泛一格。
+        # 往后挪半格，仍然排在同 kind 的项目名字之后、下一个 kind（num_wild / css）之前。
+        idx += 0.25
     if candidate.get('volatile'):
         idx = max(idx, floor + 0.5)
     return idx
@@ -868,6 +909,9 @@ def rank(counted):
 
     def _key(candidate):
         idx = order.get(candidate.get('kind'), len(PRIORITY))
+        if candidate.get('vendor'):
+            # 与 prefer_key 同一套口径：组件库 class 让项目自己的 class 先排。
+            idx += 0.25
         if candidate.get('volatile'):
             idx = max(idx, order['class_part'] + 0.5)
         return idx

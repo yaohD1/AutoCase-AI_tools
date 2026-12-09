@@ -34,6 +34,7 @@
       <div class="rd-fail-acts">
         <el-button size="small" type="primary" plain :loading="analyzing || analysisRunning"
                    :title="analysisHint" @click="analyzeFailure">
+          <span v-if="!(analyzing || analysisRunning)" class="rd-ai-spark">✦</span>
           {{ analysis && analysis.status === 'done' ? '重新分析' : 'AI 分析' }}
         </el-button>
         <el-button v-if="analysis" size="small" text @click="analysisOpen = !analysisOpen">
@@ -55,6 +56,13 @@
         <span class="rd-ai-meta">
           {{ analysis.model || '（未记录模型）' }}<template v-if="analysis.elapsed"> · {{ analysis.elapsed }}s</template>
         </span>
+        <!-- 失败画面：模型看到的就是这一张。放在头行最右，不占高度；点开看原图，
+             对不上结论时能立刻发现是「模型看错了图」还是「结论本身错」。 -->
+        <a v-if="shotUrl && !shotBroken" class="rd-ai-shot" :href="shotUrl" target="_blank"
+           rel="noopener" :title="shotTip">
+          <img :src="shotUrl" alt="失败截图" @error="shotBroken = true" />
+        </a>
+        <span v-if="shotUrl && analysis.vision === false" class="rd-ai-shot-note">模型未看图</span>
       </header>
 
       <div v-if="analysis.status === 'running'" class="rd-ai-pending">
@@ -64,25 +72,47 @@
         {{ analysis.error || '分析失败，稍后再试一次' }}
       </div>
       <div v-else class="rd-ai-body">
-        <p class="rd-ai-reason">{{ analysis.reason || '（模型没有给出结论）' }}</p>
-        <p v-if="analysis.detail" class="rd-ai-detail">{{ analysis.detail }}</p>
+        <!-- 只回答三件事：报错什么意思、为什么失败、怎么改。
+             依据和代码 diff 收在下面那一行按钮后面——报错原文和脚本行在界面上已经
+             显示着，重复摆出来只会让人多读一遍。 -->
+        <p v-if="analysis.detail" class="rd-ai-line">
+          <span class="rd-ai-k">报错</span>
+          <span class="rd-ai-mean">{{ analysis.detail }}</span>
+        </p>
+        <p class="rd-ai-line">
+          <span class="rd-ai-k">原因</span>
+          <span class="rd-ai-reason">{{ analysis.reason || '（模型没有给出结论）' }}</span>
+        </p>
 
-        <div v-if="analysis.evidence && analysis.evidence.length" class="rd-ai-block">
-          <div class="rd-ai-label">依据</div>
-          <ul class="rd-ai-list">
-            <li v-for="(item, i) in analysis.evidence" :key="i">{{ item }}</li>
-          </ul>
+        <div v-if="analysis.fixes && analysis.fixes.length" class="rd-ai-fixes">
+          <div v-for="(fix, i) in analysis.fixes" :key="i" class="rd-ai-fix-row">
+            <span class="rd-ai-num">{{ FIX_NUM[i] || i + 1 }}</span>
+            <span class="rd-ai-fix-text">
+              {{ fix.label }}
+              <span v-if="fix.advice" class="rd-ai-sep">·</span>{{ fix.advice }}
+            </span>
+          </div>
         </div>
 
-        <div v-if="analysis.fixes && analysis.fixes.length" class="rd-ai-block">
-          <div class="rd-ai-label">建议</div>
-          <div v-for="(fix, i) in analysis.fixes" :key="i" class="rd-ai-fix">
-            <div class="rd-ai-fix-title">
-              {{ fix.label || '修改建议' }}<span v-if="fix.where" class="rd-ai-where"> · {{ fix.where }}</span>
+        <button v-if="hasDeep" type="button" class="rd-ai-more" @click="aiDetailOpen = !aiDetailOpen">
+          {{ aiDetailOpen ? '收起依据与改法' : deepLabel }}
+          <span :class="['rd-ai-caret', { 'is-open': aiDetailOpen }]">›</span>
+        </button>
+
+        <div v-if="aiDetailOpen && hasDeep" class="rd-ai-deep">
+          <div v-if="analysis.evidence && analysis.evidence.length" class="rd-ai-block">
+            <div class="rd-ai-label">依据</div>
+            <ul class="rd-ai-list">
+              <li v-for="(item, i) in analysis.evidence" :key="i">{{ item }}</li>
+            </ul>
+          </div>
+          <div v-if="codeFixes.length" class="rd-ai-block">
+            <div class="rd-ai-label">脚本改法</div>
+            <div v-for="(fix, i) in codeFixes" :key="i" class="rd-ai-fix">
+              <div v-if="fix.where" class="rd-ai-where">{{ fix.where }}</div>
+              <pre v-if="fix.before" class="rd-ai-code bad">- {{ fix.before }}</pre>
+              <pre v-if="fix.after" class="rd-ai-code good">+ {{ fix.after }}</pre>
             </div>
-            <pre v-if="fix.before" class="rd-ai-code bad">- {{ fix.before }}</pre>
-            <pre v-if="fix.after" class="rd-ai-code good">+ {{ fix.after }}</pre>
-            <p v-if="fix.advice" class="rd-ai-advice">{{ fix.advice }}</p>
           </div>
         </div>
       </div>
@@ -159,11 +189,21 @@
             </div>
           </div>
         </div>
+        <!-- 校验没通过：toast 三秒就消失，这里常驻一条，把 robot 的原话摊开
+             （关键字名、以及它建议的正确写法），能定位到行就把行号一起标出来。 -->
+        <div v-if="editing && saveFail" class="rd-save-fail">
+          <span class="rd-save-fail-txt">
+            <b>语法校验没通过</b>，文件没改动。
+            <template v-if="saveFail.line">第 {{ saveFail.line }} 行：</template>{{ saveFail.message }}
+          </span>
+          <button type="button" class="rd-save-fail-x" title="关闭" @click="saveFail = null">×</button>
+        </div>
         <div v-if="editing" class="rd-code-body rd-edit">
           <!-- 行号单独一列，跟着 textarea 一起滚。改代码时最需要的就是「我现在在第几行」，
                而这正是报错里给的那个数字。 -->
           <div ref="editLnEl" class="rd-edit-ln">
-            <span v-for="n in editLineCount" :key="n" class="rd-ln">{{ n }}</span>
+            <span v-for="n in editLineCount" :key="n"
+                  :class="['rd-ln', { 'is-bad': saveFail && saveFail.line === n }]">{{ n }}</span>
             <!-- 文本域底部有 40px 内距（留出最后一行贴着底边也能点），行号列补同样的高度，
                  否则滚到文件末尾时行号会提前停住，和代码错开。 -->
             <span class="rd-edit-ln-pad"></span>
@@ -227,7 +267,7 @@ const router = useRouter()
 
 const EMPTY = { status: 'starting', steps: [], index: 0, total: 0, current: null,
                 error: null, drift: [], browser: null, file: '', test: '', mode: 'pause',
-                breaks: [], frame: null, analysis: null }
+                breaks: [], frame: null, shot: '', analysis: null }
 const state = ref({ ...EMPTY })
 const codeLines = ref([])
 const codeError = ref('')
@@ -255,6 +295,10 @@ const editHint = computed(() => (canEdit.value
   ? '改完保存，先用项目自己的解释器校验语法，再重新开始'
   : '执行中不能改，先暂停或停止'))
 const editLineCount = computed(() => draft.value.split('\n').length)
+// 校验没通过时留在代码区：toast 三秒就没了，用户回头想「刚才是哪行」就没了依据。
+// line 是能定位到的那一行（关键字不存在时按关键字名反查），定位不到就是 0。
+const saveFail = ref(null)
+watch(draft, () => { if (saveFail.value) saveFail.value = null })
 const dirty = computed(() => editing.value
   && draft.value !== codeLines.value.map(line => line.text).join('\n'))// 断点：步骤号集合。前端是唯一真相，每次增删都把完整列表推给后端，
 // 不做增量——连点两下时增量容易丢事件，而断点是用户能直接看见的东西。
@@ -277,11 +321,39 @@ const analysis = computed(() => state.value.analysis || null)
 const analyzing = ref(false)
 // 面板默认展开：点了按钮就是想看结论，再让用户点一次「展开」没道理。
 const analysisOpen = ref(true)
+// 依据和代码改法默认收起来：面板上只留「报错什么意思 / 为什么 / 怎么改」三行。
+// 想看证据（比如想确认那 518ms 是不是等待没生效）再点开。
+const aiDetailOpen = ref(false)
 const CONF_TEXT = { high: '高', medium: '中', low: '低' }
 const confidenceText = computed(() => CONF_TEXT[analysis.value?.confidence] || '')
 // 后端在跑分析时按钮也要转：POST 立刻返回（202），只靠 analyzing 会一秒就停，
 // 看起来像点了个寂寞。
 const analysisRunning = computed(() => analysis.value?.status === 'running')
+// 依据 / 代码改法只在「真有东西」时才给入口：模型经常两样都不给。
+const codeFixes = computed(() => (analysis.value?.fixes || [])
+  .filter(fix => fix.before || fix.after || fix.where))
+const hasDeep = computed(() => !!((analysis.value?.evidence || []).length || codeFixes.value.length))
+const deepLabel = computed(() => {
+  const parts = []
+  const n = (analysis.value?.evidence || []).length
+  if (n) parts.push(`依据 ${n} 条`)
+  if (codeFixes.value.length) parts.push('脚本改法')
+  return parts.join(' · ') || '详情'
+})
+const FIX_NUM = ['①', '②', '③']
+// 分析时用的那张失败截图。后端只回相对运行目录的路径，这里拼成产物地址
+// （和运行记录页同一个读图接口，<img> 能直接用）。
+// 老的分析结果没有 shot 字段，退回 state.shot——不然重分析之前面板上什么都不显示。
+const shotUrl = computed(() => {
+  const rel = analysis.value?.shot || state.value?.shot || ''
+  return rel && runId.value ? api.testRunArtifactUrl(runId.value, rel) : ''
+})
+// 产物只留最近 20 次运行：老运行的截图已经被清掉了，别在头行留一个破图标。
+const shotBroken = ref(false)
+watch(shotUrl, () => { shotBroken.value = false })
+const shotTip = computed(() => (analysis.value?.vision === false
+  ? '失败时的画面。当前模型没有开启图片输入，这次结论只依据文字'
+  : '失败时的画面，AI 分析参考的就是这一张；点开看原图'))
 const analysisHint = computed(() => (analyzing.value || analysisRunning.value
   ? '正在分析，别重复点'
   : '让模型看这一步的错误、脚本原文和失败截图，给出原因和改法（不改脚本）'))
@@ -290,6 +362,7 @@ async function analyzeFailure() {
   if (analyzing.value || analysisRunning.value || !runId.value) return
   analyzing.value = true
   analysisOpen.value = true
+  aiDetailOpen.value = false
   try {
     const { data } = await api.analyzeDebugRun(runId.value)
     // 后端立刻回「运行中」的快照，先摆上去：按钮转着、界面什么都不变会让人以为没点到。
@@ -463,6 +536,7 @@ function startEdit() {
   // 滚动位置得原样带过去，否则一进编辑就回到第一行，看代码的人会当场丢上下文。
   const keepScroll = codeEl.value ? codeEl.value.scrollTop : 0
   draft.value = codeLines.value.map(line => line.text).join('\n')
+  saveFail.value = null
   editing.value = true
   nextTick(() => {
     const el = editEl.value
@@ -525,6 +599,7 @@ function cancelEdit() {
   if (dirty.value && !window.confirm('放弃这次的修改？')) return
   editing.value = false
   draft.value = ''
+  saveFail.value = null
 }
 
 function syncEditScroll() {
@@ -560,10 +635,36 @@ async function saveAndRun() {
     await restart({ keepBreaks: false })
   } catch (error) {
     // 校验没过时后端根本没写盘，停在编辑态，光标和内容都还在。
-    ElMessage.error(errorText(error))
+    const message = errorText(error)
+    // robot dryrun 只给关键字名、不给行号，这里按名字反查一次：
+    // 单元格之间是两个以上空格或 Tab，拆开第一格就是关键字名。
+    const hit = /No keyword with name '([^']+)'/.exec(message)
+    saveFail.value = { message, line: lineOfKeyword(hit && hit[1]) }
+    scrollToLine(saveFail.value.line)
   } finally {
     saving.value = false
   }
+}
+
+function lineOfKeyword(name) {
+  if (!name) return 0
+  const rows = draft.value.split('\n')
+  for (let i = 0; i < rows.length; i += 1) {
+    const cells = rows[i].trim().split(/\s{2,}|\t+/)
+    if (cells[0] === name) return i + 1
+  }
+  return 0
+}
+
+function scrollToLine(line) {
+  if (!line) return
+  nextTick(() => {
+    const box = editEl.value
+    if (!box) return
+    // 行高固定 20px（.rd-edit-box 的 line-height），往上留三行让上下文露出来。
+    box.scrollTop = Math.max(0, (line - 4) * 20)
+    syncEditScroll()
+  })
 }
 
 async function restorePrev() {
@@ -771,6 +872,19 @@ onBeforeUnmount(() => {
 .rd-fail-hint { margin-top: 4px; font-size: 12px; color: var(--muted); line-height: 1.5; }
 /* 分析按钮靠右：横幅正文可能很长，按钮不能跟着换行跑到中间去。 */
 .rd-fail-acts { margin-left: auto; flex: none; display: flex; align-items: flex-start; gap: 4px; }
+/* 描边小按钮：全局修好 plain 之后底色已经是浅主色，这里只把底色收到全透明、
+   字提亮一档，避免在红色横幅上又叠一层蓝调色块。 */
+.rd-fail-acts :deep(.el-button--primary.is-plain) {
+  background: transparent;
+  border-color: rgba(10, 132, 255, .5);
+  color: var(--accent-ink);
+}
+.rd-fail-acts :deep(.el-button--primary.is-plain:not(.is-disabled):hover) {
+  background: var(--accent-soft);
+  border-color: rgba(10, 132, 255, .7);
+  color: var(--accent-ink);
+}
+.rd-ai-spark { margin-right: 4px; font-size: 11px; }
 
 /* AI 分析结果：横幅下面一块独立区域，内容长了自己滚，不挤代码区。 */
 .rd-ai {
@@ -794,36 +908,53 @@ onBeforeUnmount(() => {
   margin-left: auto; font-size: 11.5px; color: var(--muted);
   font-family: var(--mono, ui-monospace, monospace);
 }
+/* 失败截图缩略图：24px 见方，只证明「分析时看的是这张」，要看细节点开原图。
+   放头行是为了不把面板撑高——用户要的是结论，不是一张图占掉三行。 */
+.rd-ai-shot {
+  flex: none; width: 24px; height: 24px; border-radius: 4px; overflow: hidden;
+  border: 1px solid var(--line-soft); background: var(--bg-sunken);
+  display: block; line-height: 0;
+}
+.rd-ai-shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.rd-ai-shot:hover { border-color: var(--accent-ink); }
+.rd-ai-shot-note { flex: none; font-size: 11px; color: var(--muted); white-space: nowrap; }
 .rd-ai-pending { margin-top: 8px; font-size: 12.5px; color: var(--muted); line-height: 1.7; }
 .rd-ai-pending.bad { color: var(--danger); }
-.rd-ai-body { margin-top: 8px; }
-.rd-ai-reason { font-size: 13.5px; font-weight: 600; color: var(--ink); line-height: 1.6; }
-.rd-ai-detail {
-  margin-top: 6px; font-size: 12.5px; color: var(--ink-2); line-height: 1.75;
-  white-space: pre-wrap;
+.rd-ai-body { margin-top: 8px; max-width: 780px; }
+/* 报错 / 原因：左边一个 28px 的标签列，两行对齐；标签列固定宽度比用 em 空格稳。 */
+.rd-ai-line { display: flex; gap: 8px; margin: 0 0 3px; }
+.rd-ai-k { flex: none; width: 28px; font-size: 11.5px; color: var(--muted); line-height: 1.75; }
+.rd-ai-mean { font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
+.rd-ai-reason { font-size: 13.5px; font-weight: 600; color: var(--ink); line-height: 1.65; }
+/* 建议和上面两行左对齐（跳过 28px 标签列 + 8px 间距），读起来是一列。 */
+.rd-ai-fixes { margin: 6px 0 0 36px; display: flex; flex-direction: column; gap: 3px; }
+.rd-ai-fix-row { display: flex; gap: 6px; font-size: 12.5px; line-height: 1.7; color: var(--ink-2); }
+.rd-ai-num { flex: none; font-size: 11.5px; line-height: 1.85; color: var(--accent-ink); }
+.rd-ai-fix-text { min-width: 0; }
+.rd-ai-sep { margin: 0 4px; color: var(--faint); }
+.rd-ai-more {
+  margin: 8px 0 0 36px; padding: 0; border: 0; background: transparent;
+  color: var(--accent-ink); font-size: 11.5px; line-height: 1.6;
+  display: inline-flex; align-items: center; gap: 3px;
 }
+.rd-ai-more:hover { text-decoration: underline; }
+.rd-ai-caret { display: inline-block; transition: transform .15s; }
+.rd-ai-caret.is-open { transform: rotate(90deg); }
+.rd-ai-deep { margin: 8px 0 0 36px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
 .rd-ai-block { margin-top: 10px; }
 .rd-ai-label { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
-.rd-ai-list { margin: 0; padding-left: 18px; }
-.rd-ai-list li {
-  font-size: 12.5px; color: var(--ink-2); line-height: 1.7;
-  font-family: var(--mono, ui-monospace, monospace); word-break: break-all;
-}
-.rd-ai-fix {
-  margin-top: 8px; padding: 8px 10px;
-  border: 1px solid var(--line-soft); border-radius: 6px; background: var(--bg-sunken);
-}
-.rd-ai-fix-title { font-size: 12.5px; font-weight: 600; color: var(--ink); }
-.rd-ai-where { font-weight: 400; color: var(--muted); }
+.rd-ai-list { margin: 0; padding-left: 16px; }
+.rd-ai-list li { font-size: 12px; color: var(--ink-2); line-height: 1.7; }
+.rd-ai-fix { margin-top: 8px; }
+.rd-ai-where { font-size: 11.5px; color: var(--muted); font-family: var(--mono, ui-monospace, monospace); }
 .rd-ai-code {
-  margin: 6px 0 0; padding: 6px 8px; font-size: 12px;
+  margin: 5px 0 0; padding: 6px 8px; font-size: 12px;
   font-family: var(--mono, ui-monospace, monospace);
   white-space: pre-wrap; word-break: break-all;
-  border-radius: 4px; background: var(--bg-card);
+  border-radius: 4px; background: var(--bg-sunken);
 }
 .rd-ai-code.bad { color: var(--danger); }
 .rd-ai-code.good { color: var(--ok); }
-.rd-ai-advice { margin: 6px 0 0; font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
 
 .rd-body { flex: 1; display: flex; min-height: 0; }
 
@@ -946,6 +1077,23 @@ onBeforeUnmount(() => {
 /* 编辑态：行号一列 + 文本域一列。字体和行高必须和只读态一致，
    否则「切到编辑」那一下整份代码会跳一格，看不出哪行是刚才失败的那行。 */
 .rd-edit { display: flex; padding: 6px 0 0; overflow: hidden; }
+/* 语法校验失败的常驻提示：顶替原来那条三秒消失的 toast。允许折行，
+   robot 的原话（含「Did you mean: SeleniumLibrary.Press Key」）一个字都不裁。 */
+.rd-save-fail {
+  display: flex; align-items: flex-start; gap: 8px;
+  margin: 8px 14px 0; padding: 6px 10px;
+  border: 1px solid var(--danger); border-radius: 6px;
+  background: var(--danger-soft); color: var(--danger);
+  font-size: 11.5px; line-height: 1.7;
+}
+.rd-save-fail-txt { min-width: 0; word-break: break-word; }
+.rd-save-fail-x {
+  flex: none; padding: 0 2px; border: 0; background: transparent;
+  color: inherit; font-size: 14px; line-height: 1; cursor: pointer;
+}
+.rd-edit-ln .rd-ln.is-bad {
+  background: var(--danger-soft); color: var(--danger); font-weight: 700; opacity: 1;
+}
 /* 左边留 37px：只读态每行有 3px 左边框 + 断点槽 8+14 + gap 12，不补上这几px，
    切过去文字会横向挪一下。 */
 .rd-edit-ln {

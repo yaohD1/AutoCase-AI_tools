@@ -287,10 +287,12 @@ def public_step(step):
         # 前端据此把「唯一但指错」的候选标出来——以前这种候选和真正可靠的看起来一模一样。
         # volatile：这条定位里写着会随页面数据变的数字（916终端总数）。
         # 前端排序时要把它沉底，和在步骤上标「这条会跟着数据失效」都靠这个标记。
+        # vendor：这条名字来自组件库（v-field__input / el-input__inner），不是项目自己的命名。
+        # 界面据此标出「组件库类名」——能选，但要知道它描述的是控件类型而不是哪一个元素。
         out['target']['candidates'] = [
             {'kind': c['kind'], 'desc': c['desc'], 'count': c['count'],
              'index': c.get('index'), 'relation': c.get('relation'),
-             'volatile': bool(c.get('volatile'))}
+             'volatile': bool(c.get('volatile')), 'vendor': bool(c.get('vendor'))}
             for c in step['target']['candidates']
         ]
         if step['target'].get('primary'):

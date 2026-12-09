@@ -208,17 +208,20 @@ body.immersive { margin: 0; overflow: hidden; }
   letter-spacing: -0.2px;
   transition: all 0.2s;
 }
-.el-button--primary {
+/* plain 变体必须排除：它靠 --el-color-primary-light-9 之类的浅色变量画底，
+   这里一刀切 background/color 会把底和字都涂成主色（实测调试页「AI 分析」变成
+   一块没有文字的蓝块）。:not(.is-plain) 之后 plain 恢复 Element 自己的浅底 + 主色字。 */
+.el-button--primary:not(.is-plain) {
   background: var(--accent);
   border-color: var(--accent);
   box-shadow: var(--shadow-primary);
 }
-.el-button--primary:hover {
+.el-button--primary:not(.is-plain):hover {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
   box-shadow: var(--shadow-primary-hover);
 }
-.el-button--primary:active {
+.el-button--primary:not(.is-plain):active {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
 }

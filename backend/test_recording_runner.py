@@ -567,5 +567,50 @@ class ReportHtmlTest(unittest.TestCase):
         self.assertIn('没有产生结果', report_html.render(self._run([], status='error')))
 
 
+class DryrunMessageTest(unittest.TestCase):
+    """保存前的语法校验报错要能让人看懂。
+
+    真实事故：脚本里写了 `Press Keys`（SeleniumLibrary 4.x 才有的名字，工作区是
+    3.0.0），保存被拦下，弹窗只有一句「Several failures occurred:」——用户既不知道
+    哪一行，也不知道正确写法，只能猜。
+    """
+
+    OUTPUT = (
+        '==============================================================================\n'
+        '网元列表                                                              \n'
+        '==============================================================================\n'
+        '拓扑管理测试                                                          | FAIL |\n'
+        'Several failures occurred:\n'
+        '\n'
+        "1) No keyword with name 'Press Keys' found. Did you mean:\n"
+        '    SeleniumLibrary.Press Key\n'
+        '\n'
+        "2) No keyword with name 'Press Keys' found. Did you mean:\n"
+        '    SeleniumLibrary.Press Key\n'
+        '------------------------------------------------------------------------------\n'
+        '1 critical test, 0 passed, 1 failed\n'
+    )
+
+    def test_numbered_failures_keep_the_suggestion(self):
+        """编号清单里那句「Did you mean」才是用户要照抄的，不能丢。"""
+        message = runner._dryrun_message(self.OUTPUT, '')
+        self.assertIn("No keyword with name 'Press Keys'", message)
+        self.assertIn('SeleniumLibrary.Press Key', message)
+        # 同一处错误在清单里出现两次，去重后只留一条，并标明共几处。
+        self.assertEqual(message.count('Press Keys'), 1)
+        self.assertIn('共 2 处', message)
+
+    def test_parse_error_still_wins(self):
+        """文件语法错（解析期）不能因为兜底逻辑被编号清单盖住。"""
+        out = ("[ ERROR ] Error in file 'a.robot': Non-existing setting 'Press Keys'.\n"
+               '1) No keyword with name "x" found.\n')
+        self.assertIn('Non-existing setting', runner._dryrun_message(out, ''))
+
+    def test_falls_back_to_reason_after_fail_mark(self):
+        out = ('目标用例    | FAIL |\nVariable ${x} not found.\n'
+               '1 critical test, 0 passed, 1 failed\n')
+        self.assertEqual(runner._dryrun_message(out, ''), 'Variable ${x} not found.')
+
+
 if __name__ == '__main__':
     unittest.main()

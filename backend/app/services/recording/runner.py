@@ -1432,23 +1432,65 @@ def _rf_dryrun(root, path):
     return False, _dryrun_message(result.stdout or '', result.stderr or ''), elapsed
 
 
+def _numbered_failures(lines):
+    """收 `Several failures occurred:` 后面的编号条目。
+
+    每条通常是两行：`1) No keyword with name 'Press Keys' found. Did you mean:` +
+    缩进的建议 `SeleniumLibrary.Press Key`。只拿第一行会把建议丢掉，
+    而建议才是用户要照抄的东西。
+    """
+    out = []
+    for index, line in enumerate(lines):
+        text = line.strip()
+        match = re.match(r'^\d+\)\s+(.*)$', text)
+        if not match:
+            continue
+        item = match.group(1).strip()
+        for nxt in lines[index + 1:]:
+            guess = nxt.strip()
+            if not guess or re.match(r'^\d+\)\s', guess) or guess.startswith('-'):
+                break
+            item = '%s（%s）' % (item, guess)
+            break
+        out.append(item)
+    return out
+
+
 def _dryrun_message(stdout, stderr):
     """从 robot 的输出里挑出真正有用的那几行。
 
     整段控制台有横幅、用例统计，几百字里只有一两行是错因；原样返回会撑爆提示框。
-    dryrun 的失败原因有三种写法，都要认：
+    dryrun 的失败原因有四种写法，都要认：
       - `[ ERROR ] Error in file '...': ...`（解析期）
-      - `用例名 | FAIL |` 的下一行 `No keyword with name '...' found.`（关键字解析期）
+      - `Several failures occurred:` + `1) No keyword with name ...`（关键字解析期，
+        多条错误并列时只会给出这一句，真正的原因在编号清单里）
+      - `用例名 | FAIL |` 的下一行 `No keyword with name '...' found.`（单条）
       - 什么都没有，只剩统计（此时退回最后几行，总比空着强）
     """
     lines = (stdout + '\n' + stderr).splitlines()
+    errors = []
+    for line in lines:
+        text = line.strip()
+        if '[ ERROR ]' in text:
+            errors.append(text.replace('[ ERROR ]', '').strip())
+    if errors:
+        return ' / '.join(errors[:3])[:400]
+
+    # 编号清单优先于 FAIL 行：FAIL 行后面那句「Several failures occurred:」不含任何
+    # 有效信息，用户看完仍然不知道哪一行、哪个关键字不对。
+    numbered = _numbered_failures(lines)
+    if numbered:
+        counts = {}
+        for item in numbered:
+            counts[item] = counts.get(item, 0) + 1
+        picked = [item + ('（共 %d 处）' % count if count > 1 else '')
+                  for item, count in counts.items()]
+        return ' / '.join(picked[:3])[:400]
+
     picked = []
     for index, line in enumerate(lines):
         text = line.strip()
         if not text:
-            continue
-        if '[ ERROR ]' in text:
-            picked.append(text.replace('[ ERROR ]', '').strip())
             continue
         # 失败用例那一行的下一行才是原因。取到分隔线或统计行为止。
         if text.endswith('| FAIL |') and not re.match(r'^\d+\s', text):

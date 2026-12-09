@@ -131,7 +131,7 @@
           </div>
 
           <div v-for="file in fileGroups" :key="file.path" :class="['file-group', { 'is-focus': isFocused(file.path) }]">
-            <div :class="['file-row', { 'is-open': isFileOpen(file.path), 'is-flat': isFlat(file) }]">
+            <div :class="['file-row', { 'is-open': isFileOpen(file), 'is-flat': isFlat(file) }]">
               <el-checkbox
                 size="small"
                 :model-value="checkState(file.cases) === 'all'"
@@ -139,7 +139,7 @@
                 @change="value => toggleMany(file.cases, value)"
               />
               <button type="button" class="file-label" :title="fileTip(file)" @click="onFileClick(file)">
-                <span v-if="!isFlat(file)" :class="['tree-caret', { 'is-open': isFileOpen(file.path) }]">›</span>
+                <span v-if="!isFlat(file)" :class="['tree-caret', { 'is-open': isFileOpen(file) }]">›</span>
                 <span class="file-text">
                   <span class="file-name">{{ file.name }}</span>
                   <span v-if="flatTitle(file)" class="file-sub">{{ flatTitle(file) }}</span>
@@ -162,7 +162,7 @@
               </span>
             </div>
 
-            <div v-if="isFileOpen(file.path)" class="case-list">
+            <div v-if="isFileOpen(file)" class="case-list">
               <label
                 v-for="item in file.cases"
                 :key="item.id"
@@ -1150,8 +1150,12 @@ function toggleDir(path) {
 // 命中文件太多（宽泛关键词）时不展开，否则一次铺出上百条用例反而更看不清。
 const searchExpands = computed(() => searching.value && fileGroups.value.length <= 30)
 
-function isFileOpen(path) {
-  return searchExpands.value || expandedFiles.has(path)
+// 压平的文件没有「展开」这回事：只有一条用例，展开也只是把同一条用例再画一遍。
+// 之前这里的判据只看 path，生成后跳过来会把命中的文件塞进 expandedFiles，
+// 于是同一个文件既画了压平行、又画了子列表——看起来就像又长出一层文件夹。
+function isFileOpen(file) {
+  if (isFlat(file)) return false
+  return searchExpands.value || expandedFiles.has(file.path)
 }
 
 // ---------- 单用例文件压平 ----------

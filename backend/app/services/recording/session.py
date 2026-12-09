@@ -184,6 +184,7 @@ def _candidate_rows(candidates, info, framework):
         'count': candidate.get('count'),
         'relation': candidate.get('relation'),
         'volatile': bool(candidate.get('volatile')),
+        'vendor': bool(candidate.get('vendor')),
         'adopted': candidate.get('desc') == adopted,
     } for candidate in pool_for(framework, candidates)]
 
@@ -5401,6 +5402,9 @@ class RecordingSession(object):
             # 界面上明明有一条不含数字的候选，选出来的却还是那条会跟着数据变的。
             if spec.get('volatile'):
                 item['volatile'] = True
+            # vendor 同理：组件库的 class 名字（v-field__input）要能被排序和界面看见。
+            if spec.get('vendor'):
+                item['vendor'] = True
             if index is not None:
                 item['index'] = index
             if relation:
@@ -5944,16 +5948,99 @@ class RecordingSession(object):
                 pass
         return {'ok': True}
 
+    def _top_up_candidates(self, step, target, frame, framework):
+        """按「现在的规则」把快照重新投影一遍，补上候选里还没有的那几条。
+
+        为什么需要：候选是录制那一刻按当时的规则算好存进草稿的。规则改进之后——
+        比如组件库的 class 名字（v-field__input / el-input__inner）以前被整类当成噪音丢掉——
+        老步骤不会自己长出新候选，于是「定位详情」里明明该有一条不依赖结构位置的定位，
+        用户却只能看到 id 和 css。这里只补缺的：已有候选、主定位、手动选定一律不动。
+
+        新候选必须带 relation：只按「命中几个」判断会重演「唯一但指错了人」。
+        录制时靠 recorder.js 给目标元素打的临时属性算，这里用同一个属性重打一次
+        （元素还是用当前采用的那条定位 + 序号找回来），算完只清掉自己这一批标记，
+        不碰录制线程可能还挂着的标记。
+
+        页面已经不是录它的那一页（URL 变了）就什么都不做：拿新页面重数只会得到 0，
+        把候选写坏正是「停止录制时自动复核」那次事故的成因。
+        """
+        snap = target.get('snap')
+        if not isinstance(snap, dict) or not snap:
+            return 0
+        if not self._same_page(step.get('_doc'), frame):
+            return 0
+        try:
+            fresh = build_specs(snap)
+        except (TypeError, ValueError, KeyError):
+            # 快照来自旧版本或人工改过：不因为一条坏数据卡住定位详情。
+            return 0
+        with self._lock:
+            have = {(c.get('kind'), c.get('desc')) for c in target.get('candidates') or []}
+        missing, seen = [], set(have)
+        for spec in fresh:
+            key = (spec['kind'], spec['desc'])
+            if key in seen:
+                continue
+            seen.add(key)
+            missing.append(spec)
+        if not missing:
+            return 0
+        info = emit._locator_info(target, framework)
+        if not info or not info.get('spec'):
+            return 0
+        try:
+            locator = build_locator(frame, info['spec'])
+            count = locator.count()
+        except Exception:  # noqa: BLE001 - frame 已销毁 / 页面已关
+            return 0
+        if count <= 0:
+            # 当前页面上找不到这个元素：补出来的候选没有可信的 relation，不如不补。
+            return 0
+        index = info.get('nth')
+        if not isinstance(index, int) or not 0 <= index < count:
+            index = 0
+        mark = 'topup'
+        try:
+            locator.nth(index).evaluate(
+                '(el, m) => el.setAttribute(%r, m)' % TARGET_MARK_ATTR, mark)
+        except Exception:  # noqa: BLE001 - 标不上就没有 relation，宁可不补
+            return 0
+        # keep_mark：_count 默认算完会清掉页面上所有标记，那会把录制线程正在用的
+        # 预计数标记一起抹掉（之后会被当成「元素已被点走」）。自己这批自己清。
+        counted = self._count(frame, missing, mark=mark, keep_mark=True)
+        try:
+            frame.evaluate(
+                "() => document.querySelectorAll('[%s=\"%s\"]').forEach("
+                "el => el.removeAttribute('%s'))" % (TARGET_MARK_ATTR, mark, TARGET_MARK_ATTR))
+        except Exception:  # noqa: BLE001
+            pass
+        added = [item for item in counted if (item.get('count') or 0) > 0]
+        if not added:
+            return 0
+        with self._lock:
+            target['candidates'] = list(target.get('candidates') or []) + added
+        return len(added)
+
     def _locate_now(self, no, framework='playwright-ts'):
         """这一步采用的定位 + 它此刻在当前页面上的状态（存在 / 唯一 / 可见）。
 
         **「采用」必须和生成脚本同口径**：直接问 `emit._locator_info`，不在这儿另写
         一份「哪条最好」的判断——两份判断迟早会变成「弹窗说 A、生成写 B」。
 
-        只读：不改任何录制数据。副作用只有一次画框（框出来才算真看见）。
+        打开这一步时会顺手把「按现在的规则能生成、但候选里还没有」的定位补进来
+        （见 _top_up_candidates）：候选是录制那一刻存下来的，规则改进了老步骤不会自己长出来。
+        补候选只增不改——已有候选、主定位、手动选定都不动；仍然是一次画框之外的唯一副作用。
         """
         step = self._find_step(no)
         target = step.get('target') or {}
+        frame = step.get('_frame') or self._app_frame()
+        if target and frame is not None:
+            # 必须在算「采用哪条」之前补：否则弹窗里显示的还是补之前挑的那条，
+            # 和用户接下来能点、生成真正会写的那条对不上。
+            try:
+                self._top_up_candidates(step, target, frame, framework)
+            except Exception:  # noqa: BLE001 - 补候选是增强，出错也要能看旧的
+                pass
         info = emit._locator_info(target, framework) if target else None
         base = {
             'no': no,
@@ -5977,7 +6064,6 @@ class RecordingSession(object):
         }
         if not target:
             return dict(base, ok=False, reason='no_target', count=0, exists=False, unique=False)
-        frame = step.get('_frame') or self._app_frame()
         if frame is None:
             return dict(base, ok=False, reason='no_frame', count=0, exists=False, unique=False)
         try:

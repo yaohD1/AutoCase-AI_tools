@@ -11,6 +11,7 @@
 本来就是每秒轮询的，分析进度顺着同一条通道走，不用再开一个轮询。
 """
 import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -23,6 +24,16 @@ MAX_STEPS = 14
 # 一次 20～60 秒（带截图更慢），HTTP 请求扛不住，所以异步 + 轮询。
 ASK_TIMEOUT = 180
 
+# 面板只露三行，超出的部分靠代码裁，不指望模型自觉。
+# 实测：提示词写「reason 不超过 40 字」，模型给了一整段 200 字的推理过程。
+LIMIT_DETAIL = 40          # 报错在说什么
+LIMIT_REASON = 60          # 为什么失败
+LIMIT_EVIDENCE = 3         # 依据最多几条
+LIMIT_EVIDENCE_CHAR = 50   # 每条依据多少字
+LIMIT_FIXES = 2            # 建议最多几条
+LIMIT_LABEL = 24           # 建议标题（一个动作）
+LIMIT_ADVICE = 40          # 一句话说明
+
 SYSTEM_PROMPT = (
     '你是自动化测试排障专家。根据一次 Robot Framework + SeleniumLibrary 调试执行的失败现场，\n'
     '判断这一步为什么失败、怎么改。\n'
@@ -30,26 +41,37 @@ SYSTEM_PROMPT = (
     '材料：框架与环境、用例与文件、失败步骤与耗时、失败关键字链、错误原文、\n'
     '出错行上下文、该关键字的全文、最近几步及其状态；可能附一张失败截图。\n'
     '\n'
-    '硬规则：\n'
-    '1. 先看报错类型再下结论，这几类的修法完全不同：\n'
-    '   · `... not found`：定位没匹配到（可能匹配错了元素，也可能元素根本不在当前页）。\n'
-    '   · `stale element reference`：元素找到过，但句柄在使用前被页面替换（SPA 重渲染）。\n'
-    '   · `element click intercepted`：元素可见，但点击坐标被别的元素盖住（动画未结束、\n'
-    '     遮罩、被其它菜单压住）。\n'
-    '   · `is not currently interactable` / `not user-editable`：元素在，但当时不可编辑。\n'
-    '   · `Timeout` / `timed out`：等的东西一直没出现，先查前置条件（上一步没成功、页面没跳转）。\n'
-    '2. 只依据材料。材料里没有页面 DOM 时，不要编造 XPath/CSS；判定为定位失效就写\n'
-    '   「需要重新录制该步骤或人工核对页面结构」，after 留空。\n'
-    '3. `before` 必须原样引用材料里的那一行（保留缩进）；`after` 给不出就留空字符串。\n'
-    '4. 只输出 JSON，不要输出 JSON 以外的任何内容。\n'
+    '读者是写这条用例的测试工程师，界面就在失败现场旁边。他只想快速知道三件事：\n'
+    '**这个报错是什么意思、为什么失败、怎么改。** 多写一个字都是噪音。\n'
     '\n'
-    '字段：\n'
+    '硬规则：\n'
+    '1. 有截图就先看截图。画面能看到的（遮住按钮的弹窗/菜单/遮罩、加载中、空白页、\n'
+    '   弹窗没关、跳到别的页）以画面为准，别只凭报错猜。画面里没有异常再按报错判断。\n'
+    '2. 全用大白话。不要出现 actionability、隐式等待、DOM 残留、句柄、重渲染这类术语；\n'
+    '   非用不可时用一句人话带过（「元素找到了，但当时不能输入」）。\n'
+    '3. 不解释框架原理，不列举「可能的原因」，不写「建议进一步排查」，不复述报错原文，\n'
+    '   不抄脚本代码行——报错和代码在界面上已经显示着，重复一遍等于让用户读两遍。\n'
+    '4. 先看报错类型再下结论，这几类的修法完全不同：\n'
+    '   · `... not found`：定位没匹配到（可能匹配错了元素，也可能元素根本不在当前页）。\n'
+    '   · `stale element reference`：元素找到过，但用之前被页面换掉了（点了页签、刷新了列表）。\n'
+    '   · `element click intercepted`：元素看得见，但点击位置被别的东西盖住（动画、遮罩、菜单）。\n'
+    '   · `is not currently interactable` / `not user-editable`：元素在，但当时不能输入。\n'
+    '   · `Timeout` / `timed out`：等的东西一直没出现，先查前置条件（上一步没成功、页面没跳转）。\n'
+    '5. 只依据材料。材料里没有页面 DOM 时，不要编造 XPath/CSS；判定为定位失效就写\n'
+    '   「重新录制这一步的定位」，after 留空。\n'
+    '6. `before` 必须原样引用材料里的那一行（保留缩进）；`after` 给不出就留空字符串。\n'
+    '7. 只输出 JSON，不要输出 JSON 以外的任何内容。\n'
+    '\n'
+    '字段（长度是硬上限，超了就砍到能表达意思为止）：\n'
     '  category: 定位失效 / 元素状态 / 等待时序 / 环境不可达 / 前置条件缺失 / 断言过期 / 脚本实现错误 / 测试数据问题 / 其它\n'
     '  verdict: script（要改脚本）/ env（环境或站点）/ data（测试数据）/ unknown\n'
-    '  reason: 一句话结论，不超过 40 字\n'
-    '  detail: 判断依据，要引用材料里的原文\n'
-    '  evidence: 字符串数组，每条是材料里的一句原文\n'
-    '  fixes: 数组，每项 {label, where, before, after, advice}\n'
+    '  detail: 「这个报错在说什么」，一句人话，不超过 30 字。例如「元素找到了，但当时不能输入」。\n'
+    '  reason: 「为什么会这样」，一句人话，不超过 40 字，指到具体元素或步骤。\n'
+    '  evidence: 最多 3 条、每条不超过 40 字。只写界面上看不到、但材料里能验证的事实\n'
+    '    （例如「这一步只花了 518ms，等待没有真正执行」「上一步刚点过保存」）。禁止抄报错原文和代码行。\n'
+    '  fixes: 最多 2 条，每项 {label, where, before, after, advice}。\n'
+    '    label 是要做的动作（不超过 20 字，动词开头）；advice 一句话说明（不超过 30 字）；\n'
+    '    能给出可粘贴的脚本改动才填 before/after，否则留空。\n'
     '  confidence: high / medium / low\n'
 )
 
@@ -132,24 +154,30 @@ def folder_of(run_id):
 def _work(app, run_id, model):
     started = time.monotonic()
     folder = folder_of(run_id)
+    shots = _shots(folder)
     try:
         with app.app_context():
             state = _read_state(folder)
             if not state:
                 raise AnalyzeError('这次调试执行不存在或已被清理')
             packet = _packet(folder, state)
-            reply = _ask(packet, model, _shots(folder))
-            item = _normalize(reply)
+            reply, vision = _ask(packet, model, shots)
+            item = _normalize(reply, state.get('error') or '')
     except Exception as exc:  # noqa: BLE001 - 线程里的异常必须落盘，否则界面永远转圈
         data = _read(folder / 'analysis.json') or {}
         data.update({'status': 'failed',
                      'error': '分析失败：%s' % str(exc)[:300],
+                     'shot': _shot_rel(folder, shots),
                      'finished_at': _now(),
                      'elapsed': round(time.monotonic() - started, 1)})
         _write(folder, data)
     else:
         data = dict(item)
         data.update({'status': 'done', 'model': model, 'error': None,
+                     # 这次分析到底看没看画面：前端据此标注，避免把「只看文字」
+                     # 的结论当成「看过截图」的结论。
+                     'shot': _shot_rel(folder, shots),
+                     'vision': vision,
                      'finished_at': _now(),
                      'elapsed': round(time.monotonic() - started, 1)})
         _write(folder, data)
@@ -159,12 +187,18 @@ def _work(app, run_id, model):
 
 
 def _ask(packet, model, images):
+    """问模型。返回 (结论, 是否真的把截图发出去了)。
+
+    第二个值必须回传：模型不支持图片时这里会**悄悄**退回纯文本再问一次，
+    前端如果不知道，就会把一条只看过文字的结论当成「看过画面」的结论。
+    """
     from flask import current_app
 
     from app.services.oc_text import TextWorker, parse_json
 
     text = json.dumps(packet, ensure_ascii=False)
     worker = TextWorker.shared(current_app.config)
+    vision = bool(images)
     try:
         reply = worker.ask(model, SYSTEM_PROMPT, text, images=images or None,
                            timeout=ASK_TIMEOUT)
@@ -174,7 +208,8 @@ def _ask(packet, model, images):
         if not images:
             raise
         reply = worker.ask(model, SYSTEM_PROMPT, text, timeout=ASK_TIMEOUT)
-    return parse_json(reply)
+        vision = False
+    return parse_json(reply), vision
 
 
 # ---------------------------------------------------------------- 现场
@@ -276,10 +311,27 @@ def _read_script(workspace, rel_file):
 
 def _shots(folder):
     """Selenium 失败时留下的截图。只带最近一张：多张会把提示词撑爆，也容易看混。"""
-    shots = sorted((folder.parent / 'rf-0').glob('selenium-screenshot-*.png'))
+    shots = list((folder.parent / 'rf-0').glob('selenium-screenshot-*.png'))
     if not shots:
         return []
+    # 按修改时间取最新，不能按文件名：字符串里 `-10.png` 排在 `-9.png` 前面，
+    # 多失败几次就会把上一次的画面当成这一次的现场交出去。
+    shots.sort(key=lambda path: path.stat().st_mtime)
     return [str(shots[-1])]
+
+
+def _shot_rel(folder, images):
+    """截图相对运行目录的路径（`rf-0/xxx.png`），前端拼产物地址用。
+
+    相对路径而不是绝对路径：这个值会进 analysis.json 再发给浏览器，
+    本机绝对路径没必要外泄，换台机器也还能用。
+    """
+    if not images:
+        return ''
+    try:
+        return Path(images[-1]).relative_to(folder.parent).as_posix()
+    except ValueError:
+        return ''
 
 
 # ---------------------------------------------------------------- 模型
@@ -315,11 +367,68 @@ def _generated_with(workspace, rel_file):
 
 # ---------------------------------------------------------------- 杂项
 
-def _normalize(reply):
-    """和批量诊断共用一套结果形状，前端两种报告长得一样。"""
+def _normalize(reply, error=''):
+    """和批量诊断共用一套结果形状，但**按面板的字数重新收一遍**。
+
+    提示词里写了字数上限，模型仍然会写成一段话（实测 40 字的要求被写成 200 字），
+    所以长度不能只靠提示词，这里再硬裁一次。面板只露三行：报错含义、失败原因、怎么改。
+
+    另外把「界面上已经有的东西」从依据里剔掉：报错原文在横幅里、脚本行在代码区，
+    再抄一遍等于让用户读两遍。
+    """
     from app.services.recording import diagnose
 
-    return diagnose._normalize(reply)  # noqa: SLF001 - 同一套 JSON 契约
+    item = diagnose._normalize(reply)  # noqa: SLF001 - 同一套 JSON 契约
+
+    item['detail'] = _clip(item.get('detail'), LIMIT_DETAIL)
+    item['reason'] = _clip(item.get('reason'), LIMIT_REASON)
+    item['evidence'] = [
+        text for text in (_clip(line, LIMIT_EVIDENCE_CHAR)
+                          for line in (item.get('evidence') or []))
+        if text and not _is_noise(text, error)
+    ][:LIMIT_EVIDENCE]
+
+    fixes = []
+    for fix in (item.get('fixes') or [])[:LIMIT_FIXES]:
+        fix = dict(fix)
+        fix['label'] = _clip(fix.get('label'), LIMIT_LABEL)
+        fix['advice'] = _clip(fix.get('advice'), LIMIT_ADVICE)
+        fixes.append(fix)
+    item['fixes'] = fixes
+    return item
+
+
+def _clip(text, limit):
+    """按字数硬裁，优先在句末断开——半句话比超长更难受。"""
+    text = ' '.join(str(text or '').split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    for mark in ('。', '；', '！', '？', '，', '；'):
+        at = cut.rfind(mark)
+        if at >= limit * 0.5:
+            return cut[:at + 1]
+    # 省一格给省略号：调用方按 limit 卡长度，多一个字就会溢出一行
+    return text[:limit - 1].rstrip('，、 ') + '…'
+
+
+def _is_noise(text, error):
+    """这条依据是不是「界面上已经写着的东西」。"""
+    text = (text or '').strip()
+    if not text:
+        return True
+    # 报错原文：失败横幅第一行就是它
+    if error and (text in error or error in text):
+        return True
+    if re.search(r'\b\w*(?:Exception|Error)\b', text):
+        return True
+    # 步骤 JSON、脚本行：代码区和左侧步骤表都有
+    if text.startswith('{') or '"no":' in text:
+        return True
+    if re.match(r'^[-+]?\s*(?:Input Text|Input Password|Click Element|Wait Until|'
+                r'Set Selenium|Go To|Sleep|Press Keys|\$\{|#)', text):
+        return True
+    return False
 
 
 def _read_state(folder):

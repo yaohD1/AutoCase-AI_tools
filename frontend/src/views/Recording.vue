@@ -928,37 +928,9 @@
           <el-button text size="small" class="insert-scope-off" @click="setInsertAnchor(null)">回到末尾</el-button>
         </div>
 
-        <!-- 回放状态条：进度、失败原因、继续入口都在这里。
-             失败那一步可能已经被折叠或滚出视野，所以「从这步再跑」不能只挂在行上。 -->
-        <div v-if="replay" :class="['replay-scope', 'is-' + (replay.status || 'running')]">
-          <span class="replay-scope-dot"></span>
-          <template v-if="replayRunning">
-            <span class="replay-scope-text">
-              回放中 · 第 {{ replay.current || 0 }} 步，共 {{ steps.length }} 步
-            </span>
-            <el-button text size="small" :disabled="replayStopping" @click="stopReplay">
-              {{ replayStopping ? '正在停止…' : '停止' }}
-            </el-button>
-          </template>
-          <template v-else-if="replayFailed">
-            <span class="replay-scope-text" :title="replay.error">
-              第 {{ replayFailedNo }} 步失败：{{ shortError(replay.error) }}
-            </span>
-            <span class="replay-scope-actions">
-              <el-button text size="small" @click="focusStep(replayFailedNo)">定位</el-button>
-              <el-button text size="small" @click="replayFrom(replayFailedNo)">从这步再跑</el-button>
-              <el-button text size="small" @click="replayFresh">从头再跑</el-button>
-            </span>
-          </template>
-          <template v-else-if="replayDone">
-            <span class="replay-scope-text">回放通过<template v-if="replay.seconds"> · 用时 {{ replay.seconds }}s</template></span>
-            <el-button text size="small" @click="replayFresh">再跑一遍</el-button>
-          </template>
-          <template v-else>
-            <span class="replay-scope-text">回放已停止</span>
-            <el-button text size="small" @click="replayFresh">从头再跑</el-button>
-          </template>
-        </div>
+        <!-- 回放状态条不在这里：它被放到了步骤列表末尾并吸底（见 </ol> 之后）。
+             放顶上的话会和「已经吸顶的工具栏」抢位置——面板里工具栏四行，再钉一条结论，
+             列表就只剩两三行的可见高度了。 -->
 
         <ol v-if="steps.length || draft" ref="timelineEl" :class="['timeline', { 'is-action-editing': actionEdit.open }]">
           <!-- 落点是「第 1 步之前」时，卡片得长在整个列表上方，不能挂在末尾 -->
@@ -1595,6 +1567,51 @@
           <!-- 工具栏「插入」也没有落点时才落到末尾：有锚点时 openDraft 已经把它带上了。 -->
           <li v-if="draft && !draftSlotNo && draft.afterNo !== 0" id="draft-slot" class="draft-slot"></li>
         </ol>
+
+        <!-- 回放结论条：进度 / 失败原因 / 「全部通过」都在这一条上。
+             以前它在列表**上方**，回放跑到最后一步时列表已经滚到底，它就跟着滚出视野——
+             用户看到的是「全都通过了，但界面上没有任何提示」。现在放到列表末尾并吸底：
+             无论滚到哪一步（包括通过后自动滚回第 1 步）都贴着面板底部，不会被滚走；
+             也不和「本来就吸顶的工具栏」抢那 30px。
+             v-if 走 replayVisible：点「收起」后后端结果仍在，只是不再占版面。 -->
+        <div v-if="replayVisible" :class="['replay-scope', 'is-' + (replay.status || 'running')]">
+          <span class="replay-scope-dot"></span>
+          <template v-if="replayRunning">
+            <span class="replay-scope-text">
+              回放中 · 第 {{ replay.current || 0 }} 步，共 {{ steps.length }} 步
+            </span>
+            <el-button text size="small" :disabled="replayStopping" @click="stopReplay">
+              {{ replayStopping ? '正在停止…' : '停止' }}
+            </el-button>
+          </template>
+          <template v-else-if="replayFailed">
+            <span class="replay-scope-text" :title="replay.error">
+              第 {{ replayFailedNo }} 步失败：{{ shortError(replay.error) }}
+            </span>
+            <span class="replay-scope-actions">
+              <el-button text size="small" @click="focusStep(replayFailedNo)">定位</el-button>
+              <el-button text size="small" @click="replayFrom(replayFailedNo)">从这步再跑</el-button>
+              <el-button text size="small" @click="replayFresh">从头再跑</el-button>
+            </span>
+          </template>
+          <template v-else-if="replayDone">
+            <!-- 通过这一句要说清「几步」：只说「回放通过」等于没说——41 步的录制跑完，
+                 和只跑了第 12–41 步，结论的分量完全不同。 -->
+            <span class="replay-scope-text" :title="replayDoneText">{{ replayDoneText }}</span>
+            <span class="replay-scope-actions">
+              <el-button v-if="replayAllPassed && canPlan" text size="small"
+                         title="停止录制并回到主窗口生成任务书"
+                         @click="goGenerateInConfig">去生成任务书</el-button>
+              <el-button text size="small" @click="replayFresh">从头再跑</el-button>
+              <el-button text size="small" @click="replayDismissed = true">收起</el-button>
+            </span>
+          </template>
+          <template v-else>
+            <span class="replay-scope-text">回放已停止（没跑完，结论只到停下的那一步）</span>
+            <el-button text size="small" @click="replayFresh">从头再跑</el-button>
+            <el-button text size="small" @click="replayDismissed = true">收起</el-button>
+          </template>
+        </div>
 
         <!-- 本次录制落到过哪些页面。页面标签只标在「页面内操作」上，导航步骤一律不标
              （它属于全局菜单，标哪个页面都是错的），所以光看标签会以为没录到页面信息。
@@ -3452,6 +3469,7 @@
               <div class="ld-cands-hint">
                 点一行就用它。命中多个的点一下展开、选第几个（序号从 1 数起，
                 指到序号上会在被测页面里把那个元素框出来）；命不中的（0 个）选了也跑不通，不给点。
+                class 名字不唯一也会列出来——它不依赖元素排在第几个，通常比结构定位（css）稳。
               </div>
               <template v-for="(row, i) in locDetail.data.candidates" :key="i">
                 <button
@@ -3471,6 +3489,7 @@
                   <span v-else-if="locDetail.data.chosen === row.desc" class="ld-cand-adopted is-manual">
                     {{ chosenNthLabel(row) }}
                   </span>
+                  <span v-if="row.vendor" class="ld-cand-vendor">组件库</span>
                   <span v-if="row.volatile" class="ld-cand-vol">含数字</span>
                   <span v-if="row.count > 1" class="ld-cand-multi">选第几个</span>
                   <span :class="['ld-cand-count', { 'is-multi': row.count > 1, 'is-zero': !row.count }]">{{ row.count }} 个</span>
@@ -4646,6 +4665,25 @@ const replayFailed = computed(() => replay.value?.status === 'failed')
 const replayDone = computed(() => replay.value?.status === 'done')
 const replayFailedNo = computed(() => (replay.value?.failed_no ?? null))
 const replayStarting = ref(false)
+// 「收起」只影响这一条要不要占版面：后端那份结论要留着——关掉面板再打开，
+// 用户不该因为自己收过一次就再也看不到「上次是通过的」。
+const replayDismissed = ref(false)
+const replayVisible = computed(() => !!replay.value && !replayDismissed.value)
+// 这次是从第 1 步跑到底，还是「从这步再跑」。只有全跑完才配说「N 步全部通过」，
+// 也只有全跑完才给「去生成任务书」——后半段通过不代表前半段没坏。
+const replayAllPassed = computed(() => {
+  if (!replayDone.value) return false
+  const from = Number(replay.value?.from_no) || 1
+  return from <= 1
+})
+const replayDoneText = computed(() => {
+  if (!replayDone.value) return ''
+  const secs = replay.value?.seconds ? ` · 用时 ${replay.value.seconds}s` : ''
+  const total = steps.value.length || Number(replay.value?.total) || 0
+  if (replayAllPassed.value) return `${total} 步全部通过${secs}`
+  const from = Number(replay.value?.from_no) || 1
+  return `第 ${from}–${total} 步通过（前 ${from - 1} 步这次没跑）${secs}`
+})
 // 点了停止到真正停下之间：同步调用没法中断，只能等当前这一步跑完（最长 10s）。
 // 这段时间按钮必须给反馈，否则看起来就是「点了没反应」。
 const replayStopping = ref(false)
@@ -4663,6 +4701,8 @@ function shortError(text) {
 async function startReplay(options = {}) {
   if (replayStarting.value) return
   replayStarting.value = true
+  // 新的一次回放：上次收起来的结论条要重新出现，否则会以为「这一跑没结果」。
+  replayDismissed.value = false
   try {
     const { data } = await api.startRecordingReplay(options)
     if (data) applySession(data)
@@ -4726,6 +4766,14 @@ function focusStep(no) {
 watch(() => [replay.value?.status, replay.value?.failed_no], ([status, no], [prevStatus]) => {
   if (status !== 'failed' || prevStatus === 'failed') return
   focusStep(no)
+})
+
+// 全部通过之后把列表带回第 1 步。跑到最后一步时列表停在末尾，结论条虽然吸底还在，
+// 但「通过了」之后人要做的是回头核对开头几步（往往正是没被单独验过的那几步）。
+// 只在「刚刚变成 done」这一刻滚一次，不干扰之后用户自己的滚动。
+watch(() => replay.value?.status, (status, prev) => {
+  if (status !== 'done' || prev === 'done') return
+  nextTick(() => focusStep(1))
 })
 
 // 不 await：回放正在执行的这一步要跑完才会轮到这条命令（最长 10s）。
@@ -5506,6 +5554,7 @@ function candidateTitle(row) {
   if (row.count > 1) return `命中 ${row.count} 个，点一下展开选第几个`
   if (row.adopted) return '生成时用的就是这条'
   if (row.volatile) return '这条定位里带着会变的数字，页面数据一更新就可能命不中'
+  if (row.vendor) return '组件库给的类名：不依赖元素位置，但同一个页面上同类控件都叫这个名字'
   return '用这一条作为生成时的定位'
 }
 
@@ -11814,12 +11863,21 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .insert-scope-off { height:auto !important; padding:0 2px !important; color:var(--accent) !important; }
 /* 回放状态条：跑着时是进度，失败时是错误 + 两个重跑入口。
    位置和高度不变，只换颜色，避免状态跳变时整个列表跟着弹一下。 */
-.replay-scope { display:flex; align-items:center; gap:6px; margin:0 0 6px;
+.replay-scope { position:sticky; bottom:0; z-index:3;
+  display:flex; align-items:center; gap:6px; margin:8px 0 0;
   padding:5px 8px; border-radius:8px; border:1px solid var(--accent-line);
-  background:var(--accent-soft); font-size:11.5px; color:var(--accent-ink); }
-.replay-scope.is-failed { border-color:var(--danger-line); background:var(--danger-soft); color:var(--danger); }
-.replay-scope.is-done { border-color:var(--ok-line); background:var(--ok-soft); color:var(--ok); }
-.replay-scope.is-stopped { border-color:var(--line-soft); background:var(--chip-bg); color:var(--muted); }
+  /* 背景必须不透明：半透明的 accent-soft 会让下面滚过去的步骤透出来。
+     先铺卡片底色，再把同一层淡色叠上去 = 「在卡片上刷一层淡色」。 */
+  background-color:var(--bg-card);
+  background-image:linear-gradient(var(--accent-soft), var(--accent-soft));
+  box-shadow:0 -10px 18px -14px rgba(0,0,0,.6);
+  font-size:11.5px; color:var(--accent-ink); }
+.replay-scope.is-failed { border-color:var(--danger-line); color:var(--danger);
+  background-image:linear-gradient(var(--danger-soft), var(--danger-soft)); }
+.replay-scope.is-done { border-color:var(--ok-line); color:var(--ok);
+  background-image:linear-gradient(var(--ok-soft), var(--ok-soft)); }
+.replay-scope.is-stopped { border-color:var(--line-soft); color:var(--muted);
+  background-image:linear-gradient(var(--chip-bg), var(--chip-bg)); }
 .replay-scope-dot { flex:none; width:6px; height:6px; border-radius:50%; background:currentColor; }
 .replay-scope.is-running .replay-scope-dot { animation:anchorPulse 1.2s ease-in-out infinite; }
 .replay-scope-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -12043,6 +12101,12 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .ld-cand-vol {
   flex:none; font-size:10px; line-height:16px; padding:0 5px; color:var(--warn);
   border:1px solid color-mix(in srgb, var(--warn) 40%, transparent); border-radius:999px;
+}
+/* 组件库给的类名（v-field__input / el-input__inner）：能选，但它描述的是「这是个什么控件」，
+   同一个弹窗里的几个输入框都叫这个名字，所以要标出来，别让人以为是业务自己的命名。 */
+.ld-cand-vendor {
+  flex:none; font-size:10px; line-height:16px; padding:0 5px; color:var(--muted);
+  border:1px solid var(--line-ctl); border-radius:999px;
 }
 .ld-cand-count { flex:none; font-size:10.5px; color:var(--muted); }
 .ld-cand-count.is-multi { color:var(--warn); font-weight:600; }

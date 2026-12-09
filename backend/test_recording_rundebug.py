@@ -657,6 +657,134 @@ class DebugAnalysisTest(unittest.TestCase):
         self.assertEqual(len(picked), 1)
         self.assertTrue(picked[0].endswith('selenium-screenshot-2.png'))
 
+    def test_latest_screenshot_by_time_not_name(self):
+        """文件名排序会把 -10 排到 -9 前面，取「最近一张」必须按修改时间。"""
+        shots = self.dir / 'run' / 'rf-0'
+        shots.mkdir(parents=True)
+        older = shots / 'selenium-screenshot-9.png'
+        newer = shots / 'selenium-screenshot-10.png'
+        older.write_bytes(b'png')
+        newer.write_bytes(b'png')
+        os.utime(str(older), (1000, 1000))
+        os.utime(str(newer), (2000, 2000))
+        picked = debug_analysis._shots(self.debug_dir)
+        self.assertTrue(picked[0].endswith('selenium-screenshot-10.png'))
+
+    def test_shot_path_is_relative_to_run(self):
+        """给前端的是 rf-0/xxx.png，不是本机绝对路径。"""
+        shots = self.dir / 'run' / 'rf-0'
+        shots.mkdir(parents=True)
+        (shots / 'selenium-screenshot-1.png').write_bytes(b'png')
+        picked = debug_analysis._shots(self.debug_dir)
+        self.assertEqual(debug_analysis._shot_rel(self.debug_dir, picked),
+                         'rf-0/selenium-screenshot-1.png')
+        self.assertEqual(debug_analysis._shot_rel(self.debug_dir, []), '')
+
+    def test_state_carries_shot_for_old_analysis(self):
+        """老的分析结果没有 shot 字段：靠 state.shot 兜底，面板照样能显示画面。"""
+        dbg = rundebug.DebugRun('t-ai3', self.dir,
+                                {'file': 'case.robot', 'title': '分析目标'},
+                                self.dir / 'run').prepare(mode='pause')
+        shots = dbg.dir.parent / 'rf-0'
+        shots.mkdir(parents=True)
+        (shots / 'selenium-screenshot-1.png').write_bytes(b'png')
+        self.assertEqual(dbg.state()['shot'], 'rf-0/selenium-screenshot-1.png')
+        self.assertEqual(dbg.state()['analysis'], None)
+
+    def test_vision_flag_survives_image_rejection(self):
+        """模型不收图时会静默退回纯文本——必须回一个 vision=False，别让前端以为是看过的。"""
+        from unittest import mock
+
+        from flask import Flask
+
+        from app.services import oc_text
+
+        worker = mock.Mock()
+        worker.ask.side_effect = [RuntimeError('model does not support image input'),
+                                  '{"reason": "元素没出现"}']
+        app = Flask(__name__)
+        with mock.patch.object(oc_text.TextWorker, 'shared',
+                               classmethod(lambda cls, cfg=None: worker)):
+            with app.app_context():
+                reply, vision = debug_analysis._ask({}, 'x/y', ['a.png'])
+        self.assertEqual(reply['reason'], '元素没出现')
+        self.assertFalse(vision)
+        self.assertEqual(worker.ask.call_count, 2)
+        # 第二次必须不带图片，否则还是不支持的模型，永远问不出结果。
+        self.assertNotIn('images', worker.ask.call_args_list[1].kwargs)
+
+
+class AnalysisBrevityTest(unittest.TestCase):
+    """面板只露三行：报错什么意思、为什么失败、怎么改。
+
+    真实事故：模型给了一段 200 字的推理 + 6 条依据（其中 3 条是界面上已经显示着的
+    报错原文和脚本行）+ 3 条带解释的建议，用户滚一屏才看完，其中大半是重复信息。
+    提示词里写了 40 字上限，模型没照做——所以长度必须由代码兜住。
+    """
+
+    ERROR = ('InvalidElementStateException: Message: invalid element state: '
+             'Element is not currently interactable and may not be manipulated')
+
+    def _reply(self, **extra):
+        data = {
+            'category': '元素状态',
+            'verdict': 'script',
+            'detail': '编辑弹窗已打开，但定位到的输入框不可交互（疑似命中隐藏残留）。'
+                      '报错是 InvalidElementStateException，不是 not found，说明确实定位到了。'
+                      '紧接着的 Wait Until Element Is Enabled 立即通过，整个步骤仅 518ms。',
+            'reason': '序号型变量在新增与编辑两个弹窗之间复用，命中了旧弹窗残留的隐藏 input，'
+                      '而不是当前编辑弹窗里的「网元IP」框。',
+            'evidence': [
+                self.ERROR,
+                'Wait Until Element Is Enabled    ${拓扑管理输入框2}    10s',
+                '{"no": 10, "name": "修改网元地址", "status": "failed", "ms": 518}',
+                '这一步只花了 518ms，等待没有真正生效',
+                '截图里还留着「保存成功」提示',
+                '多余的第五条依据',
+            ],
+            'fixes': [
+                {'label': '重新录制网元IP输入框的定位', 'where': 'case.robot:104',
+                 'before': '    Input Text    ${拓扑管理输入框2}    192.168.251.66', 'after': '',
+                 'advice': '用编辑弹窗里唯一可见的那个框，不要沿用新增弹窗的序号变量'},
+                {'label': '等提示消失再点编辑', 'where': '', 'before': '', 'after': '',
+                 'advice': '旧弹层没清干净时点编辑，容易又命中残留'},
+                {'label': '第三条不该出现', 'where': '', 'before': '', 'after': '',
+                 'advice': ''},
+            ],
+            'confidence': 'high',
+        }
+        data.update(extra)
+        return data
+
+    def test_long_fields_are_clipped(self):
+        item = debug_analysis._normalize(self._reply(), self.ERROR)
+        self.assertLessEqual(len(item['detail']), debug_analysis.LIMIT_DETAIL)
+        self.assertLessEqual(len(item['reason']), debug_analysis.LIMIT_REASON)
+        self.assertEqual(len(item['evidence']), debug_analysis.LIMIT_EVIDENCE)
+        self.assertEqual(len(item['fixes']), debug_analysis.LIMIT_FIXES)
+        self.assertLessEqual(len(item['fixes'][0]['label']), debug_analysis.LIMIT_LABEL)
+        self.assertLessEqual(len(item['fixes'][0]['advice']), debug_analysis.LIMIT_ADVICE)
+
+    def test_evidence_that_ui_already_shows_is_dropped(self):
+        """报错原文、脚本行、步骤 JSON 都在界面上，留着的只有「518ms 等待没生效」这类新信息。"""
+        item = debug_analysis._normalize(self._reply(), self.ERROR)
+        joined = ' | '.join(item['evidence'])
+        self.assertNotIn('InvalidElementStateException', joined)
+        self.assertNotIn('Wait Until Element Is Enabled', joined)
+        self.assertNotIn('"no": 10', joined)
+        self.assertIn('518ms', joined)
+        self.assertIn('保存成功', joined)
+
+    def test_clip_breaks_at_sentence_end(self):
+        text = '第一步先看报错类型。第二步再核对定位是否指到当前弹窗里的那个框。'
+        clipped = debug_analysis._clip(text, 14)
+        self.assertTrue(clipped.endswith('。'), clipped)
+        self.assertLessEqual(len(clipped), 14)
+
+    def test_clip_never_exceeds_limit(self):
+        text = '没有标点的一句话' * 20
+        self.assertLessEqual(len(debug_analysis._clip(text, 30)), 30)
+
 
 if __name__ == '__main__':
     unittest.main()

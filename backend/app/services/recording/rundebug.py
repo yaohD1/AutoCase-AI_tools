@@ -180,6 +180,23 @@ def _atomic_write(path, data):
     os.replace(tmp, str(path))
 
 
+def _latest_shot(folder):
+    """这次执行留下的最新一张失败截图，路径相对运行目录，给前端 <img> 用。
+
+    按修改时间取最新，不能按文件名：字符串里 `-10.png` 排在 `-9.png` 前面。
+    没有截图（比如还没失败过、或站点没产生）就回空串，前端据此不渲染。
+    """
+    root = Path(folder).parent
+    try:
+        shots = list((root / 'rf-0').glob('selenium-screenshot-*.png'))
+        if not shots:
+            return ''
+        shots.sort(key=lambda path: path.stat().st_mtime)
+        return shots[-1].relative_to(root).as_posix()
+    except OSError:
+        return ''
+
+
 def _read_analysis(folder):
     """读 AI 分析结果。没分析过、或文件正在被替换时返回 None。
 
@@ -312,6 +329,9 @@ class DebugRun:
             # 关键字体内部的执行位置。null = 当前停在顶层步骤边界，没有更深的行。
             # 结构见 RfDebugListener._frame_of：path / lineno / kw / kw_start / kw_end。
             'frame': raw.get('frame'),
+            # 失败画面。老的分析结果里没有 shot 字段，靠这一项兜底：
+            # 用户重新分析之前也能在面板上看到当时页面长什么样。
+            'shot': _latest_shot(self.dir),
             # AI 分析结果（失败后点「AI 分析」才有）。单独一个文件：listener 会整份
             # 重写 state.json，把几十行结论塞进去等于每步都重写一遍。
             'analysis': _read_analysis(self.dir),

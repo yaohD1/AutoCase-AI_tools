@@ -15,7 +15,7 @@
 import unittest
 
 from app.services.recording.locators import (
-    PW_KINDS, RF_KINDS, build_specs, class_stem, class_stems, pick_for,
+    PW_KINDS, RF_KINDS, build_specs, class_stem, class_stems, is_vendor_class, pick_for, pool_for,
 )
 from app.services.recording.session import TARGET_MARK_ATTR, RecordingSession
 
@@ -42,9 +42,13 @@ UTILITY = [
     'absolute bottom-0 right-0 w-24 h-24',
 ]
 
-# 组件库前缀 / 构建期类名：全站同名或每次构建都变，拿到也没有定位价值。
-VENDOR = ['ant-badge', 'ant-input', 'ant-input-outlined', 't-icon', 't-icon-chevron-down',
-          'css-1l86wfl', 'el-input__inner', 'sc-bdVaJa', '_ngcontent-c12', 'v-enter-active']
+# 构建哈希型前缀：名字本身就是哈希 / 实例序号，换版本或换次渲染就变，必须丢掉。
+HASH_VENDOR = ['css-1l86wfl', 'sc-bdVaJa', '_ngcontent-c12']
+
+# 组件库的语义型前缀：以前和上面那组一起丢，现在照常生成候选。
+# 理由见 locators._CLASS_VENDOR_UI 的注释：它们不依赖元素位置，比 css 结构路径稳；
+# 只是比项目自己的命名泛（同一个弹窗里的输入框都叫 v-field__input），所以排在后面。
+UI_VENDOR = ['v-field__input', 'el-input__inner', 'ant-btn-primary', 't-icon-chevron-down']
 
 
 class StemTest(unittest.TestCase):
@@ -67,17 +71,43 @@ class StemTest(unittest.TestCase):
         for raw in UTILITY:
             self.assertEqual(class_stems(raw), [], raw)
 
-    def test_vendor_prefixes_are_rejected(self):
-        for raw in VENDOR:
+    def test_hash_prefixes_are_rejected(self):
+        """哈希 / 实例序号型的前缀仍然要挡住：它们每次构建或渲染都变。"""
+        for raw in HASH_VENDOR:
             self.assertEqual(class_stems(raw), [], raw)
+
+    def test_component_library_names_are_kept(self):
+        """组件库的类名照常生成：它不依赖元素位置，比 css 结构定位稳。
+
+        以前这里整类丢掉，结果「只有 id + css 的输入框」在定位详情里只剩两条可选，
+        而 css 是 `div:nth-of-type(4) > …` 这种一改布局就指到别人的东西。
+        """
+        self.assertEqual(class_stems('v-field__input'), [('v-field__input', True)])
+        self.assertEqual(class_stems('el-input__inner'), [('el-input__inner', True)])
+        self.assertTrue(is_vendor_class('v-field__input'))
+        self.assertFalse(is_vendor_class('user-card__name'))
+
+    def test_bem_element_separator_is_not_a_hash(self):
+        """`v-field__input` 里的 input 不是哈希：整词精确匹配，不要退成 v-field_ 前缀匹配。"""
+        self.assertEqual(class_stem('v-field__input'), ('v-field__input', True))
+        self.assertEqual(class_stem('user-card__name'), ('user-card__name', True))
+
+    def test_project_names_come_before_library_names(self):
+        """同一个元素上既有项目命名又有组件库命名时，项目的那条排前面。"""
+        stems = class_stems('v-field__input user-field-code')
+        self.assertEqual([s[0] for s in stems], ['user-field-code', 'v-field__input'])
 
     def test_vendor_prefix_needs_a_boundary(self):
         """只写 `t` 会把 tab / title / tooltip 全吃掉：前缀后面必须真的跟分隔符。"""
         self.assertEqual(class_stems('title-icon'), [])
         self.assertEqual(class_stems('tab-panel'), [('tab-panel', True)])
         # el- 是组件库前缀，element- 不是（少了边界就是误伤）
-        self.assertEqual(class_stems('el-header'), [])
+        self.assertEqual(class_stems('el-input__inner'), [('el-input__inner', True)])
+        self.assertFalse(is_vendor_class('element-header'))
         self.assertEqual(class_stems('element-header'), [('element-header', True)])
+        # el-header 仍然没有候选，但拦住它的不是组件库前缀，而是「名字里没信息量」：
+        # header 是布局词（见 _CLASS_UTILITY），el-container / el-main 同理。
+        self.assertEqual(class_stems('el-header'), [])
 
     def test_longest_name_wins(self):
         """父子组件同时挂 class 时，取名字长的那个——它才是真正的那个组件。"""
@@ -129,6 +159,25 @@ class SpecTest(unittest.TestCase):
         self.assertLess(PW_KINDS.index('class_part'), PW_KINDS.index('css'))
         self.assertLess(RF_KINDS.index('rf_row_scoped'), RF_KINDS.index('rf_class_part'))
         self.assertLess(RF_KINDS.index('rf_class_part'), RF_KINDS.index('rf_css'))
+
+    def test_vendor_specs_are_flagged(self):
+        """组件库的类名要能标出来，界面据此提示「这是控件类型，不是哪一个」。"""
+        vendor = [s for s in build_specs(snap(class_raw='v-field__input'))
+                  if s['kind'] in ('class_part', 'rf_class_part')]
+        self.assertEqual(len(vendor), 2)
+        self.assertTrue(all(s.get('vendor') for s in vendor))
+        own = [s for s in build_specs(snap(class_raw='user-field-code'))
+               if s['kind'] in ('class_part', 'rf_class_part')]
+        self.assertEqual(len(own), 2)
+        self.assertFalse(any(s.get('vendor') for s in own))
+
+    def test_vendor_class_ranks_after_own_class_before_css(self):
+        """两条 class 同时存在时，项目自己的在前；组件库那条仍在 css 之前。"""
+        counted = [{'kind': 'css', 'desc': 'css:x', 'count': 1},
+                   {'kind': 'class_part', 'desc': 'pw:vendor', 'count': 1, 'vendor': True},
+                   {'kind': 'class_part', 'desc': 'pw:own', 'count': 1}]
+        self.assertEqual([c['desc'] for c in pool_for(PW, counted)],
+                         ['pw:own', 'pw:vendor', 'css:x'])
 
 
 PAGE = '''<!doctype html><html><head><meta charset="utf-8"></head><body>
@@ -225,6 +274,96 @@ class ClassLocatorOnRealPageTest(unittest.TestCase):
             self.assertIsNotNone(picked, framework)
             self.assertEqual(picked['kind'],
                              'class_part' if framework == PW else 'rf_class_part')
+
+
+VUITIFY_PAGE = '''<!doctype html><html><head><meta charset="utf-8"></head><body>
+<div class="demo">
+  <div class="v-field"><input class="v-field__input" id="input-v-450"></div>
+  <div class="v-field"><input class="v-field__input" id="input-v-451"></div>
+  <div class="v-field"><input class="v-field__input" id="input-v-452"></div>
+</div>
+</body></html>'''
+
+
+class TopUpCandidatesTest(unittest.TestCase):
+    """老草稿补候选：录制时按旧规则存下来的候选里没有 class，打开定位详情要能补上。
+
+    真实场景（草稿 92edc80d 第 12 步）：快照是 `class="v-field__input"` 的输入框，
+    但候选只有 rf_id_loose + rf_css —— 因为当时的规则把 v-* 整类丢掉了。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+        cls._pw = sync_playwright().start()
+        cls._browser = cls._pw.chromium.launch()
+        cls._page = cls._browser.new_page()
+        cls._page.set_content(VUITIFY_PAGE)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._browser.close()
+        cls._pw.stop()
+
+    def _target(self):
+        snap = {'tag': 'input', 'id': 'input-v-451', 'class_raw': 'v-field__input',
+                'css': '#input-v-451'}
+        return {'alias': '输入框#2', 'snap': snap,
+                'candidates': [
+                    {'kind': 'rf_id_loose', 'desc': "rf id:input-v-451", 'count': 1,
+                     'spec': {'kind': 'rf_id_loose', 'method': 'locator',
+                              'args': ["xpath=//*[@id='input-v-451']"], 'kwargs': {},
+                              'desc': "rf id:input-v-451"}},
+                    {'kind': 'rf_css', 'desc': 'rf css:#input-v-451', 'count': 1,
+                     'spec': {'kind': 'rf_css', 'method': 'locator', 'args': ['css=#input-v-451'],
+                              'kwargs': {}, 'desc': 'rf css:#input-v-451'}},
+                    {'kind': 'css', 'desc': "locator('#input-v-451')", 'count': 1,
+                     'spec': {'kind': 'css', 'method': 'locator', 'args': ['#input-v-451'],
+                              'kwargs': {}, 'desc': "locator('#input-v-451')"}},
+                ],
+                'primary': {'kind': 'rf_id_loose', 'desc': "rf id:input-v-451", 'count': 1}}
+
+    def _session(self):
+        import threading
+        session = RecordingSession.__new__(RecordingSession)
+        session._lock = threading.Lock()
+        return session
+
+    def test_fills_missing_class_candidates(self):
+        target = self._target()
+        session = self._session()
+        step = {'no': 12, 'target': target}          # 没有 _doc：按「同一页面」处理
+        added = session._top_up_candidates(step, target, self._page.main_frame, RF)
+        self.assertEqual(added, 2)                   # 两套框架各一条 class 候选
+        kinds = [c['kind'] for c in target['candidates']]
+        self.assertEqual(kinds[:3], ['rf_id_loose', 'rf_css', 'css'])   # 已有候选原样在前
+        self.assertIn('rf_class_part', kinds)
+        self.assertIn('class_part', kinds)
+        rf = next(c for c in target['candidates'] if c['kind'] == 'rf_class_part')
+        self.assertEqual(rf['count'], 3)             # 页面上一共三个输入框
+        self.assertEqual(rf['index'], 1)             # 指向被标记的那个（第 2 个）
+        self.assertTrue(rf.get('vendor'))
+        # 主定位不能被补候选改掉：老步骤生成出来的东西不该因为「点开看了一眼」而变
+        self.assertEqual(target['primary']['desc'], "rf id:input-v-451")
+
+    def test_second_call_adds_nothing(self):
+        target = self._target()
+        session = self._session()
+        step = {'no': 12, 'target': target}
+        session._top_up_candidates(step, target, self._page.main_frame, RF)
+        before = len(target['candidates'])
+        self.assertEqual(session._top_up_candidates(step, target,
+                                                    self._page.main_frame, RF), 0)
+        self.assertEqual(len(target['candidates']), before)
+
+    def test_other_page_is_left_alone(self):
+        """页面已经不是录它的那一页：补出来的候选没有可信的 relation，一条都不补。"""
+        target = self._target()
+        session = self._session()
+        step = {'no': 12, 'target': target, '_doc': {'url': 'http://other/#/x'}}
+        self.assertEqual(session._top_up_candidates(step, target,
+                                                    self._page.main_frame, RF), 0)
+        self.assertEqual(len(target['candidates']), 3)
 
 
 if __name__ == '__main__':
