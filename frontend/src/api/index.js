@@ -463,6 +463,10 @@ batchDeleteTestcases(ids) {
   addRecordingClose(afterNo = null) {
     return api.post('/automation/recording/steps/close', { after_no: afterNo }, { timeout: 30000 })
   },
+  // 复制一条已有步骤插在它后面：断言 / 下载校验 / 提取变量重填成本高，复制比新写快。
+  duplicateRecordingStep(no) {
+    return api.post(`/automation/recording/steps/${no}/duplicate`)
+  },
   // 后置处理：和封装同一个弹窗（同一套参数表），区别只在这次调用生成到收尾位置。
   setRecordingTeardown(steps, name, desc = '', params = []) {
     return api.post('/automation/recording/teardown', { steps, name, desc, params })

@@ -1064,6 +1064,22 @@ def add_recording_close():
         return _error(str(exc), 400)
 
 
+@recording_bp.route('/automation/recording/steps/<int:no>/duplicate', methods=['POST'])
+def duplicate_recording_step(no):
+    """复制一条已有步骤，插在它后面。
+
+    断言、下载校验、提取变量这类步骤配置字段多、重填麻烦，直接复制一份再改最省事。
+    关掉录制之后也能用：它只读已有步骤、不动浏览器。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    try:
+        return jsonify(session.duplicate_step(no)), 200
+    except (RecordingError, TypeError, ValueError) as exc:
+        return _error(str(exc), 400)
+
+
 @recording_bp.route('/automation/recording/intent', methods=['POST'])
 def parse_recording_intent():
     """用所选模型把自然语言描述解析为意图。只返回预览，不写入录制。"""

@@ -1487,12 +1487,21 @@
                 popper-class="ui-buttons"
                 @command="kind => onInsertCommand(kind, step.no)"
               >
-                <el-button text :icon="Plus" title="在这一步之后插入：点击 / 输入 / 断言 / 等待 / 刷新 / 关闭浏览器" />
+                <el-button text :icon="Plus" title="在这一步之后插入：点击 / 输入 / 复制这一步 / 断言 / 等待 / 刷新" />
                 <template #dropdown>
                   <el-dropdown-menu>
                     <!-- 补录排在最前：录完发现漏了一步是最常发生的，不能让用户先滚过一堆断言项。 -->
                     <el-dropdown-item command="click">插入点击（拾取元素）</el-dropdown-item>
                     <el-dropdown-item command="fill">插入输入（拾取输入框）</el-dropdown-item>
+                    <!-- 复制紧跟在「插入」后面：断言、下载校验、提取变量这类步骤重填最费事，
+                         复制一条再改两个字段比从头写快得多。 -->
+                    <el-dropdown-item
+                      command="duplicate"
+                      :disabled="!canDuplicate(step)"
+                      :title="canDuplicate(step)
+                        ? '把这一步原样复制一份，插在它后面'
+                        : '这一步（收尾 / 标签页切换）不适合复制'"
+                    >复制这一步</el-dropdown-item>
                     <el-dropdown-item
                       command="anchor"
                       divided
@@ -1514,8 +1523,10 @@
                     >从这一步开始回放</el-dropdown-item>
                     <el-dropdown-item command="assert" divided>插入断言</el-dropdown-item>
                     <el-dropdown-item command="sleep">插入固定等待</el-dropdown-item>
+                    <!-- 「插入关闭浏览器」已从这里去掉：一条用例只需要一个收尾，手动加这一步
+                         的频率极低，留着反而让人误以为要自己收尾（生成时会补 Close Browser）。
+                         真要加的话，工具栏「插入」下拉里还有。 -->
                     <el-dropdown-item command="reload" divided>插入刷新页面</el-dropdown-item>
-                    <el-dropdown-item command="close">插入关闭浏览器</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
@@ -1526,7 +1537,7 @@
                 v-else-if="canEdit"
                 text
                 :icon="Plus"
-                title="在这一步之后插入：点击 / 输入 / 断言 / 等待 / 刷新 / 关闭浏览器"
+                title="在这一步之后插入：点击 / 输入 / 复制这一步 / 断言 / 等待 / 刷新"
                 @mouseenter="warmStepMenu(step.no)"
                 @focus="warmStepMenu(step.no)"
                 @click.stop="warmStepMenu(step.no)"
@@ -4165,6 +4176,8 @@ const closingBrowser = ref(false)
 // 插入「刷新页面」用的是命令通道（后端要真的刷一次浏览器），和断言草稿分开计数。
 const addingReload = ref(false)
 const addingClose = ref(false)
+// 正在复制哪一步（0 = 空闲）。菜单是点击即插入，没有草稿卡挡着，连点会复制出好几条。
+const duplicatingStep = ref(0)
 const draft = ref(null)
 // 表格行断言里每条列条件的稳定 key：用自增值，避免用户在表头下拉里换列时
 // v-for 按 name 复用 DOM、输入框里的值跟着串到另一行。
@@ -8168,6 +8181,15 @@ const EDITABLE = {
 const FORM_EDIT_TYPES = new Set(['assert', 'wait', 'slider', 'captcha', 'upload', 'download',
                                  'capture', 'fill'])
 
+// 不能复制的步骤：收尾唯一（复制出两条后面的步骤永远跑不到），
+// new_page 是「点击打开了新标签页」的内部记录，多一条会把后续步骤绑到错的页上。
+// 与后端 session.COPY_BLOCKED 保持一致——这里只负责把菜单项变灰并说明原因。
+const COPY_BLOCKED = new Set(['close', 'new_page'])
+
+function canDuplicate(step) {
+  return !!step && !COPY_BLOCKED.has(step.type)
+}
+
 function editableFields(step) {
   if (!canEdit.value) return []
   if (FORM_EDIT_TYPES.has(step.type)) return ['config']
@@ -9273,6 +9295,7 @@ function onInsertCommand(kind, afterNo) {
   if (kind === 'anchor') return setInsertAnchor(afterNo)
   if (kind === 'anchorOff') return setInsertAnchor(null)
   if (kind === 'replayFrom') return confirmReplayFrom(afterNo)
+  if (kind === 'duplicate') return duplicateStep(afterNo)
   if (kind === 'reload') return insertReload(afterNo)
   if (kind === 'close') return insertClose(afterNo)
   openDraft(kind, afterNo)
@@ -9367,6 +9390,28 @@ async function insertClose(afterNo = null) {
     ElMessage.error(errorText(error))
   } finally {
     addingClose.value = false
+  }
+}
+
+// 复制一条已有步骤。断言、下载校验、提取变量的配置字段多，重填要重新拾取元素、
+// 重新填条件；复制一份再改两个字段是最快的复用方式。
+// 定位状态一并沿用（同一页面同一时刻数出来的结论），所以不弹确认，插完直接滚过去。
+async function duplicateStep(no) {
+  if (!no || duplicatingStep.value) return
+  duplicatingStep.value = no
+  try {
+    const { data } = await api.duplicateRecordingStep(no)
+    applySession(data)
+    revealInserted(no)
+    // 副本落在原步骤后面；点击开新标签页时后端会跳过那条内部步骤，所以号可能是 +2。
+    const list = data.steps || []
+    const idx = list.findIndex((s) => s.no === no)
+    const landed = list[idx + 1] && list[idx + 1].type === 'new_page' ? list[idx + 2] : list[idx + 1]
+    ElMessage.success(landed ? `已复制到第 ${landed.no} 步` : '已复制一步')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    duplicatingStep.value = 0
   }
 }
 

@@ -136,6 +136,114 @@ class ActionInsertTest(_Base):
                          ['click', 'new_page', 'click', 'click'])
 
 
+class DuplicateStepTest(_Base):
+    """复制这一步：把已有步骤照抄一份插在它后面。
+
+    起因是断言写起来麻烦：条件、等待、重试、下载校验口径都在字段里，想再插一条
+    类似的就得回表单重填一遍。复制是「改两个字段再跑」最快的路径。
+
+    三条底线：配置与定位状态原样带过去（同一页面同一时刻的结论）、副本和原步骤
+    不共享对象（改副本不能把原件改了）、收尾和标签页切换不许复制。
+    """
+
+    def _assert_step(self, no=2):
+        step = ir.make_step('assert', no=no, target=_target('提交'), page_index=0)
+        step['intent'] = {'type': 'text_contains', 'target': '提交',
+                          'value': '保存成功', 'seconds': 10}
+        step['timeout'] = 10
+        step['interval'] = 200
+        step['reload'] = False
+        step['text'] = '提交后出现「保存成功」'
+        return step
+
+    def test_copies_assert_right_after_source(self):
+        session = self.session([self.step(no=1),
+                                self._assert_step(no=2),
+                                self.step(no=3, text='关闭')])
+        session.duplicate_step(2)
+        self.assertEqual([s['no'] for s in session._steps], [1, 2, 3, 4])
+        copy = session._steps[2]
+        self.assertEqual(copy['type'], 'assert')
+        self.assertEqual(copy['intent'], {'type': 'text_contains', 'target': '提交',
+                                          'value': '保存成功', 'seconds': 10})
+        self.assertEqual(copy['timeout'], 10)
+        self.assertEqual(copy['interval'], 200)
+        self.assertEqual(copy['text'], '提交后出现「保存成功」')
+        # 复制出来的是「手动插入」的步骤，和重新拾取一条同类步骤一致。
+        self.assertEqual(copy['source'], 'manual')
+
+    def test_copy_does_not_share_objects(self):
+        session = self.session([self.step(no=1), self._assert_step(no=2)])
+        src = session._steps[1]
+        before = len(src['target']['candidates'])
+        session.duplicate_step(2)
+        copy = session._steps[2]
+        copy['intent']['value'] = '被改过的期望'
+        copy['target']['candidates'].clear()
+        self.assertEqual(src['intent']['value'], '保存成功')
+        self.assertEqual(len(src['target']['candidates']), before)
+
+    def test_keeps_locator_state_but_drops_shot(self):
+        session = self.session([self.step(no=1), self._assert_step(no=2)])
+        src = session._steps[1]
+        src['target']['status'] = 'ambiguous'
+        src['target']['shot'] = 'shot-2-abc.png'
+        session.duplicate_step(2)
+        copy = session._steps[2]
+        # 定位快照与状态照旧：同一页面同一时刻数出来的，没必要重新确认。
+        self.assertEqual(copy['target']['status'], 'ambiguous')
+        self.assertEqual(copy['target']['alias'], '提交')
+        # 截图按原步骤号存，带过去会指向那一步的画面。
+        self.assertNotIn('shot', copy['target'])
+
+    def test_keeps_group_and_retry(self):
+        first = self.step(no=1)
+        first['group'] = 'g1'
+        first['retry'] = {'times': 3, 'gap_ms': 500}
+        second = self.step(no=2, text='保存')
+        second['group'] = 'g1'
+        session = self.session([first, second])
+        session.duplicate_step(1)
+        copy = session._steps[1]
+        self.assertEqual(copy['retry'], {'times': 3, 'gap_ms': 500})
+        self.assertEqual(copy['group'], 'g1')
+
+    def test_download_expect_kept(self):
+        """下载校验最典型：文件名 / 体积 / 行数 / 表头一整串，重填最费事。"""
+        step = ir.make_step('download', no=1, target=_target('导出'))
+        step['expect'] = {'name': '*.xlsx', 'min_bytes': 1024, 'parse': 'xlsx',
+                          'min_rows': 40, 'min_rows_var': '', 'header_rows': 1,
+                          'timeout': 60}
+        session = self.session([step])
+        session.duplicate_step(1)
+        self.assertEqual(len(session._steps), 2)
+        self.assertEqual(session._steps[1]['expect'], step['expect'])
+
+    def test_never_split_click_and_new_page(self):
+        """点击打开新标签页时，副本落在标签页切换之后，原配对不能被拆开。"""
+        click = self.step(no=1)
+        new_page = ir.make_step('new_page', no=2, page_index=1)
+        tail = self.step(no=3, text='关闭')
+        session = self.session([click, new_page, tail])
+        session.duplicate_step(1)
+        self.assertEqual([s['type'] for s in session._steps],
+                         ['click', 'new_page', 'click', 'click'])
+
+    def test_rejects_close_and_new_page(self):
+        session = self.session([self.step(no=1),
+                                ir.make_step('new_page', no=2, page_index=1),
+                                ir.make_step('close', no=3)])
+        for no in (2, 3):
+            with self.assertRaises(RecordingError):
+                session.duplicate_step(no)
+        self.assertEqual(len(session._steps), 3)
+
+    def test_unknown_step_raises(self):
+        session = self.session([self.step(no=1)])
+        with self.assertRaises(RecordingError):
+            session.duplicate_step(99)
+
+
 class InsertAnchorTest(_Base):
     def _record(self, session, text, kind='click'):
         """模拟录制线程落一步：_append_recorded + 重编号，返回刚落地的那一步。"""

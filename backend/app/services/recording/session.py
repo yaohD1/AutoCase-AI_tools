@@ -2841,6 +2841,43 @@ class RecordingSession(object):
         self._schedule_hud()
         return self.snapshot()
 
+    # 这两类步骤不给复制：close 是收尾，复制一条会让后面的步骤永远跑不到；
+    # new_page 是「点击打开了新标签页」的内部记录，凭空多一条会把后续步骤绑到错的页上。
+    COPY_BLOCKED = ('close', 'new_page')
+
+    def duplicate_step(self, no):
+        """把第 no 步原样复制一份，插在它后面。
+
+        为什么值得单开一个入口：断言、下载校验、提取变量这些步骤的配置全在字段里
+        （intent / expect / capture / allowWait / timeout / retry），重填一遍要重新
+        拾取元素、重新填条件；复制一份再改两个字段就够。而这一步的定位快照是同一
+        页面同一时刻数出来的，直接沿用比重新拾取更准——所以状态也一并带过去，
+        不标成「待确认」。
+
+        只清两样东西：no（重新编号）和 target.shot（截图是按原步骤号存的，带过去
+        会指向那一步的画面）。内部字段（_frame 等 Playwright 对象）用 replay_view
+        剔掉，深拷贝才不会把整个 Frame 拖进来。
+        """
+        with self._lock:
+            try:
+                src = self._steps[self._index_of(int(no))]
+            except (TypeError, ValueError):
+                raise RecordingError('要复制的步骤号必须是整数') from None
+            if src['type'] in self.COPY_BLOCKED:
+                raise RecordingError('「%s」这一步不适合复制' % (src.get('label') or src['type']))
+            step = copy.deepcopy(ir.replay_view(src))
+            step['no'] = 0
+            step['source'] = 'manual'
+            step.pop('shot', None)
+            target = step.get('target')
+            if target:
+                target.pop('shot', None)
+                target.pop('page_gone', None)
+            self._insert_step(step, src['no'])
+            self._renumber()
+        self._schedule_hud()
+        return self.snapshot()
+
     def add_slider_step(self, config=None, after_no=None):
         """插入一步「滑块验证」。
 
