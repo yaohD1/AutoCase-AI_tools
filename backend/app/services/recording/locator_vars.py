@@ -53,8 +53,16 @@ VAR_LINE = re.compile(r'^\$\{(?P<name>[^}]+)\}\s{2,}(?P<loc>.+?)(?:\s{4}#\s*(?P<
 
 
 def normalize_name(name):
-    """Robot 眼里的「同名」：不分大小写，连续空白等同下划线。"""
-    return re.sub(r'\s+', '_', str(name).strip().lower())
+    """Robot 眼里的「同名」：不分大小写、不分空格、也不分下划线。
+
+    这里必须和 RF 的真实判定一致，否则平台认为「两条名字」、RF 认为「一条」：
+    RF 3.1.2 把 `${更多2}` 和 `${更多_2}` 当成同一个变量，资源文件里先定义的赢、
+    后定义的静默丢弃（连警告都没有）。之前这里只把空白换成 `_`、没去下划线，
+    于是 `${终端资产更多2}` 与 `${终端资产更多_2}` 双双写进文件，第 150 行
+    `Wait Until Element Is Visible ${终端资产更多_2}` 实际用的是前一条的值
+    （行过滤到另一台 IMSI），回放报 not found。
+    """
+    return re.sub(r'[\s_]+', '', str(name).strip().lower())
 
 
 def file_rel(target_path):
@@ -201,7 +209,12 @@ def table_row_name(route):
 
 
 def parse(text):
-    """读已有资源文件里的变量，返回 {归一化名: {name, locator, route}}（保序）。"""
+    """读已有资源文件里的变量，返回 {归一化名: {name, locator, route}}（保序）。
+
+    撞名（`${X2}` 与 `${X_2}`）时保留**先出现的那条**：RF 就是这么取值的，
+    后定义的那条本来就不生效。之前这里是「后出现覆盖先出现」，平台读回的
+    「文件里有什么」和 RF 实际用的东西正好相反。
+    """
     found = {}
     for line in (text or '').splitlines():
         match = VAR_LINE.match(line.strip())
@@ -209,11 +222,11 @@ def parse(text):
             continue
         route = (match.group('meta') or '').strip()
         name = match.group('name')
-        found[normalize_name(name)] = {
+        found.setdefault(normalize_name(name), {
             'name': name,
             'locator': match.group('loc').strip(),
             'route': None if route in ('', '-') else route,
-        }
+        })
     return found
 
 
@@ -226,15 +239,43 @@ def _scope_of(entry):
     return entry.get('scope') or entry.get('route') or ''
 
 
+def _page_key(entry):
+    """「同一页」的判定键：用录制时记下的路由，不是事后猜的。
+
+    每个带 target 的步骤都有 `target.page.route`（例如 `/tab-index/asset-list`、
+    `/tab-index/terminalConfigManage`），落盘时写进变量行末尾的 `# 路由`，
+    `parse()` 读回来又放回 `route`。所以同一页 → 同一个键，换个页签 → 键不同；
+    两个页面上写法一样的按钮（`//button[.='查询']`）也不会被并成一个名字。
+
+    路由里的查询串/hash/末尾斜杠先切掉：`?id=3` 这类动态段会让同一页看着像两页，
+    那只会少复用、不会错复用。
+
+    任一方拿不到来源（滑块/验证码这类手动步骤、老文件没写路由注释）时返回 None，
+    表示「这一条不参与按页面复用」——宁可多一个名字，不能张冠李戴。
+    """
+    scope = entry.get('scope') or ''
+    route = str(entry.get('route') or '')
+    route = route.split('?')[0].split('#')[0].strip().rstrip('/').lower()
+    if not scope and not route:
+        return None
+    return (scope, route)
+
+
 def _next_name(taken, base):
-    """撞名时的备用名。用数字后缀而不是页面名：页面名本身就是不稳定的东西。"""
+    """撞名时的备用名：`更多-2`。
+
+    分隔符用 `-` 而不是 `_`：RF 的变量名只忽略大小写、空格和下划线，`-` 是实字符。
+    别名清洗（`UNSAFE`）会把 `-` 删掉，所以「别名生成的名字」永远是字母/数字/中文/
+    下划线，「撞名生成的名字」一定带 `-`，两类天然不重合——就算真出现 `${更多2}`
+    与 `${更多-2}` 并存，RF 也不会把它们当成同一个变量。
+    """
     index = 2
-    while normalize_name('%s_%d' % (base, index)) in taken:
+    while normalize_name('%s-%d' % (base, index)) in taken:
         index += 1
-    return '%s_%d' % (base, index)
+    return '%s-%d' % (base, index)
 
 
-def merge(existing, entries, reuse_by_locator=False):
+def merge(existing, entries, reuse_by_locator=False, reuse_within_scope=True):
     """把本次的变量并进已有文件。
 
     覆盖只发生在「确实是同一条定位」的情况下。三种情况要区分开：
@@ -251,12 +292,23 @@ def merge(existing, entries, reuse_by_locator=False):
     按「同名 + 同来源」判断会永远不相等，于是每生成一次就多一套 _2/_3（实测 6→12→18）。
     变量本来就是「定位的别名」，一条定位留一个名字就够，所以这里改成按定位认领：
     文件里已经有这条定位，就沿用它的名字，绝不再新增。
+
+    reuse_within_scope 用于页面资源文件，是同一件事的「按页版本」：文件里已经有
+    「同一页 + 同一条定位」，就沿用原名，不再新增一个 `-2`。判「同一页」靠
+    `_page_key()`——录制时记的 route，写进变量行注释、读回来再比，所以两个页面
+    上写法相同的按钮不会被并成一个名字（差别就在 route 上）。
     """
     merged = dict(existing)
     by_locator = {}
     if reuse_by_locator:
         for item in merged.values():
             by_locator.setdefault(item['locator'], item['name'])
+    by_page = {}
+    if reuse_within_scope:
+        for item in merged.values():
+            key = _page_key(item)
+            if key is not None:
+                by_page.setdefault((key, item['locator']), item['name'])
     taken = {}
     for raw in entries:
         entry = dict(raw)
@@ -271,6 +323,16 @@ def merge(existing, entries, reuse_by_locator=False):
                 # 两边都要拿到最终名字，回填才不会漏掉其中一条。
                 raw['name'] = reused
                 continue
+        if reuse_within_scope:
+            key = _page_key(entry)
+            reused = by_page.get((key, entry['locator'])) if key is not None else None
+            if reused:
+                entry['name'] = reused
+                entry.pop('collided', None)
+                taken.setdefault(normalize_name(reused), entry['locator'])
+                merged[normalize_name(reused)] = entry
+                raw['name'] = reused
+                continue
         base_key = normalize_name(entry['name'])
         known = taken.get(base_key)
         if known is not None and known != entry['locator']:
@@ -280,11 +342,16 @@ def merge(existing, entries, reuse_by_locator=False):
         if prev is not None and _scope_of(prev) != _scope_of(entry):
             entry['name'] = _next_name(set(merged) | set(taken), entry['name'])
             entry['collided'] = True
+        base_key = normalize_name(entry['name'])
         taken.setdefault(base_key, entry['locator'])
         merged[normalize_name(entry['name'])] = entry
         raw['name'] = entry['name']
         if reuse_by_locator:
             by_locator.setdefault(entry['locator'], entry['name'])
+        if reuse_within_scope:
+            key = _page_key(entry)
+            if key is not None:
+                by_page.setdefault((key, entry['locator']), entry['name'])
     return merged
 
 
@@ -432,7 +499,7 @@ def build(steps, actions, target_path, root, locator_of, page_names=None, extras
     if entries:
         rel = file_rel(target_path)
         path = Path(root) / rel
-        merged = merge(parse(_read(path)), entries)
+        merged = merge(parse(_read(path)), entries, reuse_within_scope=True)
         state = write(path, render(merged, page_names,
                                    source='%s（录制生成）' % target_path))
         files.append({'path': rel.replace('\\', '/'), 'state': state, 'count': len(merged)})
@@ -450,7 +517,8 @@ def build(steps, actions, target_path, root, locator_of, page_names=None, extras
         path = Path(root) / rel
         # 动作用 scope 区分来源，不写页面（同一个动作会被不同页面调用）。
         # 合并按定位认领：这份文件读回来没有来源标记，按来源比会每轮加一套 _N。
-        merged = merge(parse(_read(path)), action_entries, reuse_by_locator=True)
+        merged = merge(parse(_read(path)), action_entries, reuse_by_locator=True,
+                       reuse_within_scope=False)
         state = write(path, render(merged, source='动作定义（跨用例共享）', grouped=False))
         files.append({'path': rel.replace('\\', '/'), 'state': state, 'count': len(merged)})
         for action_id in {item.get('scope') for item in action_entries}:

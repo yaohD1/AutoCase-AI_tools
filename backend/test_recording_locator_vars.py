@@ -40,6 +40,15 @@ class PathTest(unittest.TestCase):
         self.assertEqual(lv.normalize_name('终端资产 导出'), lv.normalize_name('终端资产_导出'))
         self.assertEqual(lv.normalize_name('ABC'), lv.normalize_name('abc'))
 
+    def test_robot_treats_underscore_as_nothing(self):
+        """RF 只忽略大小写/空格/下划线：`${X2}` 与 `${X_2}` 是同一个变量。
+
+        平台以前按「两条名字」放过，结果两条都写进文件，后定义的被 RF 静默丢弃，
+        脚本里那行等的是一个已经失效的值（实测第 150 行报 not found）。
+        """
+        self.assertEqual(lv.normalize_name('X_2'), lv.normalize_name('X2'))
+        self.assertNotEqual(lv.normalize_name('X-2'), lv.normalize_name('X2'))
+
 
 class NameTest(unittest.TestCase):
     def test_prefix_alias_and_suffix(self):
@@ -88,7 +97,7 @@ class CollisionTest(unittest.TestCase):
         ]
         out = lv.build(steps, {}, self.target, self.root, _locator_of)
         self.assertEqual(out['vars']['1'], '${终端资产取消按钮}')
-        self.assertEqual(out['vars']['2'], '${终端资产取消按钮_2}')
+        self.assertEqual(out['vars']['2'], '${终端资产取消按钮-2}')
         body = self._body()
         self.assertIn('//topo-cancel', body)
         self.assertIn('//nelist-cancel', body)
@@ -102,10 +111,38 @@ class CollisionTest(unittest.TestCase):
         ]
         out = lv.build(steps, {}, self.target, self.root, _locator_of)
         self.assertEqual(out['vars']['1'], '${终端资产输入框}')
-        self.assertEqual(out['vars']['2'], '${终端资产输入框_2}')
+        self.assertEqual(out['vars']['2'], '${终端资产输入框-2}')
         body = self._body()
         self.assertIn('input-v-440', body)
         self.assertIn('input-v-443', body)
+
+    def test_new_name_never_lands_on_an_existing_underscore_variant(self):
+        """真事故：老文件里已有 `${终端资产更多2}`（行过滤，另一台 IMSI）。
+
+        这次录制同页又来一个别名就叫「更多2」的控件。以前撞名后缀是 `_2`，
+        `${终端资产更多_2}` 与 `${终端资产更多2}` 在 RF 眼里是同一个变量，
+        后写的那条静默失效，脚本第 150 行等的是别人的定位。
+        现在后缀是 `-2`，两条名字 RF 判得开。
+        """
+        locator_old = "xpath=//tr[contains(., '864640060044715')]//*[@class='mdi-dots-horizontal']"
+        old = lv.render(lv.merge({}, [{
+            'name': '终端资产更多2', 'locator': locator_old, 'route': '/asset',
+            'no': 1, 'scope': None}]), None)
+        rel = lv.file_rel(self.target)
+        path = Path(self.root) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(old, encoding='utf-8')
+
+        steps = [_step(1, '更多2', "xpath=//*[@class='mdi-dots-horizontal']", route='/cfg',
+                       role='', tag='i')]
+        out = lv.build(steps, {}, self.target, self.root, _locator_of)
+        name = out['vars']['1']
+        self.assertEqual(name, '${终端资产更多2-2}')
+        self.assertNotEqual(lv.normalize_name(name.strip('${}')),
+                            lv.normalize_name('终端资产更多2'))
+        body = self._body()
+        self.assertIn('//*[@class=\'mdi-dots-horizontal\']', body)
+        self.assertIn(locator_old, body)
 
     def test_same_element_twice_shares_one_variable(self):
         # 同一个元素点两次（定位相同）：两个步骤共用一个变量。
@@ -148,6 +185,56 @@ class CollisionTest(unittest.TestCase):
         body = self._body()
         self.assertIn('//export', body)
         self.assertIn('//import', body)
+
+
+class PageReuseTest(unittest.TestCase):
+    """同一页 + 同一条定位，只留一个变量名（不然文件会越长越大）。"""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.target = '测试用例层/终端管理/终端资产/a.robot'
+
+    def _body(self):
+        return (Path(self.root) / lv.file_rel(self.target)).read_text(encoding='utf-8')
+
+    def test_same_page_same_locator_reuses_the_name(self):
+        steps = [_step(1, '取消', 'xpath=//cancel', route='/topo')]
+        first = lv.build(steps, {}, self.target, self.root, _locator_of)
+        second = lv.build(steps, {}, self.target, self.root, _locator_of)
+        self.assertEqual(first['vars']['1'], '${终端资产取消按钮}')
+        self.assertEqual(second['vars']['1'], '${终端资产取消按钮}')
+        self.assertEqual(second['files'][0]['count'], 1)
+
+    def test_same_locator_on_two_pages_stays_two_names(self):
+        """两个页面上写法一样的按钮（`//button[.='查询']`）不能并成一个名字。"""
+        steps = [
+            _step(1, '查询', 'xpath=//query', route='/asset'),
+            _step(2, '查询', 'xpath=//query', route='/cfg'),
+        ]
+        out = lv.build(steps, {}, self.target, self.root, _locator_of)
+        self.assertEqual(out['vars']['1'], '${终端资产查询按钮}')
+        self.assertEqual(out['vars']['2'], '${终端资产查询按钮-2}')
+        self.assertEqual(out['files'][0]['count'], 2)
+
+    def test_query_string_does_not_make_a_new_page(self):
+        """路由带 `?id=3` 只是同一页的动态参数，不该因此多出一个名字。"""
+        steps = [
+            _step(1, '查询', 'xpath=//query', route='/asset?id=3'),
+            _step(2, '查询', 'xpath=//query', route='/asset'),
+        ]
+        out = lv.build(steps, {}, self.target, self.root, _locator_of)
+        self.assertEqual(out['vars']['1'], out['vars']['2'])
+        self.assertEqual(out['files'][0]['count'], 1)
+
+    def test_collision_suffix_uses_dash_not_underscore(self):
+        """撞名后缀用 `-2`：别名造不出 `-`，两类名字永不重合。"""
+        steps = [
+            _step(1, '更多', 'xpath=//a', route='/x'),
+            _step(2, '更多', 'xpath=//b', route='/x'),
+        ]
+        out = lv.build(steps, {}, self.target, self.root, _locator_of)
+        self.assertEqual(out['vars']['2'], '${终端资产更多按钮-2}')
+        self.assertIn('${终端资产更多按钮-2}', self._body())
 
 
 class RenderTest(unittest.TestCase):

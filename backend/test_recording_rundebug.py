@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.services.recording import rundebug  # noqa: E402
+from app.services.recording import debug_analysis  # noqa: E402
 
 ROBOT_CASE = """*** Settings ***
 Library    String
@@ -549,6 +550,112 @@ class LiveKeywordFrameTest(unittest.TestCase):
         self.assertEqual('两步走', seen[0]['kw'])
         self.assertIn('Sleep', seen[0]['path'])
         self.assertIsNotNone(self.proc.wait(20), '用例跑完进程应该正常退出')
+
+
+ANALYZE_CASE = """*** Test Cases ***
+分析目标
+    进入页面
+
+*** Keywords ***
+进入页面
+    Wait Until Element Is Visible    ${按钮}    10s
+    Click Element    ${按钮}
+"""
+
+
+class DebugAnalysisTest(unittest.TestCase):
+    """失败后「AI 分析」的现场组装与结果落盘。
+
+    这里不调模型：把该给模型看的东西凑齐、把结果按约定写进 analysis.json 就够了。
+    真模型那一步是黑盒，塞进单元测试只会得到一条时灵时不灵的用例。
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-ai-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'case.robot').write_text(ANALYZE_CASE, encoding='utf-8')
+        self.debug_dir = self.dir / 'run' / 'debug'
+        self.debug_dir.mkdir(parents=True)
+        # folder_of 靠 current_app 配置定位产物目录，测试里没有 app，直接换成临时目录。
+        self._orig = debug_analysis.folder_of
+        debug_analysis.folder_of = lambda run_id: self.debug_dir
+        self.addCleanup(lambda: setattr(debug_analysis, 'folder_of', self._orig))
+
+    def _state(self, **extra):
+        data = {
+            'status': 'failed', 'current': 1, 'total': 1,
+            'test': '分析目标', 'file': 'case.robot', 'workspace': str(self.dir),
+            'error': "Element with locator 'xpath=//按钮' not found.",
+            'steps': [{'no': 1, 'name': '进入页面', 'status': 'failed',
+                       'ms': 1200, 'lineno': 3},
+                      {'no': 2, 'name': '收尾', 'status': 'pending', 'ms': None,
+                       'lineno': 4}],
+            'frame': {'path': ['进入页面', 'Wait Until Element Is Visible',
+                               'Capture Page Screenshot'],
+                      'lineno': 7, 'kw': '进入页面', 'kw_start': 6, 'kw_end': 8},
+        }
+        data.update(extra)
+        (self.debug_dir / 'state.json').write_text(
+            json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        return data
+
+    def test_packet_has_line_error_and_keyword(self):
+        packet = debug_analysis._packet(self.debug_dir, self._state())
+        # 出错行必须是源码里的那一行，行号来自 state.json 的 frame.lineno。
+        self.assertEqual(packet['line']['no'], 7)
+        self.assertIn('Wait Until Element Is Visible', packet['line']['text'])
+        # 关键字栈去掉平台自己补的截图关键字，只留人看得懂的调用链。
+        self.assertEqual(packet['failed_at'], '进入页面 > Wait Until Element Is Visible')
+        self.assertIn('>>>    7', packet['keyword'])
+        self.assertIn('进入页面（第 6~8 行）', packet['keyword'])
+        # 失败之后的步骤算「还没执行」，不给模型看，免得它去分析没发生的事。
+        self.assertEqual([item['no'] for item in packet['steps']], [1])
+        self.assertEqual(packet['env'].count('SeleniumLibrary'), 2)
+
+    def test_packet_without_source_still_returns_error(self):
+        state = self._state(file='不存在的.robot')
+        packet = debug_analysis._packet(self.debug_dir, state)
+        self.assertNotIn('line', packet)
+        self.assertIn('not found', packet['error'])
+
+    def test_refuses_when_not_failed(self):
+        self._state(status='running', error=None)
+        with self.assertRaises(debug_analysis.AnalyzeError):
+            debug_analysis.start(None, 'r1')
+
+    def test_snapshot_reads_written_result(self):
+        self.assertIsNone(debug_analysis.snapshot('r1'))
+        (self.debug_dir / 'analysis.json').write_text(
+            json.dumps({'status': 'done', 'reason': '元素没出现'}, ensure_ascii=False),
+            encoding='utf-8')
+        self.assertEqual(debug_analysis.snapshot('r1')['reason'], '元素没出现')
+
+    def test_state_snapshot_carries_analysis(self):
+        dbg = rundebug.DebugRun('t-ai', self.dir,
+                                {'file': 'case.robot', 'title': '分析目标'},
+                                self.dir / 'run').prepare(mode='pause')
+        self.assertIsNone(dbg.state()['analysis'])
+        (dbg.dir / 'analysis.json').write_text(
+            json.dumps({'status': 'running', 'model': 'x/y'}, ensure_ascii=False),
+            encoding='utf-8')
+        self.assertEqual(dbg.state()['analysis']['status'], 'running')
+
+    def test_prepare_records_workspace(self):
+        """分析要回读脚本原文，跑完被注销后只剩 state.json —— 工作区必须落盘。"""
+        dbg = rundebug.DebugRun('t-ai2', self.dir,
+                                {'file': 'case.robot', 'title': '分析目标'},
+                                self.dir / 'run').prepare(mode='pause')
+        state = json.loads((dbg.dir / 'state.json').read_text(encoding='utf-8'))
+        self.assertEqual(state['workspace'], str(self.dir))
+
+    def test_latest_screenshot_is_picked(self):
+        shots = self.dir / 'run' / 'rf-0'
+        shots.mkdir(parents=True)
+        for name in ('selenium-screenshot-1.png', 'selenium-screenshot-2.png'):
+            (shots / name).write_bytes(b'png')
+        picked = debug_analysis._shots(self.debug_dir)
+        self.assertEqual(len(picked), 1)
+        self.assertTrue(picked[0].endswith('selenium-screenshot-2.png'))
 
 
 if __name__ == '__main__':

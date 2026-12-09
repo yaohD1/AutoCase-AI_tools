@@ -84,7 +84,7 @@ class AuxLocatorTest(unittest.TestCase):
     def test_two_different_sliders_get_distinct_names(self):
         built = self.build([slider(1, 'div#a'), slider(2, 'div#b')])
         self.assertEqual('${登录滑块}', built['aux_vars']['1']['slider'])
-        self.assertEqual('${登录滑块_2}', built['aux_vars']['2']['slider'])
+        self.assertEqual('${登录滑块-2}', built['aux_vars']['2']['slider'])
 
     def test_same_slider_twice_shares_one_variable(self):
         built = self.build([slider(1), slider(2)])

@@ -264,6 +264,10 @@ batchDeleteTestcases(ids) {
   setDebugBreaks(id, steps) {
     return api.post(`/automation/testrun/debug/${id}/breaks`, { steps })
   },
+  // 让 AI 分析「这一行为什么挂」。异步：立刻回 202，结果跟着 getDebugRun 的轮询带回来
+  analyzeDebugRun(id) {
+    return api.post(`/automation/testrun/debug/${id}/analyze`, {}, { timeout: 20000 })
+  },
   // 产物（失败截图）直接走 URL：<img src> 用不了 axios 的 baseURL，这里补上 /api 前缀
   testRunArtifactUrl(id, path) {
     return `/api/automation/testrun/runs/${id}/artifact?path=${encodeURIComponent(path)}`

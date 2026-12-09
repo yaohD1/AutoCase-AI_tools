@@ -13,7 +13,7 @@ from werkzeug.utils import secure_filename
 
 from app.models import db
 from app.models.test_run import TestRun
-from app.services.recording import diagnose, report_html, runner
+from app.services.recording import debug_analysis, diagnose, report_html, runner
 
 testrun_bp = Blueprint('testrun', __name__)
 logger = logging.getLogger(__name__)
@@ -138,6 +138,26 @@ def set_debug_breaks(run_id):
         return jsonify(runner.debug_set_breaks(run_id, body.get('steps') or []))
     except runner.RunnerError as exc:
         return jsonify({'error': str(exc)}), 400
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/analyze', methods=['POST'])
+def analyze_debug_run(run_id):
+    """让 AI 分析「这一行为什么挂」。
+
+    只读：产出结论和改法，**不写脚本**——理由和 /runs/<id>/diagnose 一样，
+    模型看不见 DOM，编出来的定位补丁跑起来照样失败。
+    异步：一条几十秒，接口立刻回 202；结果跟着 /debug/<run_id> 的轮询带回去。
+    """
+    body = request.get_json(silent=True) or {}
+    model = (body.get('model') or '').strip() or None
+    try:
+        data = debug_analysis.start(current_app._get_current_object(), run_id, model)
+    except debug_analysis.AnalyzeError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('发起调试失败分析失败')
+        return jsonify({'error': '发起分析失败：%s' % exc}), 500
+    return jsonify(data), 202
 
 
 @testrun_bp.route('/automation/testrun/runs', methods=['POST'])

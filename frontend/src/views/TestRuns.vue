@@ -131,17 +131,24 @@
           </div>
 
           <div v-for="file in fileGroups" :key="file.path" :class="['file-group', { 'is-focus': isFocused(file.path) }]">
-            <div :class="['file-row', { 'is-open': isFileOpen(file.path) }]">
+            <div :class="['file-row', { 'is-open': isFileOpen(file.path), 'is-flat': isFlat(file) }]">
               <el-checkbox
                 size="small"
                 :model-value="checkState(file.cases) === 'all'"
                 :indeterminate="checkState(file.cases) === 'some'"
                 @change="value => toggleMany(file.cases, value)"
               />
-              <button type="button" class="file-label" :title="file.path" @click="toggleFile(file.path)">
-                <span :class="['tree-caret', { 'is-open': isFileOpen(file.path) }]">›</span>
-                <span class="file-name">{{ file.name }}</span>
+              <button type="button" class="file-label" :title="fileTip(file)" @click="onFileClick(file)">
+                <span v-if="!isFlat(file)" :class="['tree-caret', { 'is-open': isFileOpen(file.path) }]">›</span>
+                <span class="file-text">
+                  <span class="file-name">{{ file.name }}</span>
+                  <span v-if="flatTitle(file)" class="file-sub">{{ flatTitle(file) }}</span>
+                </span>
               </button>
+              <!-- 文件级「生成」标：用例行里的那个要展开才看得见，而「哪些是我生成的」
+                   恰恰是进来第一眼要找的东西。 -->
+              <span v-if="fileHasGenerated(file)" class="chip is-warn file-gen"
+                    title="这个文件由录制生成（头部有 @autocase 标记）">生成</span>
               <!-- 用例数和 </> 叠在同一格：左栏只有 256px，再加一个固定宽度的图标
                    会把本来就要截断的文件名再挤掉 26px。hover 时才让位数让出来。 -->
               <span :class="['file-tail', { 'is-on': codeFile && codeFile.path === file.path }]">
@@ -1147,6 +1154,45 @@ function isFileOpen(path) {
   return searchExpands.value || expandedFiles.has(path)
 }
 
+// ---------- 单用例文件压平 ----------
+// 工作区里 91% 的 .robot 只有一条用例（实测 328 个文件里 299 个），
+// 还要点一下箭头才能看见唯一的那条，等于白点。这类文件直接当一行：
+// 不显示箭头、不渲染子列表，点文件名就选中它。
+function isFlat(file) {
+  return file.cases.length === 1
+}
+
+function flatCase(file) {
+  return file.cases.length === 1 ? file.cases[0] : null
+}
+
+// 用例名和文件名差不多时再显示一遍是噪音，只有不一样才补在第二行。
+function flatTitle(file) {
+  const item = flatCase(file)
+  if (!item || !item.title) return ''
+  return item.title === file.name.replace(/\.[^.]+$/, '') ? '' : item.title
+}
+
+function fileTip(file) {
+  const item = flatCase(file)
+  return item ? `${file.path}\n用例：${item.title}` : file.path
+}
+
+// 文件级「生成」标：文件里任意一条用例带标记就亮。
+function fileHasGenerated(file) {
+  return file.cases.some(item => item.generated)
+}
+
+function onFileClick(file) {
+  const item = flatCase(file)
+  if (item) {
+    // 压平的行点哪儿都是「选这条用例」，没有可展开的东西。
+    toggleOne(item.id, !selected.has(item.id))
+    return
+  }
+  toggleFile(file.path)
+}
+
 function toggleFile(path) {
   if (expandedFiles.has(path)) expandedFiles.delete(path)
   else expandedFiles.add(path)
@@ -1868,6 +1914,28 @@ function errorText(error) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 文件名 + （单用例时才有的）用例名，竖着排；两者都要能截断。 */
+.file-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+.file-text .file-name { width: 100%; }
+.file-sub {
+  width: 100%;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 压平的文件行：用例数恒为 1，显示出来只是噪音。 */
+.file-row.is-flat .file-count { display: none; }
+.file-row.is-flat .file-tail { width: 18px; }
+.file-gen { flex: none; font-size: 10px; padding: 0 4px; }
 .file-count {
   flex: none;
   min-width: 14px;

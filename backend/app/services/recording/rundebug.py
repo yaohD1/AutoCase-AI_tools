@@ -180,6 +180,20 @@ def _atomic_write(path, data):
     os.replace(tmp, str(path))
 
 
+def _read_analysis(folder):
+    """读 AI 分析结果。没分析过、或文件正在被替换时返回 None。
+
+    写的一方是原子替换（analysis.py 先写 .tmp 再 os.replace），这里读不到就当没有：
+    分析面板是辅助信息，读失败不该影响调试页本身。
+    """
+    try:
+        with open(Path(folder) / 'analysis.json', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 class DebugRun:
     """一次调试执行的父进程侧：管文件协议、给前端出状态、把命令写回去。"""
 
@@ -224,6 +238,9 @@ class DebugRun:
             # file 就是空串，前端拿它去保存会得到「没有指定文件」——界面上的代码还在，
             # 点保存却报错，看起来毫无道理。
             'file': file,
+            # 工作区也要落盘：失败后点「AI 分析」要回读脚本原文，而那时可能已经
+            # 不是内存里那个 DebugRun 了（重启过后只能从 state.json 重建）。
+            'workspace': str(self.workspace) if self.workspace else '',
         })
         _atomic_write(self.dir / 'control.json', {'mode': self.mode, 'rev': self.rev,
                                                   'stop': False, 'breaks': []})
@@ -295,6 +312,9 @@ class DebugRun:
             # 关键字体内部的执行位置。null = 当前停在顶层步骤边界，没有更深的行。
             # 结构见 RfDebugListener._frame_of：path / lineno / kw / kw_start / kw_end。
             'frame': raw.get('frame'),
+            # AI 分析结果（失败后点「AI 分析」才有）。单独一个文件：listener 会整份
+            # 重写 state.json，把几十行结论塞进去等于每步都重写一遍。
+            'analysis': _read_analysis(self.dir),
         }
 
     # ---------- 断点 ----------

@@ -31,7 +31,62 @@
           可以切到浏览器查元素和页面状态；想接着看后面的步骤就点「继续」，想收工就点「停止」。
         </div>
       </div>
+      <div class="rd-fail-acts">
+        <el-button size="small" type="primary" plain :loading="analyzing || analysisRunning"
+                   :title="analysisHint" @click="analyzeFailure">
+          {{ analysis && analysis.status === 'done' ? '重新分析' : 'AI 分析' }}
+        </el-button>
+        <el-button v-if="analysis" size="small" text @click="analysisOpen = !analysisOpen">
+          {{ analysisOpen ? '收起' : '展开' }}
+        </el-button>
+      </div>
     </div>
+
+    <!-- AI 分析结果：只回答「为什么挂、怎么改」，不写脚本（模型看不见 DOM，补丁不可信）。 -->
+    <section v-if="state.status === 'failed' && analysis && analysisOpen" class="rd-ai">
+      <header class="rd-ai-head">
+        <span class="rd-ai-title">AI 分析</span>
+        <span v-if="analysis.status === 'running'" class="rd-ai-state">分析中…</span>
+        <span v-else-if="analysis.status === 'failed'" class="rd-ai-state bad">失败</span>
+        <template v-else>
+          <span v-if="analysis.category" class="rd-ai-tag">{{ analysis.category }}</span>
+          <span v-if="analysis.confidence" class="rd-ai-tag muted">置信度 {{ confidenceText }}</span>
+        </template>
+        <span class="rd-ai-meta">
+          {{ analysis.model || '（未记录模型）' }}<template v-if="analysis.elapsed"> · {{ analysis.elapsed }}s</template>
+        </span>
+      </header>
+
+      <div v-if="analysis.status === 'running'" class="rd-ai-pending">
+        把这一行的现场（错误、脚本原文、失败截图）交给模型，通常 20~60 秒。分析不写脚本，只给结论。
+      </div>
+      <div v-else-if="analysis.status === 'failed'" class="rd-ai-pending bad">
+        {{ analysis.error || '分析失败，稍后再试一次' }}
+      </div>
+      <div v-else class="rd-ai-body">
+        <p class="rd-ai-reason">{{ analysis.reason || '（模型没有给出结论）' }}</p>
+        <p v-if="analysis.detail" class="rd-ai-detail">{{ analysis.detail }}</p>
+
+        <div v-if="analysis.evidence && analysis.evidence.length" class="rd-ai-block">
+          <div class="rd-ai-label">依据</div>
+          <ul class="rd-ai-list">
+            <li v-for="(item, i) in analysis.evidence" :key="i">{{ item }}</li>
+          </ul>
+        </div>
+
+        <div v-if="analysis.fixes && analysis.fixes.length" class="rd-ai-block">
+          <div class="rd-ai-label">建议</div>
+          <div v-for="(fix, i) in analysis.fixes" :key="i" class="rd-ai-fix">
+            <div class="rd-ai-fix-title">
+              {{ fix.label || '修改建议' }}<span v-if="fix.where" class="rd-ai-where"> · {{ fix.where }}</span>
+            </div>
+            <pre v-if="fix.before" class="rd-ai-code bad">- {{ fix.before }}</pre>
+            <pre v-if="fix.after" class="rd-ai-code good">+ {{ fix.after }}</pre>
+            <p v-if="fix.advice" class="rd-ai-advice">{{ fix.advice }}</p>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <div class="rd-body">
       <aside class="rd-side">
@@ -172,7 +227,7 @@ const router = useRouter()
 
 const EMPTY = { status: 'starting', steps: [], index: 0, total: 0, current: null,
                 error: null, drift: [], browser: null, file: '', test: '', mode: 'pause',
-                breaks: [], frame: null }
+                breaks: [], frame: null, analysis: null }
 const state = ref({ ...EMPTY })
 const codeLines = ref([])
 const codeError = ref('')
@@ -213,6 +268,39 @@ const finished = computed(() => ['done', 'stopped'].includes(state.value.status)
 const canPlay = computed(() => ['running', 'paused', 'failed', 'breakpoint'].includes(state.value.status))
 const canStep = computed(() => ['paused', 'failed', 'breakpoint'].includes(state.value.status))
 const canStop = computed(() => !finished.value && state.value.status !== 'starting')
+
+// ---------- AI 分析 ----------
+// 失败横幅右边那个按钮：把这一行的现场（错误、脚本原文、失败截图）交给模型，
+// 只出结论和改法，不写脚本——模型看得见截图、看不见 DOM，编出来的定位跑不通。
+// 模型用「录制时选的那个」：后端从生成记录里取，取不到再回落设置里的默认模型。
+const analysis = computed(() => state.value.analysis || null)
+const analyzing = ref(false)
+// 面板默认展开：点了按钮就是想看结论，再让用户点一次「展开」没道理。
+const analysisOpen = ref(true)
+const CONF_TEXT = { high: '高', medium: '中', low: '低' }
+const confidenceText = computed(() => CONF_TEXT[analysis.value?.confidence] || '')
+// 后端在跑分析时按钮也要转：POST 立刻返回（202），只靠 analyzing 会一秒就停，
+// 看起来像点了个寂寞。
+const analysisRunning = computed(() => analysis.value?.status === 'running')
+const analysisHint = computed(() => (analyzing.value || analysisRunning.value
+  ? '正在分析，别重复点'
+  : '让模型看这一步的错误、脚本原文和失败截图，给出原因和改法（不改脚本）'))
+
+async function analyzeFailure() {
+  if (analyzing.value || analysisRunning.value || !runId.value) return
+  analyzing.value = true
+  analysisOpen.value = true
+  try {
+    const { data } = await api.analyzeDebugRun(runId.value)
+    // 后端立刻回「运行中」的快照，先摆上去：按钮转着、界面什么都不变会让人以为没点到。
+    if (data) state.value = { ...state.value, analysis: data }
+    startPoll()
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    analyzing.value = false
+  }
+}
 
 const doneCount = computed(() => (state.value.steps || [])
   .filter(item => item.status === 'ok' || item.status === 'failed').length)
@@ -681,6 +769,61 @@ onBeforeUnmount(() => {
 .rd-fail-title { font-size: 13px; font-weight: 600; color: var(--danger); }
 .rd-fail-text { margin-top: 2px; font-size: 12.5px; color: var(--ink-2); font-family: var(--mono, ui-monospace, monospace); word-break: break-all; }
 .rd-fail-hint { margin-top: 4px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+/* 分析按钮靠右：横幅正文可能很长，按钮不能跟着换行跑到中间去。 */
+.rd-fail-acts { margin-left: auto; flex: none; display: flex; align-items: flex-start; gap: 4px; }
+
+/* AI 分析结果：横幅下面一块独立区域，内容长了自己滚，不挤代码区。 */
+.rd-ai {
+  flex: none;
+  max-height: 46vh;
+  overflow: auto;
+  padding: 10px 16px 14px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--line-soft);
+}
+.rd-ai-head { display: flex; align-items: center; gap: 8px; }
+.rd-ai-title { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.rd-ai-state { font-size: 12px; color: var(--muted); }
+.rd-ai-state.bad { color: var(--danger); }
+.rd-ai-tag {
+  font-size: 11.5px; padding: 1px 6px; border-radius: 4px;
+  background: var(--danger-soft); color: var(--danger);
+}
+.rd-ai-tag.muted { background: transparent; color: var(--muted); border: 1px solid var(--line-soft); }
+.rd-ai-meta {
+  margin-left: auto; font-size: 11.5px; color: var(--muted);
+  font-family: var(--mono, ui-monospace, monospace);
+}
+.rd-ai-pending { margin-top: 8px; font-size: 12.5px; color: var(--muted); line-height: 1.7; }
+.rd-ai-pending.bad { color: var(--danger); }
+.rd-ai-body { margin-top: 8px; }
+.rd-ai-reason { font-size: 13.5px; font-weight: 600; color: var(--ink); line-height: 1.6; }
+.rd-ai-detail {
+  margin-top: 6px; font-size: 12.5px; color: var(--ink-2); line-height: 1.75;
+  white-space: pre-wrap;
+}
+.rd-ai-block { margin-top: 10px; }
+.rd-ai-label { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+.rd-ai-list { margin: 0; padding-left: 18px; }
+.rd-ai-list li {
+  font-size: 12.5px; color: var(--ink-2); line-height: 1.7;
+  font-family: var(--mono, ui-monospace, monospace); word-break: break-all;
+}
+.rd-ai-fix {
+  margin-top: 8px; padding: 8px 10px;
+  border: 1px solid var(--line-soft); border-radius: 6px; background: var(--bg-sunken);
+}
+.rd-ai-fix-title { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.rd-ai-where { font-weight: 400; color: var(--muted); }
+.rd-ai-code {
+  margin: 6px 0 0; padding: 6px 8px; font-size: 12px;
+  font-family: var(--mono, ui-monospace, monospace);
+  white-space: pre-wrap; word-break: break-all;
+  border-radius: 4px; background: var(--bg-card);
+}
+.rd-ai-code.bad { color: var(--danger); }
+.rd-ai-code.good { color: var(--ok); }
+.rd-ai-advice { margin: 6px 0 0; font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
 
 .rd-body { flex: 1; display: flex; min-height: 0; }
 

@@ -511,7 +511,7 @@ class EmitTest(unittest.TestCase):
         self.assertEqual(result['degraded'][0]['nth'], 1)
         # css 选择器带不了序号，nth 仍要告诉写手；定位本身已经是变量。
         self.assertIn('"nth": 1', runner.prompts[0])
-        self.assertIn('${tests用户名输入框_2}', runner.prompts[0])
+        self.assertIn('${tests用户名输入框-2}', runner.prompts[0])
         self.assertIn('"match_count": 2', runner.prompts[0])
         self.assertTrue((self.ws / TARGET).is_file())
 
