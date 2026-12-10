@@ -178,6 +178,15 @@ def _values_match_lines(step, intent, timeout):
         bad = '===' if op == 'not_equal' else '!=='
         return ['  if (%s %s %s) throw new Error(`要求两边%s，实际 %s = ${%s}，%s = ${%s}`)'
                 % (wrap(left), bad, wrap(right_var), op_text, left, left, right_var, right_var)]
+    # 手写常量：用户明确要求拿一个固定值去比（「不等于 0」），不是从页面抄来的数字，
+    # 所以「别写死录制那天的数字」那条规则不适用。用字符串拼接而不是模板字面量，
+    # 免得常量里出现反引号或 ${ 把生成的脚本弄坏。
+    right_const = intent.get('right_const')
+    if right_const is not None:
+        lit = js(right_const)
+        bad = '===' if op == 'not_equal' else '!=='
+        return ['  if (%s %s %s) throw new Error("要求两边%s，实际 %s = " + %s + "，常量 = " + %s)'
+                % (wrap(left), bad, wrap(lit), op_text, left, left, lit)]
     expr = locator_expr(step.get('target'))
     if not expr:
         return ['  // 两值比较缺少右边元素：%s' % step.get('no')]

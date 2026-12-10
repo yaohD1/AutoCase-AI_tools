@@ -1126,6 +1126,25 @@
     emit({ type: 'click', snap: snap(picked.el, picked.liftedFrom) });
   }, true);
 
+  // 「用户真的碰过这个框」的记录。
+  // 页面自己回填值——进页面时初始化日期筛选、点某一行后把编号带进输入框、点查询后
+  // 把时间范围写回去——同样会派发 input 事件，光看事件到不到分不出是谁改的。
+  // 判据：人要输入，必然先点这个框、或者 Tab 到它上面敲键，两条都落在 pointerdown /
+  // keydown 上；页面自己填的时候，人根本没碰过它。
+  // 30 秒是给日期面板留的：点开框、往前翻两个月再选日期，中间可能隔很久。
+  // 暂停中也要记：用户暂停时点开框、恢复之后再输入，不能因为这一段就没标记。
+  const TOUCH_TTL = 30000;
+  const touchedAt = new WeakMap();
+  const markTouched = (e) => {
+    if (!e.isTrusted || isHudEvent(e)) return;
+    const el = e.target;
+    if (!el || el.nodeType !== 1) return;
+    touchedAt.set(el, Date.now());
+  };
+  document.addEventListener('pointerdown', markTouched, true);
+  document.addEventListener('keydown', markTouched, true);
+  document.addEventListener('drop', markTouched, true);
+
   document.addEventListener('input', (e) => {
     if (isHudEvent(e)) return;
     if (state.paused) return;
@@ -1136,6 +1155,10 @@
     // 记成 fill 会生成 `fill('on')`，Playwright 在非文本输入上直接报错。range / color / file 同理。
     if (el.tagName === 'INPUT' && !FILL_INPUT_TYPES.has((el.type || 'text').toLowerCase())) return;
     if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return;
+    // 没人碰过这个框 = 值是页面脚本写进来的，不是用户输入。
+    // 记下来只会让回放在页面已经填好之后再把同样的值填一遍，凭空多出一两步。
+    const touched = touchedAt.get(el);
+    if (!touched || Date.now() - touched > TOUCH_TTL) return;
     lastPoint = { x: e.clientX, y: e.clientY };
     lastEl = el;
     emit({ type: 'fill', snap: snap(el), value: el.value });

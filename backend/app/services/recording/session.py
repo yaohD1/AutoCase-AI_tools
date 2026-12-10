@@ -211,7 +211,11 @@ def _shot_error(exc):
 OVERLAY_JS = _read_js('overlay.js')
 CLEAR_OVERLAY_JS = (
     "() => { const el = document.getElementById('__autocase_boxes');"
-    " if (el) el.remove(); return true; }"
+    " if (el) {"
+    # 浮层挂了 scroll / resize / ResizeObserver 三套监听，直接 remove 会让它们留在
+    # window 上继续执行（下一批框一来就叠一套）。先让它自己摘干净再摘节点。
+    " try { if (typeof el.__acCleanup === 'function') el.__acCleanup(); } catch (e) {}"
+    " el.remove(); } return true; }"
 )
 # 录制时顺手把匹配元素的内容存下来：浏览器一关就再也查不到了，
 # 而步骤栏、生成注释都要能说清「那两个元素分别是什么」。
@@ -2573,10 +2577,16 @@ class RecordingSession(object):
         # 先在锁外把两侧都校验完：报错时手上不能已经有插进去的步骤。
         sides = [self._compare_side(config.get('left'), '左边'),
                  self._compare_side(config.get('right'), '右边')]
+        if sides[0].get('const') is not None:
+            raise RecordingError('左边要用变量或页面元素：常量请放在右边')
         with self._lock:
             after_no = self._after_no_for_manual(after_no)
             used = self._var_names()
             for side in sides:
+                if side.get('const') is not None:
+                    # 常量不产生提取步骤，也不占用变量名。左边不行：整条断言本来就
+                    # 是「拿一个随页面变的值去比一个定值」，两边都写死就没什么可验的了。
+                    continue
                 if not side.get('target_alias'):
                     # 这一侧引用已有变量：不新建提取步骤，但变量必须真的存在，
                     # 否则这条断言要到回放才报「还没有值」，那时已经离现场很远了。
@@ -2595,8 +2605,8 @@ class RecordingSession(object):
             page_index = self._page_index_near(after_no)
             block = []
             for side in sides:
-                if not side.get('target_alias'):
-                    continue          # 引用已有变量：不新建提取步骤
+                if side.get('const') is not None or not side.get('target_alias'):
+                    continue          # 常量 / 引用已有变量：不新建提取步骤
                 target = self._find_target(side['target_alias'])
                 if target is None:
                     raise RecordingError('没有名为 %r 的元素' % side['target_alias'])
@@ -2608,6 +2618,7 @@ class RecordingSession(object):
                      'timeout': None, 'interval': None, 'reload': False,
                      'left_var': sides[0]['var'], 'left_element': None,
                      'right_var': sides[1]['var'], 'right_element': None,
+                     'right_const': sides[1].get('const'),
                      'op': op, 'compare': compare}
             step = ir.make_step(ir.step_type_for_intent('values_match', match), no=0,
                                 target=None, source='manual', page_index=page_index)
@@ -2620,11 +2631,18 @@ class RecordingSession(object):
         return self.snapshot()
 
     def _compare_side(self, raw, label):
-        """一侧值从哪来：引用已有变量，或者「页面元素 + 取第几个数字」。"""
+        """一侧值从哪来：引用已有变量、手写常量，或者「页面元素 + 取第几个数字」。"""
         if not isinstance(raw, dict):
             raise RecordingError('%s还没有选' % label)
         var = str(raw.get('var') or '').strip()
         alias = str(raw.get('target_alias') or '').strip()
+        # 常量用 `in` 判断而不是判真值：空串是合法常量（比「这段文字是空的」），
+        # 和「没填」要分开。它比变量和元素都优先——前端只会给一种，这里只定规则。
+        if 'const' in raw and raw.get('const') is not None:
+            text = str(raw['const'])
+            if len(text) > ir.MAX_CONST_LENGTH:
+                raise RecordingError('常量最长 %d 个字符' % ir.MAX_CONST_LENGTH)
+            return {'var': None, 'target_alias': None, 'const': text}
         if not alias:
             if not var:
                 raise RecordingError('%s还没有选变量，也没有拾取元素' % label)
@@ -3423,6 +3441,9 @@ class RecordingSession(object):
             'error': st.get('error'),
             'fresh': bool(st.get('fresh')),
             'seconds': st.get('seconds'),
+            # 全量回放前清掉过哪些站点（origin 列表）。前端据此标一句「已清登录态」，
+            # 也让「为什么这次 goto 落到了登录页、上次没有」有据可查。
+            'reset': list(st.get('reset') or []),
         }
 
     def start_replay(self, from_no=None, fresh=False):
@@ -3464,6 +3485,94 @@ class RecordingSession(object):
                 return step
         return None
 
+    # 清站点数据时连 IndexedDB / Cache Storage 一起清：登录 token 存在哪一层，
+    # 不能按站点猜。只清 cookie 是不够的——SPA 把 token 放 localStorage 时，
+    # /login 仍会被前端脚本直接送去首页（实测过）。
+    _RESET_STORAGE_TYPES = 'all'
+
+    def _replay_reset_origins(self, steps):
+        """这次回放会碰到哪些站点：所有 goto 的 origin + 当前开着的页面 + 起始地址。
+
+        按 origin（协议 + 主机 + 端口）收，不按主机收：同一个门户的另一个端口
+        是另一套系统，它的 localStorage 得单独清。
+        """
+        origins = []
+
+        def add(url):
+            try:
+                parts = urlparse(str(url or ''))
+            except Exception:  # noqa: BLE001 - 地址畸形就跳过，不值得因此中断回放
+                return
+            if parts.scheme not in ('http', 'https') or not parts.netloc:
+                return
+            origin = '%s://%s' % (parts.scheme, parts.netloc)
+            if origin not in origins:
+                origins.append(origin)
+
+        for step in steps:
+            if step.get('type') == 'goto':
+                add(step.get('url'))
+        pages = list(getattr(self._context, 'pages', []) or [])
+        for page in pages[:8]:
+            try:
+                add(page.url)
+            except Exception:  # noqa: BLE001
+                continue
+        add(getattr(self, 'base_url', '') or '')
+        return origins
+
+    def _reset_site_state(self, steps):
+        """把被测站点的登录态清干净。清不掉也照跑，不阻断回放。
+
+        Chromium 后端用 CDP 的 Storage.clearDataForOrigin，一次连 cookie 和各类
+        存储都清掉；拿不到 CDP（别的后端 / 版本不认）就退回「清 cookie + 在现有
+        页面上清 localStorage」，够用，只是别的 origin 的 IndexedDB 清不到。
+        """
+        context = getattr(self, '_context', None)
+        if context is None:
+            return []
+        origins = self._replay_reset_origins(steps)
+        if not origins:
+            return []
+        try:
+            pages = list(context.pages)
+        except Exception:  # noqa: BLE001 - 浏览器正好在关，当没有页面处理
+            pages = []
+        cleared_all = True
+        cdp = None
+        for origin in origins:
+            try:
+                if cdp is None:
+                    if not pages:
+                        raise RuntimeError('没有可用的页面来建 CDP 会话')
+                    cdp = context.new_cdp_session(pages[0])
+                cdp.send('Storage.clearDataForOrigin',
+                         {'origin': origin, 'storageTypes': self._RESET_STORAGE_TYPES})
+            except Exception:  # noqa: BLE001
+                logger.warning('清空 %s 的站点数据失败，退回清 cookie', origin, exc_info=True)
+                cleared_all = False
+                break
+        if cdp is not None:
+            # 用完就摘：这个会话是临时借来的，留着会在录制全程挂一条 CDP 连接。
+            try:
+                cdp.detach()
+            except Exception:  # noqa: BLE001 - 浏览器正在关时 detach 会失败
+                pass
+        try:
+            context.clear_cookies()
+        except Exception:  # noqa: BLE001
+            logger.warning('清 cookie 失败', exc_info=True)
+            cleared_all = False
+        if not cleared_all:
+            # 兜底只对「当前就在这个 origin 上的页面」有效，够覆盖最常见的情形。
+            for page in pages:
+                try:
+                    page.evaluate('() => { try { localStorage.clear(); sessionStorage.clear(); } '
+                                  'catch (e) { /* 跨源页会抛 */ } }')
+                except Exception:  # noqa: BLE001 - 页面正在跳转，跳过
+                    pass
+        return origins
+
     def _start_replay_now(self, from_no=None, fresh=False):
         if self._context is None or not self._context.pages:
             raise RecordingError('浏览器已关闭，没有可以回放的页面')
@@ -3495,6 +3604,17 @@ class RecordingSession(object):
         # 不停的话就跑一步往列表里插一步。暂停态仍然允许拾取（见 _on_event），
         # 失败后改定位正好用得上。
         self._set_paused(True)
+        # 全量回放要「和录制那天一样从零开始」：录制时用的是全新的 context，
+        # 登录步骤才真的执行过一次；回放复用的正是这个 context，cookie 和
+        # localStorage 一直留着，goto 登录页会被 SSO 直接 302 到首页，
+        # 下一步「输入用户名」就报元素找不到——看着像定位坏了，其实是已登录。
+        # 从第 N 步续跑（改完定位验一步）不能清：那一步本来就发生在登录之后。
+        reset = []
+        if start == 0:
+            try:
+                reset = self._reset_site_state(steps)
+            except Exception:  # noqa: BLE001 - 环境准备失败不该让回放起不来
+                logger.warning('回放前清站点数据失败，按当前登录态继续', exc_info=True)
         # 回放一开始把面板收起来，把整块宽度还给被测页面。
         # 并排时页面只剩半屏，会掉进响应式断点：表格藏列、虚拟列表只渲染可见行、
         # 同名节点多出来，断言就按「压缩后的页面」判断了（实测第 59 步的
@@ -3524,6 +3644,7 @@ class RecordingSession(object):
             'run_dir': replay_mod._replay_dir(),
             'vars': {},
             'probe': None,
+            'reset': reset,
             'started_at': time.time(),
         }
         # 回给前端的是完整快照，不是 replay 那一小块：前端拿它直接 applySession，
@@ -6499,11 +6620,17 @@ class RecordingSession(object):
             left_label = left_name
         right_var = (intent.get('right_var') or '').strip()
         right_element = intent.get('right_element') or None
+        right_const = intent.get('right_const')
         if right_var:
             right_value = self._preview_var(right_var)
             right_label = right_var
             note = ('两边都是变量，各自按「提取变量」的规则当场读了一次；'
                     '回放时是另一套页面数据，数字会随页面变')
+        elif right_const is not None:
+            # 常量是写死的，预演和回放读的是同一个值，这里是整条断言里唯一不随页面变的一半。
+            right_value = right_const
+            right_label = '常量 %s' % right_const
+            note = ('右边是你手写的常量，不随页面变；左边按「提取变量」的规则当场读了一次')
         elif right_element:
             right_value = self._preview_element(right_element)
             right_label = right_element['target']

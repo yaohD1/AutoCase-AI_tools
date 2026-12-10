@@ -136,7 +136,11 @@ FRAMEWORK_RULES = {
         'capture.wait 缺省或为 0 就不要加 Sleep。\n'
         '  · 变量名必须用 capture.var，不要改名：values_match 引用的就是它。\n'
         '- 两值比较（intent.type 为 values_match）：左边 intent.left_var 是提取变量步骤存的变量，'
-        '右边是 intent.right_var（另一个变量）或这一步的目标元素。\n'
+        '右边是 intent.right_var（另一个变量）、intent.right_const（用户手写的常量，'
+        '比如「不等于 0」里的 0）或这一步的目标元素。\n'
+        '  · 有 right_const 时直接拿那个字面量去比：不要去找元素，也不要为它建变量。'
+        '它是用户明确要求的固定值，不是从录制数据里抄来的数字，'
+        '所以「不要把期望值写死」那条不适用。\n'
         '  · 相等用 Should Be Equal As Strings，不相等用 Should Not Be Equal As Strings。\n'
         '  · intent.compare 不是 text 时，两边都先去掉千分位再按数字比；转不成数字就按字符串比，'
         '不要自己判断「哪一边应该是数字」。\n'
@@ -236,7 +240,9 @@ FRAMEWORK_RULES = {
         '后面断言全部「通过」但比的是错东西。capture.wait 缺省或为 0 就不要加等待。\n'
         '  · 变量名必须用 capture.var，不要改名。\n'
         '- 两值比较（intent.type 为 values_match）：左边是 intent.left_var 变量，'
-        '右边是 intent.right_var 或这一步的目标元素。\n'
+        '右边是 intent.right_var、intent.right_const（用户手写的常量）或这一步的目标元素。\n'
+        '  · 有 right_const 时直接拿那个字面量比：不读元素、不建变量。'
+        '它是用户要求的固定值，不是从录制数据里抄的数字。\n'
         '  · 右边是元素时必须轮询：await expect.poll(async () => <读右边>, { timeout }).toBe(<左边>)。'
         '不要先读一次再 expect(...)——统计数字通常是异步刷新的，读早了会被误判成不相等。\n'
         '  · intent.compare 不是 text 时两边都归一成数字（去千分位）再比。\n'
@@ -687,8 +693,8 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
                 # 和 row_match 同理：只给「比哪两个值、什么关系」，不给定位。
                 # 右值是元素时定位照旧走 target 里的变量名。
                 item['intent'] = {k: intent.get(k) for k in
-                                  ('type', 'left_var', 'right_var', 'op', 'compare',
-                                   'timeout', 'interval', 'reload')
+                                  ('type', 'left_var', 'right_var', 'right_const',
+                                   'op', 'compare', 'timeout', 'interval', 'reload')
                                   if intent.get(k) is not None}
             else:
                 item['intent'] = intent

@@ -304,6 +304,35 @@ class ValuesMatchInsertTest(_Base):
         self.assertEqual(step['target']['alias'], '共 915 条')
         self.assertIsNone(step['intent']['right_var'])
 
+    def test_constant_side_needs_no_capture_step(self):
+        """右边写常量时只多一条断言：常量不需要提取，也不该占一个变量名。"""
+        session = self.session([self.recorded('共 915 条')])
+        session.add_compare_steps({
+            'op': 'equal',
+            'left': {'target_alias': '共 915 条', 'mode': 'number', 'nth': 1},
+            'right': {'const': '0'},
+        })
+        tail = session._steps[-2:]
+        self.assertEqual([s['type'] for s in tail], ['capture', 'assert'])
+        match = tail[1]['intent']
+        self.assertEqual(match['left_var'], 'cmp_1')
+        self.assertIsNone(match['right_var'])
+        self.assertEqual(match['right_const'], '0')
+        # 比较这一步没有元素：常量是字面量，断言不该再去页面上找东西
+        self.assertIsNone(tail[1]['target'])
+
+    def test_constant_on_the_left_is_rejected(self):
+        """左边是基准，两边都写死就没什么可验的了。"""
+        session = self.session([self.recorded('共 915 条')])
+        before = len(session._steps)
+        with self.assertRaises(RecordingError) as ctx:
+            session.add_compare_steps({
+                'left': {'const': '0'},
+                'right': {'target_alias': '共 915 条', 'mode': 'number', 'nth': 1},
+            })
+        self.assertIn('常量请放在右边', str(ctx.exception))
+        self.assertEqual(len(session._steps), before)
+
 
 class CaptureRunTest(unittest.TestCase):
     def run_capture(self, text, nth=1, mode='number', tag='span', value=''):
@@ -398,6 +427,34 @@ class ValuesMatchTest(unittest.TestCase):
     def test_text_mode_is_exact(self):
         self.match('27', '27.0', compare='text', op='not_equal')
 
+    def _const_match(self, left, const, op='equal', compare='auto'):
+        intent_obj = {'type': 'values_match', 'left_var': 'total', 'op': op,
+                      'compare': compare, 'right_const': const}
+        # 常量的意义就是「不用去页面上取」：一旦走到 _locator 就说明判断错了。
+        with mock.patch.object(replay, '_locator',
+                               side_effect=AssertionError('右值是常量时不该读页面元素')):
+            replay._match_values(intent_obj, None, _Page(), 'playwright-ts', 0,
+                                 {'total': left})
+
+    def test_constant_right_side(self):
+        # 「变量不等于 0」：右边是写死的常量，不轮询、不读页面。
+        self._const_match('67', '0', op='not_equal')
+
+    def test_constant_compares_as_number(self):
+        # 常量也是数字：27 和 '27.0' 按数字比成立，和变量那一路口径一致。
+        self._const_match('27', '27.00')
+
+    def test_constant_mismatch_reports_the_constant(self):
+        with self.assertRaises(replay.ReplayError) as ctx:
+            self._const_match('67', '0')
+        message = str(ctx.exception)
+        self.assertIn('total = 67', message)
+        self.assertIn('常量 0', message)
+
+    def test_empty_constant_is_a_real_value(self):
+        # 空串常量是「这段文字是空的」，不能退化成「没有右值」。
+        self._const_match('', '')
+
 
 class ValidateTest(unittest.TestCase):
     ALIASES = ['stat']
@@ -420,6 +477,30 @@ class ValidateTest(unittest.TestCase):
     def test_needs_a_right_side(self):
         with self.assertRaises(intent.IntentError):
             intent.validate({'type': 'values_match', 'left_var': 'total'}, self.ALIASES)
+
+    def test_constant_right_side(self):
+        out = intent.validate({'type': 'values_match', 'left_var': 'total',
+                               'right_const': '0'}, self.ALIASES)
+        self.assertEqual(out['right_const'], '0')
+        self.assertIsNone(out['right_var'])
+        self.assertIsNone(out.get('target'))
+
+    def test_empty_constant_is_not_a_missing_side(self):
+        # 空串是合法常量（比「这段文字是空的」），不能因为判真值被当成「没填」。
+        out = intent.validate({'type': 'values_match', 'left_var': 'total',
+                               'right_const': ''}, self.ALIASES)
+        self.assertEqual(out['right_const'], '')
+
+    def test_constant_beats_a_leftover_target(self):
+        out = intent.validate({'type': 'values_match', 'left_var': 'total',
+                               'right_const': '0', 'target': 'stat'}, self.ALIASES)
+        self.assertEqual(out['right_const'], '0')
+        self.assertIsNone(out.get('target'))
+
+    def test_constant_is_capped(self):
+        with self.assertRaises(intent.IntentError):
+            intent.validate({'type': 'values_match', 'left_var': 'total',
+                             'right_const': 'x' * (ir.MAX_CONST_LENGTH + 1)}, self.ALIASES)
 
     def test_bad_op(self):
         with self.assertRaises(intent.IntentError):
@@ -463,6 +544,27 @@ class RenderTest(unittest.TestCase):
         code = spec_render.render(steps, title='t')['code']
         self.assertIn('throw new Error', code)
         self.assertNotIn('expect.poll', code)
+
+    def test_constant_right_side_renders_a_literal(self):
+        steps = [{'no': 1, 'type': 'assert',
+                  'intent': {'type': 'values_match', 'left_var': 'total',
+                             'right_const': '0', 'op': 'not_equal',
+                             'compare': 'auto'}}]
+        code = spec_render.render(steps, title='t')['code']
+        self.assertIn('__acNum("0")', code)
+        self.assertIn('常量 = ', code)
+        # 常量是定值，没有「还没刷出来」这回事，不该被包进轮询。
+        self.assertNotIn('expect.poll', code)
+
+    def test_constant_with_template_syntax_does_not_break_the_script(self):
+        """常量里出现反引号 / ${ 不能把生成的脚本弄坏：用拼接而不是模板字面量。"""
+        steps = [{'no': 1, 'type': 'assert',
+                  'intent': {'type': 'values_match', 'left_var': 'total',
+                             'right_const': 'a`b${c}', 'op': 'equal',
+                             'compare': 'text'}}]
+        code = spec_render.render(steps, title='t')['code']
+        self.assertIn('a`b${c}', code)
+        self.assertNotIn('${a`b', code)
 
 
 class GeneratedRegexTest(unittest.TestCase):

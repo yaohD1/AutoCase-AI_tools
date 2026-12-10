@@ -296,10 +296,11 @@ def _mismatch_text(left_name, shown, right_name, op, element_side=False):
 
 
 def _match_values(intent, target, page, framework, timeout, variables):
-    """比较两个运行时值：左值来自变量，右值是元素（读文本 / value）或另一个变量。
+    """比较两个运行时值：左值来自变量，右值是元素（读文本 / value）、另一个变量或常量。
 
     右值要轮询——筛选、排序之后的统计数字是异步刷新的，取第一次很可能还是旧值。
     左值不重试：它是基准，在 capture 那一步已经取过一次了，这里再等没有意义。
+    右值是常量的时候没有「还没刷出来」这回事，比一次就定论，不进轮询。
     """
     variables = variables or {}
     left_name = (intent.get('left_var') or '').strip()
@@ -320,6 +321,14 @@ def _match_values(intent, target, page, framework, timeout, variables):
         ok, shown = _compare_values(left, variables[right_var], op, compare)
         if not ok:
             raise ReplayError(_mismatch_text(left_name, shown, right_var, op))
+        return None
+    # 手写的常量：不读页面也不读变量，直接和字面量比，所以没有轮询可言。
+    # 「变量不等于 0」这类断言用它，比为了一个固定的 0 去建一条提取步骤省事。
+    right_const = intent.get('right_const')
+    if right_const is not None:
+        ok, shown = _compare_values(left, right_const, op, compare)
+        if not ok:
+            raise ReplayError(_mismatch_text(left_name, shown, '常量 %s' % right_const, op))
         return None
     loc, chosen = _locator(page, target, framework)
     right_name = (target or {}).get('alias') or '右边元素'

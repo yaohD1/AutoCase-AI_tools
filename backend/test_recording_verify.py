@@ -252,9 +252,12 @@ class ValuesMatchPreviewTest(unittest.TestCase):
                                       'mode': 'number', 'nth': 1})
         return aliases
 
-    def _match(self, left, right_var=None, target=None, op='equal'):
-        return {'type': 'values_match', 'target': target, 'value': None,
-                'left_var': left, 'right_var': right_var, 'op': op, 'compare': 'auto'}
+    def _match(self, left, right_var=None, target=None, op='equal', right_const=None):
+        out = {'type': 'values_match', 'target': target, 'value': None,
+               'left_var': left, 'right_var': right_var, 'op': op, 'compare': 'auto'}
+        if right_const is not None:
+            out['right_const'] = right_const
+        return out
 
     def test_two_variables_are_compared_on_live_values(self):
         session = self._record()
@@ -305,6 +308,22 @@ class ValuesMatchPreviewTest(unittest.TestCase):
         hit = session.verify_intent(self._match('total_a', 'total_b'))
         self.assertNotIn('None', str(hit.get('detail') or ''))
         self.assertNotIn('名为', str(hit.get('detail') or ''))
+
+    def test_constant_right_side_previews_against_the_live_left_value(self):
+        """右边是常量时不去碰页面：左值照旧按提取规则现读，右边直接用字面量。"""
+        session = self._record()
+        self._capture_all(session)
+        hit = session.verify_intent(self._match('total_a', right_const='67'))
+        self.assertTrue(hit['ok'], hit)
+        self.assertEqual(hit['actual'], 'total_a = 67')
+        self.assertEqual(hit['expected'], '常量 67 = 67')
+
+    def test_constant_preview_reports_mismatch_with_the_constant(self):
+        session = self._record()
+        self._capture_all(session)
+        miss = session.verify_intent(self._match('total_a', right_const='0'))
+        self.assertFalse(miss['ok'], miss)
+        self.assertEqual(miss['expected'], '常量 0 = 0')
 
 
 class CompareInsertTest(unittest.TestCase):

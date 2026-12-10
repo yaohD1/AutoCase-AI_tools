@@ -208,14 +208,30 @@ class HighlightTest(_Base):
         session.highlight(no, framework='playwright-ts')
         drawn = _in_thread(session, lambda: session._test_page.evaluate(
             "() => { const l = document.getElementById('__autocase_boxes');"
-            " return l ? l.children.length : -1; }"))
+            " if (!l) return -1;"
+            " return Array.from(l.children).filter(b => b.id !== '__autocase_probe').length; }"))
         self.assertEqual(drawn, 3, '三个匹配要画三个框')
         # 换一个：不能叠加出 6 个框
         session.highlight(no, index=2, framework='playwright-ts')
         again = _in_thread(session, lambda: session._test_page.evaluate(
             "() => { const l = document.getElementById('__autocase_boxes');"
-            " return l ? l.children.length : -1; }"))
+            " if (!l) return -1;"
+            " return Array.from(l.children).filter(b => b.id !== '__autocase_probe').length; }"))
         self.assertEqual(again, 3)
+
+    def test_probe_exists_for_coordinate_calibration(self):
+        """浮层里常驻一个隐形探针：html zoom / transform 下的坐标换算全靠它。
+
+        删了它，整站缩放时框会按缩放倍数再放大一次（实测 html zoom 1.25 偏 +22px）。
+        """
+        session = self._start()
+        self._click_nth(session, 0)
+        step = self._wait_click_step(session)
+        session.highlight(step['no'], framework='playwright-ts')
+        info = _in_thread(session, lambda: session._test_page.evaluate(
+            "() => { const p = document.getElementById('__autocase_probe');"
+            " return p ? [p.style.width, p.style.height, p.style.visibility] : null; }"))
+        self.assertEqual(info, ['100px', '100px', 'hidden'])
 
     def test_active_box_is_the_solid_red_one(self):
         session = self._start()
@@ -224,7 +240,7 @@ class HighlightTest(_Base):
         session.highlight(step['no'], framework='playwright-ts')
         borders = _in_thread(session, lambda: session._test_page.evaluate(
             "() => Array.from(document.getElementById('__autocase_boxes').children)"
-            ".map(b => b.style.border)"))
+            ".filter(b => b.id !== '__autocase_probe').map(b => b.style.border)"))
         self.assertEqual(borders[2], '2px solid rgb(255, 59, 48)')
         self.assertTrue(all('dashed' in b for b in borders[:2]))
 

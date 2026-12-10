@@ -652,6 +652,51 @@
               <span :class="['state-pill', 'state-' + (session ? session.status : 'idle')]">{{ stateLabel }}</span>
             </div>
           </div>
+          <!-- 回放结论：跑没跑通、断在第几步、要不要重跑，全在这一条上。
+               放在卡片头而不是步骤列表里——列表是滚动区，这一条是 flex 子项、
+               z-index 高于吸顶的工具栏，跟着滚上去就盖在按钮上（「悬浮」就是这么来的）。
+               放进头里恒在视线内，也不吃步骤区的高度。 -->
+          <div v-if="replayVisible" :class="['replay-scope', 'is-' + (replay.status || 'running')]">
+            <span class="replay-scope-dot"></span>
+            <!-- 为什么这次 goto 落到了登录页、上次直接进首页：全量回放前清了被测站点的
+                 登录态。不说这一句，用户会以为站点行为变了。 -->
+            <span v-if="replayReset.length" class="replay-scope-tag" :title="replayResetText">已清登录态</span>
+            <template v-if="replayRunning">
+              <span class="replay-scope-text">
+                回放中 · 第 {{ replay.current || 0 }} 步，共 {{ steps.length }} 步
+              </span>
+              <el-button text size="small" :disabled="replayStopping" @click="stopReplay">
+                {{ replayStopping ? '正在停止…' : '停止' }}
+              </el-button>
+            </template>
+            <template v-else-if="replayFailed">
+              <span class="replay-scope-text" :title="replay.error">
+                第 {{ replayFailedNo }} 步失败：{{ shortError(replay.error) }}
+              </span>
+              <span class="replay-scope-actions">
+                <el-button text size="small" @click="focusStep(replayFailedNo)">定位</el-button>
+                <el-button text size="small" @click="replayFrom(replayFailedNo)">从这步再跑</el-button>
+                <el-button text size="small" title="清掉登录态后从第 1 步重跑" @click="replayFresh">从头再跑</el-button>
+              </span>
+            </template>
+            <template v-else-if="replayDone">
+              <!-- 通过这一句要说清「几步」：只说「回放通过」等于没说——41 步的录制跑完，
+                   和只跑了第 12–41 步，结论的分量完全不同。 -->
+              <span class="replay-scope-text" :title="replayDoneText">{{ replayDoneText }}</span>
+              <span class="replay-scope-actions">
+                <el-button v-if="replayAllPassed && canPlan" text size="small"
+                           title="停止录制并回到主窗口生成任务书"
+                           @click="goGenerateInConfig">去生成任务书</el-button>
+                <el-button text size="small" title="清掉登录态后从第 1 步重跑" @click="replayFresh">从头再跑</el-button>
+                <el-button text size="small" @click="replayDismissed = true">收起</el-button>
+              </span>
+            </template>
+            <template v-else>
+              <span class="replay-scope-text">回放已停止（没跑完，结论只到停下的那一步）</span>
+              <el-button text size="small" title="清掉登录态后从第 1 步重跑" @click="replayFresh">从头再跑</el-button>
+              <el-button text size="small" @click="replayDismissed = true">收起</el-button>
+            </template>
+          </div>
         </template>
 
         <!-- 工具栏分两组：左边「现在对浏览器做什么」，右边「往步骤里插什么」。
@@ -728,7 +773,7 @@
                 ? '正在等当前这一步结束（最长 10 秒）'
                 : (replayRunning
                     ? '停下这次回放，浏览器停在当前页面'
-                    : '在当前录制窗口里从第 1 步跑一遍；失败停在原地，可以直接改定位或补一步')"
+                    : '清掉被测站点的登录态，在当前录制窗口里从第 1 步跑一遍；失败停在原地，可以直接改定位或补一步')"
               @click="replayRunning ? stopReplay() : replayFresh()"
             >
               {{ replayStopping ? '正在停止…' : (replayRunning ? '停止回放' : '即时回放') }}
@@ -931,48 +976,6 @@
           <span class="insert-scope-dot"></span>
           <span class="insert-scope-text">就地续录中：接下来录到 / 插入的步骤都在第 {{ insertAfterNo }} 步之后</span>
           <el-button text size="small" class="insert-scope-off" @click="setInsertAnchor(null)">回到末尾</el-button>
-        </div>
-
-        <!-- 回放结论条：进度 / 失败原因 / 「全部通过」都在这一条上，固定在列表最上方。
-             不做吸顶：上面的工具栏已经是 sticky，两条都吸顶会互相盖住；
-             回放结束（done / failed）时会主动把它滚进视野，「跑完没提示」不会再出现。 -->
-        <div v-if="replayVisible" ref="replayScopeEl" :class="['replay-scope', 'is-' + (replay.status || 'running')]">
-          <span class="replay-scope-dot"></span>
-          <template v-if="replayRunning">
-            <span class="replay-scope-text">
-              回放中 · 第 {{ replay.current || 0 }} 步，共 {{ steps.length }} 步
-            </span>
-            <el-button text size="small" :disabled="replayStopping" @click="stopReplay">
-              {{ replayStopping ? '正在停止…' : '停止' }}
-            </el-button>
-          </template>
-          <template v-else-if="replayFailed">
-            <span class="replay-scope-text" :title="replay.error">
-              第 {{ replayFailedNo }} 步失败：{{ shortError(replay.error) }}
-            </span>
-            <span class="replay-scope-actions">
-              <el-button text size="small" @click="focusStep(replayFailedNo)">定位</el-button>
-              <el-button text size="small" @click="replayFrom(replayFailedNo)">从这步再跑</el-button>
-              <el-button text size="small" @click="replayFresh">从头再跑</el-button>
-            </span>
-          </template>
-          <template v-else-if="replayDone">
-            <!-- 通过这一句要说清「几步」：只说「回放通过」等于没说——41 步的录制跑完，
-                 和只跑了第 12–41 步，结论的分量完全不同。 -->
-            <span class="replay-scope-text" :title="replayDoneText">{{ replayDoneText }}</span>
-            <span class="replay-scope-actions">
-              <el-button v-if="replayAllPassed && canPlan" text size="small"
-                         title="停止录制并回到主窗口生成任务书"
-                         @click="goGenerateInConfig">去生成任务书</el-button>
-              <el-button text size="small" @click="replayFresh">从头再跑</el-button>
-              <el-button text size="small" @click="replayDismissed = true">收起</el-button>
-            </span>
-          </template>
-          <template v-else>
-            <span class="replay-scope-text">回放已停止（没跑完，结论只到停下的那一步）</span>
-            <el-button text size="small" @click="replayFresh">从头再跑</el-button>
-            <el-button text size="small" @click="replayDismissed = true">收起</el-button>
-          </template>
         </div>
 
         <ol v-if="steps.length || draft" ref="timelineEl" :class="['timeline', { 'is-action-editing': actionEdit.open }]">
@@ -2383,12 +2386,14 @@
               </el-radio-group>
             </div>
 
-            <!-- 右值两种来源。默认「变量」：拿两个提取值互相比是最常见的用法，
-                 而元素那一路要先拾取，只有「页面上另有一处数字、不值得单独提取」时才用得上。 -->
+            <!-- 右值三种来源。默认「变量」：拿两个提取值互相比是最常见的用法；
+                 元素那一路要先拾取；常量那一路是「拿一个固定值去比」，比如
+                 「吞吐量不等于 0」——为这个 0 单独建一条提取步骤没有意义。 -->
             <div class="slider-field">
               <span class="poll-label">右值</span>
               <el-radio-group v-model="draft.matchRightMode" size="small" style="justify-self: start">
                 <el-radio-button label="var">变量</el-radio-button>
+                <el-radio-button label="const">常量</el-radio-button>
                 <el-radio-button label="element">页面元素</el-radio-button>
               </el-radio-group>
             </div>
@@ -2405,7 +2410,21 @@
                 </el-select>
               </div>
               <div v-if="!rightVarOptions.length" class="field-hint is-warn">
-                除左值外没有别的变量可选。再提取一处，或把右值切到「页面元素」
+                除左值外没有别的变量可选。再提取一处，或把右值切到「常量」「页面元素」
+              </div>
+            </template>
+            <template v-else-if="draft.matchRightMode === 'const'">
+              <div class="slider-field">
+                <span class="poll-label"></span>
+                <el-input
+                  v-model="draft.matchRightConst"
+                  placeholder="0"
+                  clearable
+                  maxlength="200"
+                />
+              </div>
+              <div class="field-hint">
+                手写的固定值，直接拿它去比，不在页面上找元素；数字会自动按数值比（0 等于 0.0）
               </div>
             </template>
             <template v-else>
@@ -2447,7 +2466,7 @@
             </template>
 
             <div v-if="!captureVars.length && (draft.matchLeftMode === 'var' || draft.matchRightMode === 'var')" class="field-hint is-warn">
-              还没有提取变量的步骤。把那一侧切到「页面元素」直接拾取，或先去工具栏点「提取变量」
+              还没有提取变量的步骤。把那一侧切到「常量」直接写值、「页面元素」直接拾取，或先去工具栏点「提取变量」
             </div>
             <div v-else class="field-hint">
               <template v-if="draft.matchLeftMode === 'element' || draft.matchRightMode === 'element'">
@@ -4716,7 +4735,7 @@ const captureVars = computed(() => (steps.value || [])
 // 右值的变量列表去掉左值：拿一个变量跟它自己比永远成立，留着只会让人误选。
 const rightVarOptions = computed(
   () => captureVars.value.filter(name => name !== (draft.value?.matchLeft || '')))
-// 元素拾取行的可见性。两值比较自己画「右值」那一行（变量或元素都在卡片里选），
+// 元素拾取行的可见性。两值比较自己画「右值」那一行（变量 / 常量 / 元素都在卡片里选），
 // 通用这行对它一律不渲染，否则选「页面元素」时会出现两个拾取按钮。
 const showTargetPicker = computed(() => {
   const current = draft.value
@@ -4738,10 +4757,13 @@ const replayStarting = ref(false)
 // 「收起」只影响这一条要不要占版面：后端那份结论要留着——关掉面板再打开，
 // 用户不该因为自己收过一次就再也看不到「上次是通过的」。
 const replayDismissed = ref(false)
-// 结论条自己的 DOM：回放结束 / 失败时把它滚进视野——它固定在列表上方，
-// 而回放跑到末尾时列表早已滚到底，不滚一下就又变成「跑完了但没提示」。
-const replayScopeEl = ref(null)
 const replayVisible = computed(() => !!replay.value && !replayDismissed.value)
+// 这次回放前清掉过哪些站点（后端只在「从第 1 步跑」时清）。有值就说明
+// 登录态是从零开始的：goto 登录页不会再被 SSO 送回首页，后面几步也就跑得下去了。
+const replayReset = computed(() => replay.value?.reset || [])
+const replayResetText = computed(() => (replayReset.value.length
+  ? `回放前清空了 ${replayReset.value.join('、')} 的 cookie 与本地存储，从「没登录」开始跑`
+  : ''))
 // 这次是从第 1 步跑到底，还是「从这步再跑」。只有全跑完才配说「N 步全部通过」，
 // 也只有全跑完才给「去生成任务书」——后半段通过不代表前半段没坏。
 const replayAllPassed = computed(() => {
@@ -4841,21 +4863,18 @@ watch(() => [replay.value?.status, replay.value?.failed_no], ([status, no], [pre
   focusStep(no)
 })
 
-// 全部通过之后把列表带回第 1 步。跑到最后一步时列表停在末尾，结论条虽然吸底还在，
-// 但「通过了」之后人要做的是回头核对开头几步（往往正是没被单独验过的那几步）。
+// 全部通过之后把列表带回第 1 步。跑到最后一步时列表停在末尾，而「通过了」之后
+// 人要做的是回头核对开头几步（往往正是没被单独验过的那几步）。
+// 结论条自身挂在卡片头里，恒在视线内，不用再把它滚进来——滚这里只会连页面一起跳。
 // 只在「刚刚变成 done」这一刻滚一次，不干扰之后用户自己的滚动。
-// 滚的是结论条本身（列表最上方）：滚到它，第 1 步自然也在视野里，
-// 不必再单独 focusStep(1)——两次平滑滚动叠在一起会互相打断，最后停在中间。
 watch(() => replay.value?.status, (status, prev) => {
   if (status !== 'done' || prev === 'done') return
   nextTick(() => revealReplayScope())
 })
 
 function revealReplayScope() {
-  const el = replayScopeEl.value
-  if (el && typeof el.scrollIntoView === 'function') {
-    el.scrollIntoView({ block: 'start', behavior: 'smooth' })
-  }
+  const box = document.querySelector('.steps-card .el-card__body')
+  if (box) box.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 // 不 await：回放正在执行的这一步要跑完才会轮到这条命令（最长 10s）。
@@ -8848,7 +8867,7 @@ const formSig = computed(() => {
     current.tableTarget || '', current.rowScope || '', current.rowScopeRows || '',
     // 两值比较的四样：任一侧换来源 / 换元素 / 换第几个数字，旧结论都不再成立。
     current.matchLeftMode || '', current.matchLeft || '', current.matchLeftTarget || '',
-    current.matchRightMode || '', current.matchRight || '',
+    current.matchRightMode || '', current.matchRight || '', current.matchRightConst || '',
     JSON.stringify([current.matchLeftPick, current.matchRightPick]),
     current.matchOp || '',
     JSON.stringify((current.columns || []).map((c) => [c.header, c.index, c.value]))].join('\u0001')
@@ -8904,7 +8923,7 @@ function draftSignature(d) {
     // 提取变量的三样：改名、换取值方式、换取第几个，都算「改过」。
     d.captureMode, d.captureNth, d.captureVar,
     d.actionValue,
-    d.matchLeft, d.matchOp, d.matchRight, d.matchRightMode,
+    d.matchLeft, d.matchOp, d.matchRight, d.matchRightMode, d.matchRightConst,
     d.matchLeftMode, d.matchLeftTarget, d.matchLeftPick, d.matchRightPick,
     d.allowWait, d.timeout, d.interval, d.reload,
     d.tableTarget, d.table, d.columns, d.rowScope, d.rowScopeRows, d.text
@@ -9060,6 +9079,8 @@ function openDraft(kind, afterNo = null, editNo = null) {
     matchRight: '',
     matchRightMode: captureVars.value.length > 1 ? 'var' : 'element',
     matchRightPick: { mode: 'number', nth: 1 },
+    // 右值写常量时用。空串是「还没填」，不是「要和空串比」——提交时会拦住。
+    matchRightConst: '',
     // 两个拾取按钮共用一个 picking 状态，用它区分这次点的是哪个。
     pickField: '',
     // 默认勾上「等到成立」10 秒。理由：断言失败最常见的原因是页面/查询还没回来，
@@ -9199,7 +9220,10 @@ function openDraftForStep(step) {
       d.matchLeftPick = pickRuleOf(intent.left_element)
       d.matchOp = intent.op || 'equal'
       d.matchRight = intent.right_var || ''
-      d.matchRightMode = intent.right_var ? 'var' : 'element'
+      // 常量用 != null 判：空串是合法的常量（比「这段文字是空的」），和「没有这个字段」要分开。
+      d.matchRightConst = intent.right_const != null ? String(intent.right_const) : ''
+      d.matchRightMode = intent.right_var ? 'var'
+        : (intent.right_const != null ? 'const' : 'element')
       d.matchRightPick = intent.right_element
         ? pickRuleOf(intent.right_element)
         : { mode: 'text', nth: 1 }
@@ -9793,13 +9817,21 @@ function buildFormIntent(current) {
     intent.op = current.matchOp || 'equal'
     intent.compare = 'auto'
     intent.right_var = null
-    if ((current.matchRightMode || 'var') === 'var') {
+    intent.right_const = null
+    const rightMode = current.matchRightMode || 'var'
+    if (rightMode === 'var') {
       const right = (current.matchRight || '').trim()
-      if (!right) throw new Error('右边选一个变量，或把右值切到「页面元素」再拾取一个')
+      if (!right) throw new Error('右边选一个变量，或把右值切到「常量」「页面元素」')
       if (leftMode === 'var' && right === (current.matchLeft || '').trim()) {
         throw new Error('两边是同一个变量，这条断言永远成立，换一个吧')
       }
       intent.right_var = right
+    } else if (rightMode === 'const') {
+      // 空输入框按「还没填」处理，不按「要和空字符串比」——后者几乎都是误触，
+      // 真要比空值应该去比一个读出来是空的元素或变量。
+      const text = String(current.matchRightConst ?? '')
+      if (!text.length) throw new Error('右值选了「常量」，但还没填内容')
+      intent.right_const = text
     } else {
       if (!current.target) throw new Error('右边还没拾取元素：点「拾取」再点页面上的元素')
       intent.right_element = elementSideOf(current.target, current.matchRightPick)
@@ -10302,12 +10334,15 @@ function intentDescription(intent, target) {
     if (intent.timeout) text += `，最多 ${intent.timeout} 秒`
     return text
   }
-  // 两值比较：左边是变量、右边是元素，不写变量名就等于没说在比什么——
+  // 两值比较：左边是变量、右边是变量 / 常量 / 元素，不写右值就等于没说在比什么——
   // 套下面那套「类型 + 别名」只会得到「两值比较 「筛选结果」」，看不出比较的另一半。
   if (intent.type === 'values_match') {
     const left = intent.left_var || '变量'
     const rightAlias = intent.target || (target && target.alias)
-    const right = intent.right_var ? `变量 ${intent.right_var}` : `「${rightAlias || '元素'}」`
+    let right
+    if (intent.right_var) right = `变量 ${intent.right_var}`
+    else if (intent.right_const != null) right = intent.right_const === '' ? '常量（空）' : `常量 ${intent.right_const}`
+    else right = `「${rightAlias || '元素'}」`
     let text = `${left} ${intent.op === 'not_equal' ? '≠' : '='} ${right}`
     if (intent.timeout) text += `，最多 ${intent.timeout} 秒`
     return text
@@ -12078,10 +12113,10 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .insert-scope-off { height:auto !important; padding:0 2px !important; color:var(--accent) !important; }
 /* 回放状态条：跑着时是进度，失败时是错误 + 两个重跑入口。
    位置和高度不变，只换颜色，避免状态跳变时整个列表跟着弹一下。
-   放在列表最上方、普通文档流：上面那层工具栏已经是 sticky，这里再 sticky 一次
-   两条会叠在一起，工具栏第一行被盖掉。 */
-.replay-scope { z-index:3;
-  display:flex; align-items:center; gap:6px; margin:0 0 8px;
+   它挂在卡片头（「录制步骤」标题下面）——不在滚动区里，所以既不随滚动飘、
+   也不会盖住吸顶的工具栏（之前放在列表里、z-index 又高于工具栏，滚上去就成了「悬浮」）。 */
+.replay-scope {
+  display:flex; align-items:center; gap:6px; margin:6px 0 0;
   padding:5px 8px; border-radius:8px; border:1px solid var(--accent-line);
   /* 背景必须不透明：半透明的 accent-soft 会让下面滚过去的步骤透出来。
      先铺卡片底色，再把同一层淡色叠上去 = 「在卡片上刷一层淡色」。 */
@@ -12098,6 +12133,11 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .replay-scope-dot { flex:none; width:6px; height:6px; border-radius:50%; background:currentColor; }
 .replay-scope.is-running .replay-scope-dot { animation:anchorPulse 1.2s ease-in-out infinite; }
 .replay-scope-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+/* 「已清登录态」：只做解释，不参与结论语气，所以固定中性色，不跟随跑/过/败变色。
+   挂在点后面而不是正文里——正文是「第几步」这种会被截断的，这条不能被截掉。 */
+.replay-scope-tag { flex:none; padding:1px 5px; border-radius:4px; cursor:help;
+  border:1px solid var(--line-ctl); background:var(--bg-card); color:var(--muted);
+  font-size:10.5px; line-height:1.5; }
 .replay-scope-actions { flex:none; display:flex; align-items:center; gap:2px; }
 .replay-scope :deep(.el-button.is-text) { height:auto; padding:0 2px; color:inherit; }
 /* 失败行贴着那一步，但不抢正文的视觉重量：淡底 + 细边，只有字是红的。 */

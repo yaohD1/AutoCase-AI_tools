@@ -8,8 +8,8 @@ import re
 
 from app.services.recording.ir import (CAPTURE_MODES, CELL_MATCHES, CONDITION_INTENT_TYPES,
                                        DEFAULT_READY_SECONDS, INTENT_TYPES, MAX_CAPTURE_INDEX,
-                                       PAGE_READY, POLL_INTENT_TYPES, READY_STATES,
-                                       ROW_SCOPES, check_var_name)
+                                       MAX_CONST_LENGTH, PAGE_READY, POLL_INTENT_TYPES,
+                                       READY_STATES, ROW_SCOPES, check_var_name)
 
 # 需要目标元素的意图。url_contains / page_text_contains / page_text_not_contains 不需要目标。
 NEEDS_TARGET = {'visible', 'hidden', 'absent', 'text_contains', 'text_equals', 'value_equals', 'enabled',
@@ -252,20 +252,30 @@ def _values_match_fields(obj, aliases):
     if compare not in ('auto', 'number', 'text'):
         raise IntentError('比较方式只能是自动 / 数字 / 文字')
     out = {'left_var': left or None, 'left_element': left_element,
-           'op': op, 'compare': compare, 'right_var': None, 'right_element': None}
+           'op': op, 'compare': compare, 'right_var': None, 'right_element': None,
+           'right_const': None}
     right_var = str(obj.get('right_var') or '').strip()
     right_element = _element_side(obj['right_element'], aliases) if obj.get('right_element') else None
+    # 手写的常量。「变量不等于 0」这种断言，右边本来就没有元素可拾、也不值得为它
+    # 单独建一个变量，所以允许直接写字面量。用 `is not None` 判断：空串是合法的常量
+    # （比「这段文字是空的」），和「没填」要分开。
+    right_const = obj.get('right_const')
     if right_var:
         try:
             out['right_var'] = check_var_name(right_var)
         except ValueError as exc:
             raise IntentError(str(exc))
+    elif right_const is not None:
+        text = str(right_const)
+        if len(text) > MAX_CONST_LENGTH:
+            raise IntentError('常量最长 %d 个字符' % MAX_CONST_LENGTH)
+        out['right_const'] = text
     elif right_element:
         out['right_element'] = right_element
     else:
         target = obj.get('target')
         if target not in aliases:
-            raise IntentError('右边要选一个元素，或者引用另一个变量')
+            raise IntentError('右边要选一个元素、引用另一个变量，或者填一个常量')
         out['target'] = target
     return out
 

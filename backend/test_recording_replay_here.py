@@ -281,5 +281,113 @@ class FastCommandTest(unittest.TestCase):
         self.assertEqual(s._deferred, [])
 
 
+class SiteResetTest(unittest.TestCase):
+    """全量回放前清登录态：录的时候浏览器是干净的，回放不能带着上次的 cookie。
+
+    真实事故：一条流程「goto 登录页 → 填用户名 → 点登录」，即时回放时 goto 被 SSO
+    直接 302 到首页，下一步在首页上找不到用户名输入框，报出来像定位坏了。
+    """
+
+    def test_full_replay_resets_site_state(self):
+        s = _session([_step(1), _step(2)])
+        s._reset_site_state = lambda steps: ['https://a.example']
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)):
+            s._start_replay_now()
+        self.assertEqual(s.replay_snapshot()['reset'], ['https://a.example'])
+
+    def test_replay_from_a_middle_step_keeps_the_login(self):
+        """从第 N 步续跑验的就是「登录之后那一步」，清了反而跑不了。"""
+        s = _session([_step(1), _step(2)])
+        s._reset_site_state = lambda steps: ['should-not-clear']
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)):
+            s._start_replay_now(from_no=2)
+        self.assertEqual(s.replay_snapshot()['reset'], [])
+
+    def test_reset_failure_does_not_block_replay(self):
+        """清不干净也得照跑：回放的价值在步骤本身，不在环境准备。"""
+        s = _session([_step(1)])
+        s._reset_site_state = mock.Mock(side_effect=RuntimeError('CDP 挂了'))
+        with mock.patch.object(replay_mod, '_run_step', return_value=None):
+            # _start_replay_now 内部不吞异常的话这里会炸；异常必须挡住
+            try:
+                s._start_replay_now()
+            except RuntimeError:
+                self.fail('清站点数据失败不该让回放起不来')
+
+    def test_origins_cover_every_goto_and_open_page(self):
+        s = _session([
+            _step(1, 'goto', url='https://a.example:20027/x/index.html#/DeviceStatus'),
+            _step(2, 'goto', url='https://a.example/#/login'),
+            _step(3, 'goto', url='https://a.example:20027/y'),      # 同 origin，去重
+            _step(4, 'goto', url='file:///d/tmp/x.html'),           # 非 http，丢掉
+        ])
+        s.base_url = 'https://a.example'
+        s._context = _FakeContext(['https://b.example/login'])
+        self.assertEqual(
+            s._replay_reset_origins(s._steps),
+            ['https://a.example:20027', 'https://a.example', 'https://b.example'])
+
+    def test_clears_each_origin_through_cdp(self):
+        ctx = _FakeContext(['https://a.example/login'])
+        s = _session([_step(1, 'goto', url='https://a.example/login'),
+                      _step(2, 'goto', url='https://a.example:20027/x')])
+        s._context = ctx
+        origins = s._reset_site_state(s._steps)
+        self.assertEqual(origins, ['https://a.example', 'https://a.example:20027'])
+        self.assertEqual([p['origin'] for _, p in ctx.cdp.sent], origins)
+        self.assertTrue(all(p['storageTypes'] == 'all' for _, p in ctx.cdp.sent))
+        self.assertEqual(ctx.cookies_cleared, 1)
+        # CDP 一把清干净了就不必再逐页 evaluate（那一步在跳转中的页面上可能卡住）
+        self.assertEqual(ctx.pages[0].evals, [])
+
+    def test_falls_back_when_cdp_is_unavailable(self):
+        ctx = _FakeContext(['https://a.example/login'], cdp_ok=False)
+        s = _session([_step(1, 'goto', url='https://a.example/login')])
+        s._context = ctx
+        origins = s._reset_site_state(s._steps)
+        self.assertEqual(origins, ['https://a.example'])
+        self.assertEqual(ctx.cookies_cleared, 1)
+        self.assertEqual(len(ctx.pages[0].evals), 1)
+        self.assertIn('localStorage.clear', ctx.pages[0].evals[0])
+
+    def test_no_context_means_nothing_to_clear(self):
+        s = _session([_step(1, 'goto', url='https://a.example/login')])
+        s._context = None
+        self.assertEqual(s._reset_site_state(s._steps), [])
+
+
+class _FakeCdp:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, method, params):
+        self.sent.append((method, dict(params or {})))
+
+
+class _FakeReplayPage:
+    def __init__(self, url):
+        self.url = url
+        self.evals = []
+
+    def evaluate(self, script):
+        self.evals.append(script)
+
+
+class _FakeContext:
+    def __init__(self, urls, cdp_ok=True):
+        self.pages = [_FakeReplayPage(u) for u in urls]
+        self.cdp = _FakeCdp()
+        self.cdp_ok = cdp_ok
+        self.cookies_cleared = 0
+
+    def new_cdp_session(self, page):
+        if not self.cdp_ok:
+            raise RuntimeError('没有 CDP')
+        return self.cdp
+
+    def clear_cookies(self):
+        self.cookies_cleared += 1
+
+
 if __name__ == '__main__':
     unittest.main()

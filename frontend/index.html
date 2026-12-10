@@ -119,8 +119,8 @@
       display: flex;
       align-items: center;
       gap: 19px;
-      /* 冷光描边：笔画带一圈蓝晕，收笔后 0.4s 褪干净（见 boot-glow）。
-         时长 3.22s = 作画 2.82s + 收尾 0.4s，比作画长一点，否则辉光会硬切。 */
+      /* 冷光描边：笔画带一圈蓝晕，起笔 0.4s 后起晕，之后一直亮到幕布升起，
+         随 .boot-in 一起淡出（不单独收尾，原因见 boot-glow 的注释）。 */
       animation: boot-glow 3.22s cubic-bezier(.4, 0, .2, 1) both;
     }
     .boot-mark { display: block; overflow: visible; }
@@ -225,13 +225,16 @@
     @keyframes boot-trace { to { stroke-dashoffset: 0; } }
     @keyframes boot-fill { to { fill-opacity: 1; } }
     /* 冷光：起笔 0.4s 后才起晕（一上来就发光像灯泡点亮，不像笔在走），
-       一直保持到横线收完，最后 0.4s 褪干净。总时长 3.22s = 作画 2.82 + 收尾 0.4。
-       收尾色的 alpha 必须归零，否则 filter 会留下一层看不见但仍在合成的图层。 */
+       之后一直亮着，随幕布升起一起淡出（.boot-in 的 boot-out 负责）。
+       最后不留「收尾淡出」—— 原来 100% 是 drop-shadow(0 0 0 transparent)，
+       看似已经归零不占资源，实测反而最贵：零半径透明的 drop-shadow 算不出
+       可缓存的纹理，揭幕那 400ms 每帧都要把 307×64 的复杂字形重新栅格化，
+       实测掉帧 249ms（97+73+79），就是「动画末尾卡一下」。
+       而正常半径的蓝光是能缓存成纹理的，一直亮着 = 0 掉帧。 */
     @keyframes boot-glow {
       0% { filter: drop-shadow(0 0 0 rgba(0, 0, 0, 0)); }
       12% { filter: drop-shadow(0 0 4.5px var(--boot-glow)); }
-      88% { filter: drop-shadow(0 0 4.5px var(--boot-glow)); }
-      100% { filter: drop-shadow(0 0 0 rgba(0, 0, 0, 0)); }
+      100% { filter: drop-shadow(0 0 4.5px var(--boot-glow)); }
     }
     /* 轨迹只服务图标，文字是轮廓描边、没有底稿，所以它自己 1.2s 就收，
        不跟着文字拖到 2.8s，否则方框会一直泛蓝。
