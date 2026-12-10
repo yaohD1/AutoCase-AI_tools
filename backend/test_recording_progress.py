@@ -121,6 +121,26 @@ class EmitProgressTest(unittest.TestCase):
         self.assertTrue(self.progress.start(), '上一次做完后应当可以再生成一次')
         self.assertEqual(self.progress.snapshot()['status'], 'running')
 
+    def test_start_clears_a_stale_cancel(self):
+        """点过一次取消，下一轮必须还能跑。
+
+        取消标志原来只在 reset() 里清，而重试走的是 start()：不清的话下一轮
+        一起来就被判成「已取消」，表现是「重试多少次都失败」。
+        """
+        self.progress.start('plan')
+        self.progress.request_cancel()
+        self.progress.fail('规划失败：已取消', ['cancelled'])
+        self.assertTrue(self.progress.start('plan'), '失败之后应当能再跑一次')
+        self.assertFalse(self.progress.cancelled())
+        self.assertFalse(self.progress.snapshot()['cancelled'])
+
+    def test_finish_clears_a_cancel_that_arrived_too_late(self):
+        """取消信号在兜底路径上收不到、最后还是写成功了：不能把标志留给下一轮。"""
+        self.progress.start()
+        self.progress.request_cancel()
+        self.progress.finish({'path': 'a.robot'})
+        self.assertFalse(self.progress.cancelled())
+
     def test_concurrent_start_only_one_wins(self):
         results = []
         barrier = threading.Barrier(4)

@@ -75,6 +75,40 @@ class GenerateRouteTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.get_json())
         planner.assert_called_once()
 
+    def test_plan_cancel_is_not_a_failure(self):
+        """取消不是规划失败：进度回 idle，前端才能把「生成任务书」按钮放回来。
+
+        落成 failed 的话，卡片会弹一块红色错误、生成按钮被永久藏掉——用户按了取消
+        反而更难重来（真实踩过）。
+        """
+        session = self._stopped_session(status='recording', steps=[{'no': 1}])
+        session._paused = True
+
+        def interrupted(*args, **kwargs):
+            # 取消是在规划跑到一半时按下的：标志必须在请求开始之后才立起来，
+            # 否则会被 start() 当成本次的脏状态清掉（见 test_start_clears_a_stale_cancel）。
+            progress.PROGRESS.request_cancel()
+            raise emit.EmitError('规划失败：已取消')
+
+        with mock.patch.object(emit, 'plan', side_effect=interrupted):
+            r = self._plan()
+        self.assertEqual(r.status_code, 422)
+        self.assertEqual(r.get_json()['details'], ['cancelled'])
+        state = progress.PROGRESS.snapshot()
+        self.assertEqual(state['status'], 'idle')
+        self.assertFalse(state['cancelled'], '取消标志要一起清掉，否则下一次规划立刻又被判取消')
+
+    def test_plan_error_still_lands_in_progress(self):
+        """真失败照旧落 failed：取消分支不能把错误吞掉。"""
+        session = self._stopped_session(status='recording', steps=[{'no': 1}])
+        session._paused = True
+        with mock.patch.object(emit, 'plan', side_effect=emit.EmitError('规划失败：模型超时')):
+            r = self._plan()
+        self.assertEqual(r.status_code, 422)
+        state = progress.PROGRESS.snapshot()
+        self.assertEqual(state['status'], 'failed')
+        self.assertIn('模型超时', state['error']['message'])
+
     def test_write_runs_while_paused(self):
         """暂停时也能按任务书写入；写的是文件，步骤本身一条不动。"""
         session = self._stopped_session(status='recording', steps=[{'no': 1}])

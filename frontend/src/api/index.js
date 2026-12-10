@@ -376,8 +376,10 @@ batchDeleteTestcases(ids) {
   describeRecordingTable(target) {
     return api.post('/automation/recording/table/describe', { target }, { timeout: 30000 })
   },
-  deleteRecordingStep(no) {
-    return api.delete(`/automation/recording/steps/${no}`)
+  // force：单独删「切换到新标签页」。默认后端会拒（它会和打开它的那步绑在一起），
+  // 前端已经弹过警告、用户确认过才带这个参数。
+  deleteRecordingStep(no, force = false) {
+    return api.delete(`/automation/recording/steps/${no}${force ? '?force=1' : ''}`)
   },
   moveRecordingStep(no, direction) {
     return api.post(`/automation/recording/steps/${no}/move`, { direction })
@@ -457,6 +459,11 @@ batchDeleteTestcases(ids) {
   // 刷新页面要后端点一次浏览器（录制中会真的刷），所以有独立接口，超时给宽一点。
   addRecordingReload(afterNo = null) {
     return api.post('/automation/recording/reload', { after_no: afterNo }, { timeout: 30000 })
+  },
+  // 打开页面：录制中会真的导航过去（要等 domcontentloaded），超时给宽一点。
+  addRecordingGoto(url, afterNo = null) {
+    return api.post('/automation/recording/steps/goto',
+      { url, after_no: afterNo }, { timeout: 60000 })
   },
   // 关闭浏览器步骤：只往步骤列表里加一条声明，录制中的浏览器不会被真的关掉。
   // 路径放在 /steps/ 下，和「关掉录制浏览器」的 /recording/close 区分开。

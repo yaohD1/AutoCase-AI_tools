@@ -779,8 +779,13 @@
                                     title="在末尾补一步输入：拾取输入框并填好内容">输入（拾取输入框）</el-dropdown-item>
                   <el-dropdown-item command="assert" :disabled="!canEdit" divided title="判断页面状态是否成立；可设「等到成立」">添加断言</el-dropdown-item>
                   <el-dropdown-item command="sleep" :disabled="!canEdit" title="无条件等待指定秒数">固定等待</el-dropdown-item>
+                  <!-- 打开页面：录制中真的跳一次，后面的操作就录在新页上。
+                       跳转是显式加的一步，不是靠地址栏操作自动检测——那样只会把
+                       登录跳转之类的中间态也记进来。 -->
+                  <el-dropdown-item command="goto" :disabled="!canEdit" divided
+                                    :title="isRecording ? '插入「打开页面」并真的打开这个地址，后面的操作落在新页上' : '插入「打开页面」步骤（已停止录制，不会真跳）'">打开页面</el-dropdown-item>
                   <!-- 刷新只由这里添加：SPA 一次刷新会触发多个导航事件，自动检测分不清真假 -->
-                  <el-dropdown-item command="reload" :disabled="!canEdit" divided
+                  <el-dropdown-item command="reload" :disabled="!canEdit"
                                     :title="isRecording ? '插入刷新步骤，并实际刷新浏览器' : '插入刷新步骤（已停止录制，不会真刷新）'">刷新页面</el-dropdown-item>
                   <!-- 关闭浏览器是「脚本收尾」的声明：录制中的浏览器不会因为这一步被关掉 -->
                   <el-dropdown-item command="close" :disabled="!canEdit"
@@ -928,9 +933,47 @@
           <el-button text size="small" class="insert-scope-off" @click="setInsertAnchor(null)">回到末尾</el-button>
         </div>
 
-        <!-- 回放状态条不在这里：它被放到了步骤列表末尾并吸底（见 </ol> 之后）。
-             放顶上的话会和「已经吸顶的工具栏」抢位置——面板里工具栏四行，再钉一条结论，
-             列表就只剩两三行的可见高度了。 -->
+        <!-- 回放结论条：进度 / 失败原因 / 「全部通过」都在这一条上，固定在列表最上方。
+             不做吸顶：上面的工具栏已经是 sticky，两条都吸顶会互相盖住；
+             回放结束（done / failed）时会主动把它滚进视野，「跑完没提示」不会再出现。 -->
+        <div v-if="replayVisible" ref="replayScopeEl" :class="['replay-scope', 'is-' + (replay.status || 'running')]">
+          <span class="replay-scope-dot"></span>
+          <template v-if="replayRunning">
+            <span class="replay-scope-text">
+              回放中 · 第 {{ replay.current || 0 }} 步，共 {{ steps.length }} 步
+            </span>
+            <el-button text size="small" :disabled="replayStopping" @click="stopReplay">
+              {{ replayStopping ? '正在停止…' : '停止' }}
+            </el-button>
+          </template>
+          <template v-else-if="replayFailed">
+            <span class="replay-scope-text" :title="replay.error">
+              第 {{ replayFailedNo }} 步失败：{{ shortError(replay.error) }}
+            </span>
+            <span class="replay-scope-actions">
+              <el-button text size="small" @click="focusStep(replayFailedNo)">定位</el-button>
+              <el-button text size="small" @click="replayFrom(replayFailedNo)">从这步再跑</el-button>
+              <el-button text size="small" @click="replayFresh">从头再跑</el-button>
+            </span>
+          </template>
+          <template v-else-if="replayDone">
+            <!-- 通过这一句要说清「几步」：只说「回放通过」等于没说——41 步的录制跑完，
+                 和只跑了第 12–41 步，结论的分量完全不同。 -->
+            <span class="replay-scope-text" :title="replayDoneText">{{ replayDoneText }}</span>
+            <span class="replay-scope-actions">
+              <el-button v-if="replayAllPassed && canPlan" text size="small"
+                         title="停止录制并回到主窗口生成任务书"
+                         @click="goGenerateInConfig">去生成任务书</el-button>
+              <el-button text size="small" @click="replayFresh">从头再跑</el-button>
+              <el-button text size="small" @click="replayDismissed = true">收起</el-button>
+            </span>
+          </template>
+          <template v-else>
+            <span class="replay-scope-text">回放已停止（没跑完，结论只到停下的那一步）</span>
+            <el-button text size="small" @click="replayFresh">从头再跑</el-button>
+            <el-button text size="small" @click="replayDismissed = true">收起</el-button>
+          </template>
+        </div>
 
         <ol v-if="steps.length || draft" ref="timelineEl" :class="['timeline', { 'is-action-editing': actionEdit.open }]">
           <!-- 落点是「第 1 步之前」时，卡片得长在整个列表上方，不能挂在末尾 -->
@@ -1498,7 +1541,12 @@
                     <!-- 「插入关闭浏览器」已从这里去掉：一条用例只需要一个收尾，手动加这一步
                          的频率极低，留着反而让人误以为要自己收尾（生成时会补 Close Browser）。
                          真要加的话，工具栏「插入」下拉里还有。 -->
-                    <el-dropdown-item command="reload" divided>插入刷新页面</el-dropdown-item>
+                    <!-- 打开页面 / 刷新归一组：都是「让浏览器换一个页面」，和上面的断言、
+                         等待不是一类。两个入口（工具栏插入、行内 +）必须保持一致，
+                         少一个就会出现「工具栏里有、行内找不到」的情况。 -->
+                    <el-dropdown-item command="goto" divided
+                                      :title="isRecording ? '插入「打开页面」并真的打开这个地址，后面的操作落在新页上' : '插入「打开页面」步骤（已停止录制，不会真跳）'">插入打开页面</el-dropdown-item>
+                    <el-dropdown-item command="reload">插入刷新页面</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
               </el-dropdown>
@@ -1568,50 +1616,6 @@
           <li v-if="draft && !draftSlotNo && draft.afterNo !== 0" id="draft-slot" class="draft-slot"></li>
         </ol>
 
-        <!-- 回放结论条：进度 / 失败原因 / 「全部通过」都在这一条上。
-             以前它在列表**上方**，回放跑到最后一步时列表已经滚到底，它就跟着滚出视野——
-             用户看到的是「全都通过了，但界面上没有任何提示」。现在放到列表末尾并吸底：
-             无论滚到哪一步（包括通过后自动滚回第 1 步）都贴着面板底部，不会被滚走；
-             也不和「本来就吸顶的工具栏」抢那 30px。
-             v-if 走 replayVisible：点「收起」后后端结果仍在，只是不再占版面。 -->
-        <div v-if="replayVisible" :class="['replay-scope', 'is-' + (replay.status || 'running')]">
-          <span class="replay-scope-dot"></span>
-          <template v-if="replayRunning">
-            <span class="replay-scope-text">
-              回放中 · 第 {{ replay.current || 0 }} 步，共 {{ steps.length }} 步
-            </span>
-            <el-button text size="small" :disabled="replayStopping" @click="stopReplay">
-              {{ replayStopping ? '正在停止…' : '停止' }}
-            </el-button>
-          </template>
-          <template v-else-if="replayFailed">
-            <span class="replay-scope-text" :title="replay.error">
-              第 {{ replayFailedNo }} 步失败：{{ shortError(replay.error) }}
-            </span>
-            <span class="replay-scope-actions">
-              <el-button text size="small" @click="focusStep(replayFailedNo)">定位</el-button>
-              <el-button text size="small" @click="replayFrom(replayFailedNo)">从这步再跑</el-button>
-              <el-button text size="small" @click="replayFresh">从头再跑</el-button>
-            </span>
-          </template>
-          <template v-else-if="replayDone">
-            <!-- 通过这一句要说清「几步」：只说「回放通过」等于没说——41 步的录制跑完，
-                 和只跑了第 12–41 步，结论的分量完全不同。 -->
-            <span class="replay-scope-text" :title="replayDoneText">{{ replayDoneText }}</span>
-            <span class="replay-scope-actions">
-              <el-button v-if="replayAllPassed && canPlan" text size="small"
-                         title="停止录制并回到主窗口生成任务书"
-                         @click="goGenerateInConfig">去生成任务书</el-button>
-              <el-button text size="small" @click="replayFresh">从头再跑</el-button>
-              <el-button text size="small" @click="replayDismissed = true">收起</el-button>
-            </span>
-          </template>
-          <template v-else>
-            <span class="replay-scope-text">回放已停止（没跑完，结论只到停下的那一步）</span>
-            <el-button text size="small" @click="replayFresh">从头再跑</el-button>
-            <el-button text size="small" @click="replayDismissed = true">收起</el-button>
-          </template>
-        </div>
 
         <!-- 本次录制落到过哪些页面。页面标签只标在「页面内操作」上，导航步骤一律不标
              （它属于全局菜单，标哪个页面都是错的），所以光看标签会以为没录到页面信息。
@@ -2612,7 +2616,7 @@
               <span class="verify-dot"></span>
               <span class="verify-title">{{ verifyTitle }}</span>
               <code v-if="draft.verify.locator" class="verify-loc" :title="draft.verify.locator">{{ draft.verify.locator }}</code>
-              <button type="button" class="verify-close" title="关掉这条结果" @click="draft.verify = null">×</button>
+              <button type="button" class="verify-close" title="关闭这条结果" @click="draft.verify = null">×</button>
             </div>
             <div class="verify-row">
               <span class="verify-key">期望</span>
@@ -2962,6 +2966,20 @@
         >
           生成任务书
         </el-button>
+        <!-- 失败态：生成按钮不能跟着一起消失。原来这里只剩一个「看错误」，
+             想重来必须先点进浮层再点「重试规划」，等于把唯一出口藏了两层。 -->
+        <div v-else-if="!compactMode && !planState && shownPlanError" class="plan-fail">
+          <span class="plan-fail-mark" aria-hidden="true">!</span>
+          <div class="plan-fail-main">
+            <div class="plan-fail-title">任务书没生成出来</div>
+            <!-- 原因一行就够：长错误悬停看全文，剩下的交给「详情」 -->
+            <div class="plan-fail-why" :title="planErrorText">{{ planErrorText }}</div>
+          </div>
+          <el-button size="small" type="primary" :disabled="!canPlan"
+                     :title="canPlan ? '' : (generateBlockReason || '当前不能生成任务书')"
+                     @click="startPlan">重新生成</el-button>
+          <el-button size="small" text @click="openPlanSheet">详情</el-button>
+        </div>
         <!-- 任务书只有这一个入口：卡片是 flex:none，永远贴在面板底部，不用滚。
              正文在浮层里读（见下方 Teleport），这里只交代「写到哪、几步」。 -->
         <div v-else-if="!compactMode" class="plan-ready">
@@ -2969,8 +2987,7 @@
           <div class="plan-ready-main">
             <div class="plan-ready-title">
               <!-- 重新规划失败时旧版还在：说「没生成出来」会误导，得说清用的是哪一版 -->
-              <template v-if="shownPlanError && planData">重新规划失败，仍是上一版</template>
-              <template v-else-if="shownPlanError">任务书没生成出来</template>
+              <template v-if="shownPlanError">重新规划失败，仍是上一版</template>
               <!-- 暂停时生成完又接着录：任务书对不上新步骤了，必须说清楚，否则会照着旧书写 -->
               <template v-else-if="planStale">任务书已过期 · 步骤有变</template>
               <template v-else>
@@ -2978,20 +2995,18 @@
               </template>
             </div>
             <div class="plan-ready-sub">
-              <template v-if="shownPlanError">{{ shownPlanError.message }}</template>
+              <template v-if="shownPlanError">{{ planErrorText }}</template>
               <template v-else-if="planStale">重新规划后再执行</template>
               <template v-else-if="planTarget">写入 <code>{{ planTarget }}</code></template>
               <template v-else>写入位置未定，请打开任务书确认</template>
             </div>
           </div>
-          <el-button size="small" :type="shownPlanError && !planData ? 'default' : 'primary'" @click="openPlanSheet">
-            {{ shownPlanError && !planData ? '看错误' : '打开任务书' }}
-          </el-button>
+          <el-button size="small" type="primary" @click="openPlanSheet">打开任务书</el-button>
         </div>
         <div v-if="!compactMode && !generating && !planState && !canPlan && generateBlockReason" class="gen-block-reason">
           <span class="gen-block-dot"></span>{{ generateBlockReason }}
         </div>
-        <div v-else-if="!compactMode && !generating && !planState" class="field-hint">
+        <div v-else-if="!compactMode && !generating && !planState && !shownPlanError" class="field-hint">
           任务书仅只读；确认后写入<template v-if="paused && isRecording"> · 继续录需重新规划</template>
         </div>
         <div v-else-if="!compactMode && !generating" class="field-hint">
@@ -3006,51 +3021,105 @@
            panel=1 时本页就是那个窄窗口，窗口内的 96vw 再大也大不过窗口。 -->
       <Teleport to="body">
         <div v-if="planSheetOpen" class="plan-sheet-mask" @mousedown.self="closePlanSheet">
-          <section class="plan-sheet" role="dialog" aria-modal="true" aria-labelledby="plan-sheet-title">
+          <!-- 失败详情：没有任务书正文时，这里不负责「读文档」，只负责说清这次为什么没生成出来。
+               和任务书拆成两个壳，标题才对得上用户点的是哪一颗按钮。 -->
+          <section v-if="!planData" class="fail-dialog ui-buttons" role="dialog" aria-modal="true" aria-labelledby="fail-dialog-title">
+            <header class="fail-head">
+              <span id="fail-dialog-title" class="fail-head-title">任务书生成失败</span>
+              <button type="button" class="fail-close" title="关闭（Esc）" @click="closePlanSheet">✕</button>
+            </header>
+
+            <div class="fail-body">
+              <div class="fail-cause">
+                <p class="fail-cause-text">{{ planErrorText }}</p>
+                <p v-if="planErrorMeta" class="fail-cause-meta">{{ planErrorMeta }}</p>
+              </div>
+
+              <div v-if="planErrorDetails.length" class="fail-block">
+                <div class="fail-label">明细</div>
+                <ul class="fail-detail-list">
+                  <li v-for="(item, idx) in planErrorDetails" :key="idx">{{ detailText(item) }}</li>
+                </ul>
+              </div>
+
+              <div class="fail-block">
+                <div class="fail-label">可以这样处理</div>
+                <ul class="fail-tips">
+                  <li v-for="(tip, idx) in planErrorTips" :key="idx">{{ tip }}</li>
+                </ul>
+              </div>
+
+              <!-- 重试也是同一条服务端进度：不给进度，用户只能盯着一个转圈的按钮。 -->
+              <div v-if="planRunning" class="fail-run">
+                <span class="fail-run-label">{{ emitLabel }}</span>
+                <span class="fail-run-track"><span class="fail-run-fill" :style="{ width: emitPercent + '%' }"></span></span>
+                <span class="fail-run-pct">{{ emitPercent }}%</span>
+                <button type="button" class="fail-run-cancel" @click="cancelEmit">取消</button>
+              </div>
+            </div>
+
+            <footer class="fail-foot">
+              <span class="fail-foot-hint">已录的步骤不受影响</span>
+              <el-button @click="closePlanSheet">关闭</el-button>
+              <el-button type="primary" :loading="planRunning" :disabled="!canPlan"
+                         :title="canPlan ? '' : (generateBlockReason || '当前不能生成任务书')"
+                         @click="runPlan(true)">重新生成任务书</el-button>
+            </footer>
+          </section>
+
+          <!-- 任务书正文（只有真的读得到文档时才用这个壳） -->
+          <section v-else class="plan-sheet ui-buttons" role="dialog" aria-modal="true" aria-labelledby="plan-sheet-title">
             <header class="plan-sheet-head">
               <span id="plan-sheet-title" class="card-title">任务书</span>
               <span v-if="planData" class="plan-head-meta">
                 {{ planSteps.length }} 步<template v-if="planReusable.length"> · 复用 {{ planReusable.length }} 项</template>
               </span>
               <span v-if="planStale" class="chip-warn">步骤已变</span>
-              <span class="plan-sheet-tip">选中正文可单独提意见</span>
+              <span v-if="planData" class="plan-sheet-tip">选中正文可单独提意见</span>
               <button type="button" class="plan-sheet-close" title="关闭（Esc）" @click="closePlanSheet">✕</button>
             </header>
 
             <!-- 错误和正文不互斥：重新规划失败时上一版任务书还在，
-                 这时候把旧版藏起来等于让人两手空空地重新点「生成」。 -->
-            <div v-if="shownPlanError" :class="['plan-sheet-error', { 'is-solo': !planData }]">
-              <div class="gen-error">
-                <div class="gen-error-title">{{ shownPlanError.message }}</div>
-                <ul v-if="shownPlanError.details && shownPlanError.details.length" class="gen-error-list">
-                  <li v-for="(item, idx) in shownPlanError.details" :key="idx">{{ detailText(item) }}</li>
+                 这时候把旧版藏起来等于让人两手空空地重新点「生成」。
+                 这里只剩「有旧版」这一种情况，失败详情本身在 .fail-dialog 里。 -->
+            <div v-if="shownPlanError" class="plan-sheet-error">
+              <div class="plan-error-card">
+                <div class="plan-error-head">
+                  <span class="plan-error-mark" aria-hidden="true">!</span>
+                  <span class="plan-error-title">重新规划失败，仍是上一版</span>
+                </div>
+                <p class="plan-error-why">{{ planErrorText }}</p>
+                <ul v-if="planErrorDetails.length" class="plan-error-list">
+                  <li v-for="(item, idx) in planErrorDetails" :key="idx">{{ detailText(item) }}</li>
                 </ul>
-              </div>
-              <!-- 和底部决策条里那块同一份进度：错误态下没有决策条，重试时同样要能看到
-                   跑到哪一步，否则又是一个只会转圈的按钮。 -->
-              <div v-if="planRunning" class="plan-run-progress is-in-error">
-                <div class="plan-run-head">
-                  <span class="plan-run-label">{{ emitLabel }}</span>
-                  <span class="plan-run-pct">{{ emitPercent }}%</span>
-                  <span class="plan-run-time">已用 {{ elapsedText }}</span>
-                  <button type="button" class="plan-run-cancel" @click="cancelEmit">取消</button>
+                <!-- 和底部决策条里那块同一份进度：错误态下没有决策条，重试时同样要能看到
+                     跑到哪一步，否则又是一个只会转圈的按钮。 -->
+                <div v-if="planRunning" class="plan-run-progress is-in-error">
+                  <div class="plan-run-head">
+                    <span class="plan-run-label">{{ emitLabel }}</span>
+                    <span class="plan-run-pct">{{ emitPercent }}%</span>
+                    <span class="plan-run-time">已用 {{ elapsedText }}</span>
+                    <button type="button" class="plan-run-cancel" @click="cancelEmit">取消</button>
+                  </div>
+                  <div class="plan-run-track">
+                    <div class="plan-run-fill" :style="{ width: emitPercent + '%' }"></div>
+                  </div>
+                  <div class="plan-run-steps">
+                    <span
+                      v-for="(name, idx) in planRunSteps"
+                      :key="name"
+                      :class="['plan-run-step', { 'is-on': idx === planStageIndex, 'is-done': idx < planStageIndex }]"
+                    >
+                      <i class="plan-run-dot"></i>{{ name }}
+                    </span>
+                  </div>
                 </div>
-                <div class="plan-run-track">
-                  <div class="plan-run-fill" :style="{ width: emitPercent + '%' }"></div>
+                <div class="plan-error-acts">
+                  <el-button @click="closePlanSheet">关闭</el-button>
+                  <el-button type="primary" :loading="planRunning" :disabled="!canPlan"
+                             :title="canPlan ? '' : (generateBlockReason || '当前不能规划')"
+                             @click="runPlan(true)">重新生成任务书</el-button>
                 </div>
-                <div class="plan-run-steps">
-                  <span
-                    v-for="(name, idx) in planRunSteps"
-                    :key="name"
-                    :class="['plan-run-step', { 'is-on': idx === planStageIndex, 'is-done': idx < planStageIndex }]"
-                  >
-                    <i class="plan-run-dot"></i>{{ name }}
-                  </span>
-                </div>
-              </div>
-              <div class="plan-actions">
-                <el-button size="small" type="primary" :loading="planRunning" @click="runPlan(true)">重试规划</el-button>
-                <el-button v-if="!planData" size="small" text @click="closePlanSheet">关掉</el-button>
               </div>
             </div>
 
@@ -3396,7 +3465,7 @@
               </template>
               <template v-else-if="emitModalRunning">
                 <el-button text type="danger" @click="emitModalConfirm = true">停止生成</el-button>
-                <span class="emit-foot-hint">关掉窗口不影响生成，进度会留在面板底部</span>
+                <span class="emit-foot-hint">关闭窗口不影响生成，进度会留在面板底部</span>
               </template>
               <template v-else-if="emitModalFailed">
                 <el-button @click="dismissEmitModal">关闭</el-button>
@@ -3664,7 +3733,7 @@
         </div>
         <template #footer>
           <el-button size="small" @click="aiGroup.visible = false">
-            {{ aiGroup.loading ? '关掉' : '放弃' }}
+            {{ aiGroup.loading ? '关闭' : '放弃' }}
           </el-button>
           <!-- 等结果的时候底部只留「关掉」：一个还没轮次可言的「应用 0 段」摆在那里
                只会让人以为已经出错了。 -->
@@ -4195,6 +4264,7 @@ const closingBrowser = ref(false)
 // 插入「刷新页面」用的是命令通道（后端要真的刷一次浏览器），和断言草稿分开计数。
 const addingReload = ref(false)
 const addingClose = ref(false)
+const addingGoto = ref(false)
 // 正在复制哪一步（0 = 空闲）。菜单是点击即插入，没有草稿卡挡着，连点会复制出好几条。
 const duplicatingStep = ref(0)
 const draft = ref(null)
@@ -4668,6 +4738,9 @@ const replayStarting = ref(false)
 // 「收起」只影响这一条要不要占版面：后端那份结论要留着——关掉面板再打开，
 // 用户不该因为自己收过一次就再也看不到「上次是通过的」。
 const replayDismissed = ref(false)
+// 结论条自己的 DOM：回放结束 / 失败时把它滚进视野——它固定在列表上方，
+// 而回放跑到末尾时列表早已滚到底，不滚一下就又变成「跑完了但没提示」。
+const replayScopeEl = ref(null)
 const replayVisible = computed(() => !!replay.value && !replayDismissed.value)
 // 这次是从第 1 步跑到底，还是「从这步再跑」。只有全跑完才配说「N 步全部通过」，
 // 也只有全跑完才给「去生成任务书」——后半段通过不代表前半段没坏。
@@ -4771,10 +4844,19 @@ watch(() => [replay.value?.status, replay.value?.failed_no], ([status, no], [pre
 // 全部通过之后把列表带回第 1 步。跑到最后一步时列表停在末尾，结论条虽然吸底还在，
 // 但「通过了」之后人要做的是回头核对开头几步（往往正是没被单独验过的那几步）。
 // 只在「刚刚变成 done」这一刻滚一次，不干扰之后用户自己的滚动。
+// 滚的是结论条本身（列表最上方）：滚到它，第 1 步自然也在视野里，
+// 不必再单独 focusStep(1)——两次平滑滚动叠在一起会互相打断，最后停在中间。
 watch(() => replay.value?.status, (status, prev) => {
   if (status !== 'done' || prev === 'done') return
-  nextTick(() => focusStep(1))
+  nextTick(() => revealReplayScope())
 })
+
+function revealReplayScope() {
+  const el = replayScopeEl.value
+  if (el && typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  }
+}
 
 // 不 await：回放正在执行的这一步要跑完才会轮到这条命令（最长 10s）。
 // 后端已经先把标志位落下，滑块/验证码/断言轮询这些循环会在 1 秒内自己退出；
@@ -4883,9 +4965,55 @@ const shownError = computed(() => {
   // 规划失败要显示在任务书卡片里，别和写入失败混在一起。
   return emit.value.status === 'failed' && emit.value.mode !== 'plan' ? emit.value.error : null
 })
+// 取消不是失败：后端会把进度落回 idle，但另一个窗口可能还挂着上一份 failed，
+// 所以这里再挡一道，免得卡片被染红、生成按钮又被藏掉。
+const isCancelled = (err) => !!(err && Array.isArray(err.details) && err.details.includes('cancelled'))
 const shownPlanError = computed(() => {
   if (planError.value) return planError.value
-  return emit.value.status === 'failed' && emit.value.mode === 'plan' ? emit.value.error : null
+  const err = emit.value.status === 'failed' && emit.value.mode === 'plan' ? emit.value.error : null
+  return isCancelled(err) ? null : err
+})
+// 标题已经写了「这次没生成出任务书」，原因里再带一遍「规划失败：」只是重复。
+// details 的 `cancelled` 是内部标记，不给人看。
+const planErrorText = computed(() => String(shownPlanError.value?.message || '')
+  .replace(/^(规划失败：|任务书解析失败：)/, '').trim() || '模型没有给出可用的任务书')
+const planErrorDetails = computed(() => (shownPlanError.value?.details || [])
+  .filter(item => item && item !== 'cancelled'))
+// 失败详情里那行小字：跑了多久、用的哪个模型、停在哪个阶段。
+// 判断「该不该直接重试」靠的就是这三条，所以单独一行，不塞进主因句子里。
+const PLAN_STAGE_NAME = { prepare: '准备', planning: '读项目', done: '完成' }
+function durationText(start, end) {
+  const seconds = Math.max(0, Math.round(end - start))
+  return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+}
+const planErrorMeta = computed(() => {
+  if (!shownPlanError.value) return ''
+  const start = emit.value.started_at
+  const end = emit.value.finished_at
+  const parts = []
+  if (start && end) parts.push(durationText(start, end))
+  if (config.model) parts.push(config.model)
+  const stage = PLAN_STAGE_NAME[emit.value.stage]
+  if (stage && emit.value.stage !== 'done') parts.push(`停在${stage}`)
+  return parts.join(' · ')
+})
+// 「可以这样处理」：按报错里出现的关键词给两条具体动作。
+// 不写「请检查日志」这类废话——用户点开详情就是为了知道下一步做什么。
+const planErrorTips = computed(() => {
+  const text = planErrorText.value
+  if (/超时|timeout|timed out/i.test(text)) {
+    return ['换一个响应更快的模型再试一次', '步骤多时先在暂停状态下分段生成']
+  }
+  if (/解析|JSON|格式|拼不成|无法解析/i.test(text)) {
+    return ['换一个模型：有些模型很难稳定输出结构化内容', '步骤超过 30 步时，先合并重复步骤再生成']
+  }
+  if (/工作区|workspace|框架|路径|import/i.test(text)) {
+    return ['确认工作区路径存在，且不是空仓库', '核对生成框架和项目实际用的是否一致']
+  }
+  if (/模型|model|额度|401|403|429/i.test(text)) {
+    return ['在设置里换一个可用模型', '确认该模型的密钥与额度仍然有效']
+  }
+  return ['先直接重试一次，偶发失败多半能过', '连续两次失败就换一个模型']
 })
 const shownResult = computed(() => {
   const local = genResult.value
@@ -8098,10 +8226,15 @@ function onDraftFlowEnd(evt) {
   restoreSortableDom(evt)
   if (oldIndex == null || newIndex == null) return
   if (to === from) {
-    // 编辑动作时不顺带改流程顺序：拖进动作框才算有效操作。
-    if (oldIndex !== newIndex) {
-      ElMessage.info('编辑动作时只支持把步骤拖进动作；流程顺序保存后再调')
-    }
+    // 编辑动作时也能调主流程顺序：主列表这时渲染的是草稿（actionEdit.flow），
+    // 换位只动这份草稿，保存时跟着 items 一起提交。
+    // 以前这里是直接 return + 提示「流程顺序保存后再调」，用户想把手边这一步挪到
+    // 动作前/后就卡死——而「展开看看动作里有什么」和「要改流程顺序」根本是两件事。
+    if (oldIndex === newIndex) return
+    const [moved] = actionEdit.flow.splice(oldIndex, 1)
+    if (!moved) return
+    actionEdit.flow.splice(newIndex, 0, moved)
+    actionEdit.dirty = true
     return
   }
   if (to !== actionListEl.value) return
@@ -8147,12 +8280,38 @@ async function clearTeardown() {
 
 async function removeStep(no) {
   if (actionEditBlocked()) return
+  const step = steps.value.find((item) => item.no === no)
+  // 「切换到新标签页」本来要求跟打开它的那一步一起删。前一步是动作调用时没法成对删
+  // （删了整套登录就没了），只能这里给一次明确警告，让用户自己决定——
+  // 一律拒绝的结果是这条永远删不掉，用户被卡在原地。
+  let force = false
+  if (step && step.type === 'new_page' && bindsPrevStep(no)) {
+    try {
+      await ElMessageBox.confirm(
+        '删掉这条切换后，后面的步骤仍按原来的标签页生成，回放很可能从这里开始失败。仍然删除？',
+        '这一步和上一步是绑定的',
+        { type: 'warning', confirmButtonText: '仍然删除', cancelButtonText: '保留' }
+      )
+    } catch {
+      return
+    }
+    force = true
+  }
   try {
-    const { data } = await api.deleteRecordingStep(no)
+    const { data } = await api.deleteRecordingStep(no, force)
     applySession(data)
   } catch (error) {
     ElMessage.error(errorText(error))
   }
+}
+
+// 这条 new_page 是否绑在「上一步打开了它」上。后端按同一套规则判断，
+// 前端提前问一句，用户就不用先点一次、再被拒一次。
+const OPENS_PAGE_TYPES = ['click', 'press', 'call']
+function bindsPrevStep(no) {
+  const idx = steps.value.findIndex((item) => item.no === no)
+  if (idx <= 0) return false
+  return OPENS_PAGE_TYPES.includes(steps.value[idx - 1].type)
 }
 
 // 点击的「执行前等待」：空值表示关掉，数字表示先等这么多秒再点。
@@ -8534,11 +8693,14 @@ function initSortable(force = false) {
     draggable: '.step',
     // 编辑动作时主列表和动作子列表共用一个 group：双向拖拽靠它。
     group: actionEdit.open ? { name: 'rec-steps', pull: true, put: true } : undefined,
-    // 行内的按钮 / 输入框 / 下拉是操作，不该成为拖拽起点；preventOnFilter 让它们照常点击。
+    // 行内的按钮是操作，不该成为拖拽起点；preventOnFilter 让它们照常点击。
+    // 注意**不能**把 .step-editor 放进来：Sortable 在 mousedown 时 preventDefault，
+    // 输入框就拿不到焦点——表现是「编辑器能打开、能看见光标框，但一个字也打不进去」。
+    // 编辑器不在 handle（.step-no / .step-main）范围内，本来就不可能从这里启动拖拽。
     filter: [
       actionEdit.open ? '.is-tied-step' : '',
       '.step-main button, .step-main .el-button, .step-main input, .step-main textarea',
-      '.step-main a, .step-main .el-select, .step-main .el-input, .step-editor'
+      '.step-main a, .step-main .el-select, .step-main .el-input'
     ].filter(Boolean).join(','),
     preventOnFilter: true,
     ghostClass: 'step-ghost',
@@ -9345,6 +9507,7 @@ function onInsertCommand(kind, afterNo) {
   if (kind === 'anchorOff') return setInsertAnchor(null)
   if (kind === 'replayFrom') return confirmReplayFrom(afterNo)
   if (kind === 'duplicate') return duplicateStep(afterNo)
+  if (kind === 'goto') return insertGoto(afterNo)
   if (kind === 'reload') return insertReload(afterNo)
   if (kind === 'close') return insertClose(afterNo)
   openDraft(kind, afterNo)
@@ -9427,6 +9590,51 @@ async function insertReload(afterNo = null) {
 
 // 关闭浏览器步骤：和「关闭浏览器」按钮不是一回事——按钮结束这次录制，这一步只是往
 // 流程里加一条「脚本走到这里结束浏览器」的声明，录制中的浏览器不会被关掉。
+// 打开页面：录制中后端会真的导航一次（等到 domcontentloaded 才返回），
+// 所以按钮要有 loading，接口超时也给得比别的操作宽。
+// 地址默认填「最近一步记下的 URL」：用户往往就是想在当前这页之后换个地址继续。
+async function insertGoto(afterNo = null) {
+  if (addingGoto.value) return
+  const at = afterNo === null || afterNo === undefined ? defaultInsertAfter() : afterNo
+  let url = ''
+  try {
+    const res = await ElMessageBox.prompt('要打开的地址（http / https）', '插入「打开页面」', {
+      confirmButtonText: isRecording ? '打开并插入' : '插入',
+      cancelButtonText: '取消',
+      inputValue: recentPageUrl(),
+      inputPlaceholder: 'https://...',
+      inputValidator: (value) => {
+        const text = String(value || '').trim()
+        if (!/^https?:\/\/[^\s/]+/i.test(text)) return '地址必须以 http:// 或 https:// 开头'
+        return true
+      }
+    })
+    url = String(res.value || '').trim()
+  } catch {
+    return
+  }
+  addingGoto.value = true
+  try {
+    const { data } = await api.addRecordingGoto(url, at)
+    applySession(data)
+    revealInserted(at)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    addingGoto.value = false
+  }
+}
+
+// 默认地址：最后一条带 URL 的步骤（录制时它就是浏览器当前所在页），
+// 没有就去用录制配置里的起始地址。
+function recentPageUrl() {
+  for (let i = steps.value.length - 1; i >= 0; i -= 1) {
+    const step = steps.value[i]
+    if (step && step.url) return step.url
+  }
+  return String(config.baseUrl || '').trim()
+}
+
 async function insertClose(afterNo = null) {
   if (addingClose.value) return
   addingClose.value = true
@@ -10829,6 +11037,13 @@ async function runPlan(replan) {
       loadCurrent()
       return
     }
+    if (details.includes('cancelled')) {
+      // 取消是用户自己按的，不算失败：不写 planError，卡片回到「生成任务书」。
+      // 浮层已经开着（从浮层里点的重试）就顺手关掉——里面没有内容可看了。
+      ElMessage.info('已取消这次规划')
+      if (planSheetOpen.value && !planData.value) closePlanSheet()
+      return
+    }
     planError.value = { message: errorText(error), details }
   } finally {
     planPending.value = false
@@ -11862,15 +12077,17 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .insert-scope-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .insert-scope-off { height:auto !important; padding:0 2px !important; color:var(--accent) !important; }
 /* 回放状态条：跑着时是进度，失败时是错误 + 两个重跑入口。
-   位置和高度不变，只换颜色，避免状态跳变时整个列表跟着弹一下。 */
-.replay-scope { position:sticky; bottom:0; z-index:3;
-  display:flex; align-items:center; gap:6px; margin:8px 0 0;
+   位置和高度不变，只换颜色，避免状态跳变时整个列表跟着弹一下。
+   放在列表最上方、普通文档流：上面那层工具栏已经是 sticky，这里再 sticky 一次
+   两条会叠在一起，工具栏第一行被盖掉。 */
+.replay-scope { z-index:3;
+  display:flex; align-items:center; gap:6px; margin:0 0 8px;
   padding:5px 8px; border-radius:8px; border:1px solid var(--accent-line);
   /* 背景必须不透明：半透明的 accent-soft 会让下面滚过去的步骤透出来。
      先铺卡片底色，再把同一层淡色叠上去 = 「在卡片上刷一层淡色」。 */
   background-color:var(--bg-card);
   background-image:linear-gradient(var(--accent-soft), var(--accent-soft));
-  box-shadow:0 -10px 18px -14px rgba(0,0,0,.6);
+  box-shadow:0 8px 16px -14px rgba(0,0,0,.5);
   font-size:11.5px; color:var(--accent-ink); }
 .replay-scope.is-failed { border-color:var(--danger-line); color:var(--danger);
   background-image:linear-gradient(var(--danger-soft), var(--danger-soft)); }
@@ -12665,6 +12882,20 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
   margin-top:3px; color:var(--muted); font-size:11.5px; line-height:1.5;
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
 }
+/* 失败态：和「任务书已就绪」同一行高，只把点换成感叹号、加一个原因行。
+   重试按钮直接在这儿，不用先点进浮层——那一步正是原来缺的出口。 */
+.plan-fail { display:flex; align-items:center; gap:8px; }
+.plan-fail-mark {
+  flex:none; width:16px; height:16px; border-radius:50%; display:flex;
+  align-items:center; justify-content:center; background:var(--danger-soft);
+  color:var(--danger); font-size:11px; font-weight:800;
+}
+.plan-fail-main { flex:1; min-width:0; }
+.plan-fail-title { color:var(--danger); font-size:12.5px; font-weight:600; }
+.plan-fail-why {
+  margin-top:2px; color:var(--ink-2); font-size:11.5px; line-height:1.5;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
 
 /* 任务书浮层：左边通读、右边拍板。
    遮罩 z-index 取 1900——高于页面里所有自绘元素（导航 100、定位提示 60），
@@ -12898,12 +13129,88 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .plan-foot-hint { color:var(--muted); font-size:10.5px; }
 .plan-foot-reason { margin-top:6px; color:var(--muted); font-size:10.5px; line-height:1.6; }
 
-.plan-sheet-error { flex:none; overflow-y:auto; padding:18px 24px; border-bottom:1px solid var(--danger-line); background:var(--danger-soft); }
-.plan-sheet-error.is-solo {
-  flex:1; min-height:0; display:flex; flex-direction:column; justify-content:center;
-  padding:32px 40px; border-bottom:0; background:var(--bg-card);
+/* 浮层顶部的失败横幅：只在「重新规划失败、上一版任务书还在」时出现，
+   所以它必须让位给正文——一条窄条就够，不要占掉半屏。 */
+.plan-sheet-error { flex:none; padding:12px 20px; background:var(--bg-card); border-bottom:1px solid var(--line-soft); }
+.plan-error-card {
+  width:100%; height:max-content; padding:12px 14px;
+  border:1px solid var(--line-soft); border-radius:12px; background:var(--bg-sunken);
 }
-.plan-sheet-error.is-solo .gen-error { max-width:720px; margin:0 auto; width:100%; }
+.plan-error-head { display:flex; align-items:center; gap:9px; }
+.plan-error-mark {
+  flex:none; width:16px; height:16px; border-radius:50%; display:flex;
+  align-items:center; justify-content:center; background:var(--danger-soft);
+  color:var(--danger); font-size:11px; font-weight:800;
+}
+.plan-error-title { color:var(--danger); font-size:12.5px; font-weight:600; }
+.plan-error-why { margin:7px 0 0; color:var(--ink-2); font-size:12px; line-height:1.65; word-break:break-word; }
+.plan-error-list {
+  margin:7px 0 0; padding-left:16px; max-height:76px; overflow-y:auto;
+  color:var(--muted); font-size:11.5px; line-height:1.65;
+}
+.plan-error-acts { display:flex; justify-content:flex-end; gap:8px; margin-top:10px; }
+
+/* ---- 失败详情对话框 ----
+   这个壳只回答一件事：这次为什么没生成出任务书。
+   结构：标题（说状态）→ 主因（整屏唯一的大字 + 一条 3px 竖线）→ 明细 → 下一步 → 按钮。
+   红色只给竖线和感叹号；原因、明细都用正文色，失败说明才读得进去。
+   按钮规范靠挂 ui-buttons 类继承 styles/buttons.css（浮层被 teleport，不在页面容器里）。 */
+.fail-dialog {
+  display:flex; flex-direction:column; width:min(520px,94vw); max-height:min(660px,88vh);
+  overflow:hidden; background:var(--bg-raised);
+  border:1px solid var(--line-card-soft); border-radius:var(--radius-card);
+  box-shadow:var(--shadow-dialog);
+}
+.fail-head { flex:none; display:flex; align-items:center; padding:15px 14px 11px 20px; }
+.fail-head-title { font-size:14px; font-weight:600; color:var(--ink); }
+.fail-close {
+  margin-left:auto; width:26px; height:26px; padding:0; border:0; border-radius:7px;
+  background:none; color:var(--muted); font-size:13px; line-height:1; cursor:pointer;
+  transition:background .14s ease, color .14s ease;
+}
+.fail-close:hover { background:var(--bg-hover); color:var(--ink); }
+.fail-body { flex:1; min-height:0; overflow-y:auto; padding:2px 20px 6px; }
+
+/* 主因：一条 3px 竖线贴着三行文字，是整屏唯一的红。
+   线用伪元素而不用子元素——子元素会被 flex 拉成整块高度，一直落到分隔线上。 */
+.fail-cause { position:relative; padding:1px 0 18px 15px; border-bottom:1px solid var(--line-faint); }
+.fail-cause::before {
+  content:''; position:absolute; left:0; top:3px; bottom:21px;
+  width:3px; border-radius:2px; background:var(--danger);
+}
+.fail-cause-text { margin:0; font-size:16px; font-weight:600; line-height:1.5; color:var(--ink); word-break:break-word; }
+.fail-cause-meta {
+  margin:8px 0 0; font-family:var(--mono); font-size:11px; line-height:1.6;
+  color:var(--muted); word-break:break-all;
+}
+
+.fail-block { padding-top:16px; }
+.fail-label { font-size:11px; color:var(--muted); }
+.fail-detail-list { margin:8px 0 0; padding:0; list-style:none; max-height:130px; overflow-y:auto; }
+.fail-detail-list li {
+  padding:7px 10px; border-radius:8px; background:var(--bg-sunken);
+  color:var(--ink-2); font-family:var(--mono); font-size:11.5px; line-height:1.6;
+  word-break:break-all;
+}
+.fail-detail-list li + li { margin-top:6px; }
+.fail-tips { margin:7px 0 0; padding:0; list-style:none; }
+.fail-tips li { position:relative; padding-left:13px; color:var(--ink-2); font-size:12.5px; line-height:1.8; }
+.fail-tips li::before { content:'·'; position:absolute; left:3px; color:var(--faint); }
+
+.fail-run {
+  display:flex; align-items:center; gap:9px; margin-top:14px; padding:9px 11px;
+  border-radius:8px; background:var(--bg-sunken); font-size:11.5px; color:var(--ink-2);
+}
+.fail-run-track { flex:1; height:3px; border-radius:2px; background:var(--line-soft); overflow:hidden; }
+.fail-run-fill { display:block; height:100%; background:var(--accent); transition:width .4s ease; }
+.fail-run-pct { font-family:var(--mono); color:var(--muted); }
+.fail-run-cancel { padding:0; border:0; background:none; color:var(--accent-ink); font:inherit; cursor:pointer; }
+
+.fail-foot {
+  flex:none; display:flex; align-items:center; gap:8px;
+  padding:13px 16px 14px 20px; border-top:1px solid var(--line-faint);
+}
+.fail-foot-hint { margin-right:auto; font-size:11px; color:var(--muted); }
 
 .plan-sheet code, .plan-doc-foot code, .plan-suggest-bar code {
   padding:1px 5px; border-radius:4px; background:var(--bg-sunken);

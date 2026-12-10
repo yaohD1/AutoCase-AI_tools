@@ -64,6 +64,10 @@
               @click="pickFolder('')"
             >
               <span class="dir-name">全部用例</span>
+              <!-- 目录级「生成」标：513 条用例里找自己生成的那几份，靠文件和用例行上的
+                   小标得一层层展开；在目录这一层先亮一次，缩着的目录也能看见。 -->
+              <span v-if="genTotal" class="chip is-warn dir-gen"
+                    :title="`含 ${genTotal} 条录制生成的用例`">生成</span>
               <span class="dir-count">{{ cases.length }}</span>
             </button>
 
@@ -95,6 +99,8 @@
                 @click="pickFolder(row.path)"
               >
                 <span class="dir-name">{{ row.name }}</span>
+                <span v-if="row.gen" class="chip is-warn dir-gen"
+                      :title="`含 ${row.gen} 条录制生成的用例`">生成</span>
                 <span class="dir-count">{{ row.count }}</span>
               </button>
             </div>
@@ -116,6 +122,15 @@
         </div>
         <div class="run-col-head">
           <span class="run-col-title" :title="scopeLabel">{{ scopeLabel }}</span>
+          <!-- 513 条里翻自己生成的那几份，靠目录/文件上的标还得一层层点。
+               这个开关直接把范围收到生成用例上；没有生成用例时整颗不出现。 -->
+          <button
+            v-if="genTotal"
+            type="button"
+            :class="['gen-only', { 'is-on': onlyGen }]"
+            :title="onlyGen ? '恢复显示全部用例' : `只看录制生成的 ${genTotal} 条`"
+            @click="onlyGen = !onlyGen"
+          >只看生成</button>
           <button
             v-if="fileGroups.length"
             type="button"
@@ -127,7 +142,8 @@
         <div class="run-files-body">
           <div v-if="!workspace || loading || !cases.length" class="run-tree-empty">　</div>
           <div v-else-if="!fileGroups.length" class="run-tree-empty">
-            {{ searching ? `没有匹配「${keyword}」的用例` : '这个目录下没有文件' }}
+            {{ searching ? `没有匹配「${keyword}」的用例`
+              : (onlyGen ? '这个目录下没有录制生成的用例' : '这个目录下没有文件') }}
           </div>
 
           <div v-for="file in fileGroups" :key="file.path" :class="['file-group', { 'is-focus': isFocused(file.path) }]">
@@ -244,7 +260,7 @@
               :key="tab.value"
               type="button"
               :class="['run-tab', { 'is-on': reportTab === tab.value }]"
-              @click="reportTab = tab.value"
+              @click="pickTab(tab.value)"
             >{{ tab.label }}</button>
           </div>
           <template v-if="run">
@@ -648,9 +664,10 @@ import CodeView from '../components/CodeView.vue'
 
 const STORAGE_KEY = 'autocase.recording.config'
 const POLL_MS = 1500
+// 页签顺序跟着默认走：代码在前，报告在后。跑完会自动切到报告，用户不用自己找。
 const REPORT_TABS = [
-  { value: 'report', label: '报告' },
-  { value: 'code', label: '代码' }
+  { value: 'code', label: '代码' },
+  { value: 'report', label: '报告' }
 ]
 
 const route = useRoute()
@@ -660,6 +677,8 @@ const cases = ref([])
 const framework = ref('')
 const note = ref('')
 const keyword = ref('')
+// 「只看生成」：只过滤中间那列的显示，不动勾选——切回来时之前勾的还在。
+const onlyGen = ref(false)
 const loading = ref(false)
 const starting = ref(false)
 // 调试执行的启动态：和「执行所选用例」分开，两者互不阻塞。
@@ -708,13 +727,22 @@ const tagFilter = reactive(new Set())
 
 // 右侧是「报告」还是「代码」。codeFile 独立于运行记录存在：
 // 看代码不要求先跑一次，也不因为切了运行记录就丢。
-const reportTab = ref('report')
+// 默认落在「代码」：进这个页面的第一件事通常是看脚本长什么样，而不是读上一次的旧报告
+// （那份报告往往还是上个版本、别人跑出来的）。跑完一轮才自动切到报告，见 pollOnce。
+const reportTab = ref('code')
 const codeFile = ref(null)
+// 用户手动点过页签：这一轮跑完就别再把画面抢回报告了——
+// 他多半正对着代码看到一半。下一次点「执行」重新归位。
+const tabPinned = ref(false)
+function pickTab(value) {
+  reportTab.value = value
+  tabPinned.value = true
+}
 
-// 换工作区后旧的相对路径不再有意义，直接清掉，免得留一个固定在 404 的代码页
+// 换工作区后旧的相对路径不再有意义，直接清掉，免得留一个固定在 404 的代码页。
+// 页签不跟着切：代码本来就是默认页，切到报告反而会盖住用户的意图。
 watch(workspace, () => {
   codeFile.value = null
-  if (reportTab.value === 'code') reportTab.value = 'report'
 })
 
 const FAILED_STATES = ['failed', 'timedOut', 'interrupted', 'error']
@@ -830,6 +858,7 @@ const folderTree = computed(() => {
 
 const folderRows = computed(() => {
   const rows = []
+  const generatedAt = (list) => list.reduce((n, item) => n + (item.generated ? 1 : 0), 0)
   const walk = (node, depth) => {
     const kids = [...node.children.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh'))
     rows.push({
@@ -837,6 +866,8 @@ const folderRows = computed(() => {
       name: node.name,
       depth,
       count: node.cases.length,
+      // 子目录里的生成用例也算进来：上层目录才是最先被看到的那一层。
+      gen: generatedAt(node.cases),
       cases: node.cases,
       hasChildren: kids.length > 0
     })
@@ -846,6 +877,9 @@ const folderRows = computed(() => {
   for (const node of top) walk(node, 0)
   return rows
 })
+
+// 「全部用例」那一行的生成标 / 「只看生成」按钮的显示条件。
+const genTotal = computed(() => cases.value.reduce((n, item) => n + (item.generated ? 1 : 0), 0))
 
 // 71 个目录全铺开要滚很久；默认只展开一级，剩下的按需点箭头。
 // 注意「折叠」只影响显示：折叠着的目录照样能整组勾选，点目录名也照样筛选右侧文件。
@@ -861,10 +895,14 @@ const visibleFolderRows = computed(() => {
 })
 
 const scopedCases = computed(() => {
-  if (searching.value) return matched.value
-  if (!activeFolder.value) return cases.value
-  const prefix = activeFolder.value + '/'
-  return cases.value.filter(item => item.dir === activeFolder.value || item.dir.startsWith(prefix))
+  const base = searching.value
+    ? matched.value
+    : (!activeFolder.value
+        ? cases.value
+        : cases.value.filter(item => item.dir === activeFolder.value
+          || item.dir.startsWith(activeFolder.value + '/')))
+  // 只看生成是纯粹的显示过滤，不动勾选状态：切回来时之前勾的还在。
+  return onlyGen.value ? base.filter(item => item.generated) : base
 })
 
 const fileGroups = computed(() => {
@@ -881,6 +919,8 @@ const fileGroups = computed(() => {
 const scopeLabel = computed(() => {
   if (searching.value) return `搜索结果 · ${fileGroups.value.length} 个文件`
   const name = activeFolder.value ? baseName(activeFolder.value) : '全部用例'
+  // 开了「只看生成」时先说范围：否则标题写着 330 个文件、下面只有 1 个，像出错了。
+  if (onlyGen.value) return `${name} · 生成 ${fileGroups.value.length} 个文件`
   return `${name} · ${fileGroups.value.length} 个文件`
 })
 
@@ -956,6 +996,11 @@ async function applyFocus() {
   activeFolder.value = dir && folderRows.value.some(row => row.path === dir) ? dir : ''
   expandedFiles.add(hits[0].file)
   toggleMany(hits, true)
+  // 从「生成脚本」跳过来：默认就停在代码页，顺手把这个文件的脚本摊开。
+  // 不这么做，第一屏是「还没选文件」，等于白跳这一趟。
+  // 路径用扫描结果里的那份（而不是 URL 里的），它才是读源码接口认的写法。
+  const opened = hits[0].file || file
+  codeFile.value = { path: opened, name: opened.split('/').pop() }
   focus.cases = hits.length
   await revealFocused()
 }
@@ -1510,15 +1555,22 @@ async function loadHistory() {
     const scope = historyScope.value === 'all' ? undefined : workspace.value
     const { data } = await api.listTestRuns(scope, 20)
     history.value = data.runs || []
-    // 没有正在看的运行时，默认落在最近一次上，免得右半屏永远空着。
-    if (!run.value && history.value.length) await showRun(history.value[0].id)
+    // 只在「上一轮还没跑完」时自动接着看（刷新页面后要继续显示进度），
+    // 不自动加载已结束的那一条：进页面默认看的是代码，不是上一版跑出来的旧报告。
+    const latest = history.value[0]
+    if (!run.value && latest && latest.status === 'running') await showRun(latest.id)
   } catch {
     history.value = []
   }
 }
 
 async function openRun(id) {
-  if (!id || id === run.value?.id) return
+  if (!id) return
+  // 点运行记录是「我要看这一轮的结论」，不管当前停在哪个页签都切过去；
+  // 点的是已经选中的那一条也一样（可能刚在代码页翻完脚本）。
+  reportTab.value = 'report'
+  tabPinned.value = true
+  if (id === run.value?.id) return
   await showRun(id)
 }
 
@@ -1633,6 +1685,9 @@ async function pollOnce() {
       schedulePoll()
     } else {
       autoOpenFailures(data)
+      // 跑完才把报告推到眼前：进来时默认看代码，只有「跑完了」这个事件才值得抢焦点。
+      // 用户中途自己点过页签就不抢了（他正在读代码）。
+      if (!tabPinned.value) reportTab.value = 'report'
       await loadHistory()
       if (data.failed) ElMessage.warning(`执行完成：${data.failed} 条失败`)
       else ElMessage.success(`执行完成：${data.passed} 条通过`)
@@ -1650,6 +1705,8 @@ async function pollOnce() {
 async function execute() {
   if (!selected.size || activeRun.value) return
   starting.value = true
+  // 新一轮开始：页签锁定清零，跑完才会自动切回报告。
+  tabPinned.value = false
   try {
     const { data } = await api.startTestRun({
       workspace: workspace.value,
@@ -1858,6 +1915,33 @@ function errorText(error) {
   color: var(--faint);
   font-variant-numeric: tabular-nums;
 }
+/* 目录行上的「生成」标：比文件行那颗更矮一档。
+   目录行只有 27px，20px 高的 chip 会把文字顶得上下不齐。 */
+.dir-gen {
+  flex: none;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+}
+/* 「只看生成」开关：常态是安静的描边小片，选中才亮起琥珀色。
+   和旁边的「全选」文字按钮并排，所以高度也对齐到 20px。 */
+.gen-only {
+  flex: none;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--line-soft);
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease, border-color .14s ease;
+}
+.gen-only:hover { color: var(--warn); border-color: var(--warn-line); }
+.gen-only.is-on { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn); }
 
 /* ---------- 文件列 ---------- */
 .run-files {

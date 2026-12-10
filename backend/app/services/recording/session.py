@@ -424,6 +424,18 @@ STEP_TITLES = {'goto': '打开', 'reload': '刷新', 'click': '点击', 'fill': 
                'call': '动作', 'upload': '文件操作', 'download': '文件操作', 'capture': '提取变量'}
 STATUS_LABELS = {'unique': '唯一定位', 'fragile': '结构定位', 'ambiguous': '定位不唯一', 'stale': '定位已变化'}
 STATUS_TONES = {'unique': 'ok', 'fragile': 'warn', 'ambiguous': 'bad'}
+def _check_nav_url(url):
+    """「打开页面」只接受 http/https 且带主机名。
+
+    手动插入一步和就地改地址共用这一条：两处各写一遍校验，迟早有一处漏。
+    """
+    url = (url or '').strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        raise RecordingError('地址必须是 http 或 https')
+    return url
+
+
 # 就地编辑允许改的字段。参数类字段只改值；target_alias 是「换元素」的入口——
 # 传的是拾取到的别名，后端解析成完整 target 再替换（见 _replace_step_target）。
 EDITABLE_FIELDS = {
@@ -1987,10 +1999,27 @@ class RecordingSession(object):
         path = actions_mod.save(workspace, self._library_actions())
         self._actions_error = None if path else '动作库写入失败，动作只在本次录制有效'
 
-    def remove_step(self, no):
+    # 可能开出新标签页的步骤。只有紧跟在这些步骤后面的 new_page 才是「绑定」的。
+    _OPENS_PAGE = ('click', 'press', 'call')
+
+    def _binds_prev(self, idx):
+        """这条 new_page 是否真的绑在「上一步打开了它」上。
+
+        绑定成立时才要求成对删除：随手删掉一个「点击 → 切新页」的切换，后面的步骤
+        会留在旧页上执行，回放必挂。
+        反之（上一步本身也是切换、或上一步是打开页面/等待这类不可能开新页的步骤）
+        说明这条是多余的记录，必须允许单删——否则列表里两条一模一样的
+        「切换到新打开的标签页」，用户一条也删不掉，整个会话卡死。
+        """
+        if idx <= 0:
+            return False
+        return self._steps[idx - 1].get('type') in self._OPENS_PAGE
+
+    def remove_step(self, no, force=False):
         with self._lock:
             idx = self._index_of(no)
-            if self._steps[idx]['type'] == 'new_page':
+            if (not force and self._steps[idx]['type'] == 'new_page'
+                    and self._binds_prev(idx)):
                 raise RecordingError('标签页切换随前一步一起删除')
             # 删除前一步时，它打开的标签页切换一并删除。
             drop = {idx}
@@ -2122,11 +2151,7 @@ class RecordingSession(object):
                         conf.pop('wait', None)
                 step['capture'] = conf
             elif kind == 'goto':
-                url = (changes.get('url') or '').strip()
-                parsed = urlparse(url)
-                if parsed.scheme not in ('http', 'https') or not parsed.netloc:
-                    raise RecordingError('地址必须是 http 或 https')
-                step['url'] = url
+                step['url'] = _check_nav_url(changes.get('url'))
             elif kind == 'sleep':
                 try:
                     seconds = float(changes.get('seconds'))
@@ -2826,6 +2851,19 @@ class RecordingSession(object):
             return self._add_reload(after_no)
         return self._call('reload', after_no=after_no)
 
+    def add_goto_step(self, url, after_no=None):
+        """插入一步「打开页面」，录制中顺带真的导航过去。
+
+        和「关闭浏览器」不一样：那一步只声明、不动浏览器；这里必须真跳——不跳的话
+        用户接着点的是旧页面，录下来的步骤和脚本要表达的「先去那一页」对不上。
+        停止录制后只往列表里加一条：那时已经没有「当前页面」需要对齐了。
+        """
+        url = _check_nav_url(url)
+        thread = getattr(self, '_thread', None)
+        if thread is None or not thread.is_alive() or getattr(self, '_closed', False):
+            return self._add_goto(url, after_no)
+        return self._call('goto', url=url, after_no=after_no)
+
     def add_close_step(self, after_no=None):
         """插入一步「关闭浏览器」。
 
@@ -3158,6 +3196,39 @@ class RecordingSession(object):
             frame.evaluate('setTimeout(function () { location.reload(); }, 0)')
             return
         page.reload(wait_until='domcontentloaded')
+
+    def _goto_page(self, page, url):
+        """真的打开一次。嵌入模式跳 iframe——外壳页跳走了，被测系统根本没动。"""
+        frame = None
+        if self._embed:
+            for item in page.frames:
+                if item is not page.main_frame and self._is_app_frame(item):
+                    frame = item
+        (frame or page).goto(url, wait_until='domcontentloaded')
+
+    def _add_goto(self, url, after_no=None):
+        page = self._current_page()
+        with self._lock:
+            after_no = self._after_no_for_manual(after_no)
+            # 步骤记在落点那一步的页上：在别的标签页的锚点后面插入时，
+            # 「现在看的这页」和「这一步所属的页」本来就可以不是同一个。
+            page_index = (self._page_index_near(after_no) if after_no is not None
+                          else (self._page_index(page) if page is not None else 0))
+            step = ir.make_step('goto', no=0, url=url, source='manual',
+                                page_index=page_index)
+            self._insert_step(step, after_no)
+            self._renumber()
+        if page is not None and self.status == 'recording':
+            # 这一跳是我们自己发起的：_on_navigated 那边不能再记一条同样的 goto。
+            self._manual_nav_url = url
+            try:
+                self._goto_page(page, url)
+            except Exception as exc:  # noqa: BLE001 - 超时/证书错误都给一句人话
+                self._manual_nav_url = ''
+                self._schedule_hud()
+                raise RecordingError('打开页面失败：%s' % str(exc)[:200])
+        self._schedule_hud()
+        return self.snapshot()
 
     def _page_index_near(self, after_no=None):
         """断言落在哪个标签页：插在某步之后就用那一步的页，追加就用最后一步的页。"""
@@ -3772,6 +3843,8 @@ class RecordingSession(object):
                     result = self._verify_now(kwargs['intent'])
                 elif name == 'describe_table':
                     result = self._describe_table_now(kwargs['target'])
+                elif name == 'goto':
+                    result = self._add_goto(kwargs['url'], kwargs.get('after_no'))
                 elif name == 'reload':
                     result = self._add_reload(kwargs.get('after_no'))
                 elif name == 'slider':
@@ -5050,7 +5123,14 @@ class RecordingSession(object):
         if self._opened and id(page) not in self._wired and self.status == 'recording':
             with self._lock:
                 index = self._page_index(page)
-                self._append_recorded(ir.make_step('new_page', no=0, page_index=index))
+                last = self._tail_step()
+                if last and last.get('type') == 'new_page' and not last.get('url'):
+                    # 一次「打开新标签页」会来两次 page 事件（弹出的空页与真正要用的那页
+                    # 都还停在 about:blank）。上一条还在等 URL，就并进去，只更新页序号，
+                    # 否则列表里会出现两条一模一样的「切换到新打开的标签页」。
+                    last['page_index'] = index
+                else:
+                    self._append_recorded(ir.make_step('new_page', no=0, page_index=index))
                 self._renumber()
         self._wire(page)
         # 绑定前页面可能已经跳转完成，framenavigated 不会再触发，这里补上当前 url。
@@ -5220,6 +5300,14 @@ class RecordingSession(object):
             # 补的这条要插到最前面，追加到末尾会变成「先点后开页」。
             insert_head = True
         with self._lock:
+            # 手动插入的「打开页面」会真的跳一次，这一跳是我们自己发起的：
+            # 不在这里吞掉，列表里就会多出一条一模一样的「打开页面」。
+            manual = getattr(self, '_manual_nav_url', '')
+            if manual:
+                self._manual_nav_url = ''
+                if url == manual:
+                    self._schedule_hud()
+                    return
             prev = self._tail_step()
             # 新标签页的第一次跳转只补全 url，不单独记一步。
             if prev and prev['type'] == 'new_page' and prev.get('url') is None:

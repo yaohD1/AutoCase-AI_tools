@@ -113,6 +113,9 @@ class EmitProgress:
             now = time.time()
             table = PLAN_STAGES if mode == 'plan' else STAGES
             label, percent, cap = table['prepare']
+            # 上一轮的取消不能跟到这一轮：取消发生在上一轮请求返回之前，
+            # 不清的话这一轮一起来就被判成「已取消」（见 cancelled()）。
+            self._cancel.clear()
             self._state = self._idle()
             self._state.update({
                 'status': 'running', 'mode': mode, 'stage': 'prepare', 'label': label,
@@ -139,6 +142,9 @@ class EmitProgress:
         with self._lock:
             now = time.time()
             label = self._stages()['done'][0]
+            # 这一轮已经跑完了：取消请求到此为止，不能留给下一次请求（比如点了取消
+            # 但兜底路径收不到信号、最后还是写成功了）。
+            self._cancel.clear()
             self._state.update({
                 'status': 'done', 'stage': 'done', 'label': label,
                 'detail': '', 'percent': 100, 'cap': 100,

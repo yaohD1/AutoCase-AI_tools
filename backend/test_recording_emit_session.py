@@ -257,6 +257,37 @@ class RegistryTest(SessionTestBase):
         self.assertEqual(len(aborts), 1)
         self.assertEqual(self.runner.serves[0]['process'].returncode, 0)
 
+    def test_cancel_drops_the_session_so_retry_starts_clean(self):
+        """取消之后重试必须能跑：真实踩过的坑。
+
+        原来 cancel 只立标志、不摘表，下一次 acquire 拿到同一个会话，
+        `_send` 一看标志就抛 Cancelled——表现是「点多少次重新生成都失败」。
+        """
+        first = emit_session.REGISTRY.acquire('rec-r', WORKSPACE, 'playwright-ts', MODEL,
+                                              self.runner)
+        first.plan_turn('规划')
+        emit_session.REGISTRY.cancel('rec-r')
+        self.assertIsNone(emit_session.REGISTRY.get('rec-r'), '取消后不该再留着这个空壳')
+
+        again = emit_session.REGISTRY.acquire('rec-r', WORKSPACE, 'playwright-ts', MODEL,
+                                              self.runner)
+        self.assertIsNot(again, first)
+        self.assertFalse(again._cancel.is_set(), '新会话不能带着上一轮的取消标志')
+        again.plan_turn('规划')       # 不抛 Cancelled 才算真的可以重试
+        self.assertEqual(len(self.prompts()), 2)
+
+    def test_acquire_clears_a_stale_cancel_on_a_live_session(self):
+        """取消标志可能在上一轮结束时才落下（比如兜底路径拦不住）。下一轮必须干净。"""
+        session = emit_session.REGISTRY.acquire('rec-s', WORKSPACE, 'playwright-ts', MODEL,
+                                                self.runner)
+        session._cancel.set()
+        again = emit_session.REGISTRY.acquire('rec-s', WORKSPACE, 'playwright-ts', MODEL,
+                                              self.runner)
+        self.assertIs(again, session, '没过期的会话本来就该复用')
+        self.assertFalse(again._cancel.is_set())
+        again.plan_turn('规划')
+        self.assertEqual(len(self.prompts()), 1)
+
     def test_empty_key_returns_none(self):
         self.assertIsNone(emit_session.REGISTRY.acquire('', WORKSPACE, 'playwright-ts', MODEL,
                                                        self.runner))

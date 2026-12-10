@@ -176,6 +176,15 @@ class EmitSession(object):
                 raise SessionLost('会话已结束')
             return self._send(self._active, prompt, EMITTER, timeout, 'repair')
 
+    def resume(self):
+        """新一轮请求开始前清掉取消标志。
+
+        取消是「停止这一轮」而不是「这个会话永久作废」：用户点了取消，
+        紧接着又点「重新生成」是完全正常的操作。标志不清就会让下一次
+        请求在 `_send` 里立刻抛 Cancelled——表现是「重试多少次都失败」。
+        """
+        self._cancel.clear()
+
     def cancel(self, reason='cancelled'):
         self._cancel.set()
         with self._lock:
@@ -367,6 +376,9 @@ class SessionRegistry(object):
                 item = EmitSession(key, workspace, framework, model, runner)
                 self._items[str(key)] = item
             self._ensure_sweeper()
+            # 上一次的取消不能跟到这一轮：取消多半发生在上一轮请求还没返回的时候，
+            # 这时会话还在表里、标志还立着（见 cancel）。
+            item.resume()
             return item
 
     def get(self, key):
@@ -384,8 +396,10 @@ class SessionRegistry(object):
             item.close(reason)
 
     def cancel(self, key):
+        # 取消后把会话从表里摘掉：serve 已经被 abort + 杀掉，留着它只剩一个
+        # 立着取消标志的空壳。下一次请求必须重新读项目——代价比「重试必然失败」小得多。
         with self._lock:
-            item = self._items.get(str(key))
+            item = self._items.pop(str(key), None)
         if item is None:
             return False
         item.cancel('cancelled')

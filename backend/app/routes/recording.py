@@ -420,7 +420,13 @@ def describe_recording_table():
 
 @recording_bp.route('/automation/recording/steps/<int:no>', methods=['DELETE'])
 def delete_recording_step(no):
-    return _mutate(lambda session: session.remove_step(no))
+    """删一步。force=1 表示「确认过要单独删掉切换标签页那一步」。
+
+    默认仍拒绝单删：那一步被删掉后，后面的步骤还按旧标签页生成，回放会全错。
+    但前一步是动作调用时没法成对删，只能让用户看完警告自己决定。
+    """
+    force = str(request.args.get('force') or '').lower() in ('1', 'true', 'yes')
+    return _mutate(lambda session: session.remove_step(no, force=force))
 
 
 @recording_bp.route('/automation/recording/steps/<int:no>', methods=['PATCH'])
@@ -1042,6 +1048,25 @@ def add_recording_reload():
         return _error(str(exc), 400)
 
 
+@recording_bp.route('/automation/recording/steps/goto', methods=['POST'])
+def add_recording_goto():
+    """插入一步「打开页面」。录制中会顺带真的导航过去，后续步骤才落在新页上。
+
+    路径放在 /steps/ 下（和 close 一致）：短路径 `/recording/goto` 容易和
+    「把录制面板/浏览器跳到某处」那类工具命令撞名。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    body = request.get_json(silent=True) or {}
+    try:
+        after_no = body.get('after_no')
+        after_no = int(after_no) if after_no is not None else None
+        return jsonify(session.add_goto_step(body.get('url'), after_no)), 200
+    except (RecordingError, TypeError, ValueError) as exc:
+        return _error(str(exc), 400)
+
+
 @recording_bp.route('/automation/recording/steps/close', methods=['POST'])
 def add_recording_close():
     """插入一步「关闭浏览器」。
@@ -1156,9 +1181,18 @@ def plan_recording():
         payload['session'] = session.snapshot() if session is not None else {'reused': False}
         return jsonify(payload), 200
     except emit.EmitError as exc:
+        if progress.PROGRESS.cancelled():
+            # 用户点了「取消」：这不是规划失败。落成 failed 会让界面弹一块红色错误、
+            # 还把「生成任务书」按钮永久藏掉（见前端 shownPlanError），取消反而更难重来。
+            # 回 idle 并保留旧任务书：重新规划被取消时，上一版还能继续用。
+            progress.PROGRESS.reset(keep_plan=True)
+            return jsonify({'error': '已取消', 'details': ['cancelled']}), 422
         progress.PROGRESS.fail(str(exc), exc.details)
         return jsonify({'error': str(exc), 'details': exc.details}), 422
     except Exception as exc:
+        if progress.PROGRESS.cancelled():
+            progress.PROGRESS.reset(keep_plan=True)
+            return jsonify({'error': '已取消', 'details': ['cancelled']}), 422
         progress.PROGRESS.fail('规划失败：%s' % exc)
         raise
 

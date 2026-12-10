@@ -47,6 +47,33 @@ class StepRulesTest(unittest.TestCase):
         with self.assertRaises(RecordingError):
             s.remove_step(2)
 
+    def test_duplicate_marker_can_be_removed(self):
+        """两条连着的 new_page 是重复记录，必须能删掉一条。
+
+        真实事故：登录动作打开新页后列表里出现两条一模一样的「切换到新打开的标签页」，
+        两条都删不掉（每条都是 new_page），用户的录制卡在原地。
+        """
+        s = _session([_step('call', '登录'), _step('new_page', None), _step('new_page', None)])
+        s.remove_step(3)
+        self.assertEqual([x['type'] for x in s._steps], ['call', 'new_page'])
+
+    def test_marker_right_after_a_call_is_still_bound(self):
+        """动作调用也可能开新页，绑在它后面的切换不能单删。"""
+        s = _session([_step('call', '登录'), _step('new_page', None)])
+        with self.assertRaises(RecordingError):
+            s.remove_step(2)
+
+    def test_marker_can_be_removed_after_confirmation(self):
+        """用户看过警告、确认要删，就得能删掉。
+
+        前一步是动作调用时没法「成对删」（删了整套登录就没了），一律拒绝等于
+        这条永远清不掉——那才是真的卡死。
+        """
+        s = _session([_step('call', '登录'), _step('new_page', None), _step('click', 'next')])
+        s.remove_step(2, force=True)
+        self.assertEqual([x['type'] for x in s._steps], ['call', 'click'])
+        self.assertEqual([x['no'] for x in s._steps], [1, 2])
+
     def test_insert_after_opener_lands_after_the_new_page(self):
         s = _session(self._flow())
         checked = intent.validate({'type': 'sleep', 'seconds': 1}, [])
@@ -186,6 +213,69 @@ class ReloadStepTest(unittest.TestCase):
         s = _session([_step('goto', None), _step('reload', None)])
         s.remove_step(2)
         self.assertEqual([x['type'] for x in s._steps], ['goto'])
+
+
+class NewPageDedupTest(unittest.TestCase):
+    """一次「打开新标签页」会来两次 page 事件，列表里不该出现两条切换。"""
+
+    class _Page:
+        def __init__(self, index, url='about:blank'):
+            self.index = index
+            self.url = url
+            self.main_frame = object()
+
+    def _session(self):
+        s = _session([_step('call', '登录')])
+        s.status = 'recording'
+        s._opened = True
+        s._wired = set()
+        s._last_url = {}
+        s._skip_nav = set()
+        s._page_index = lambda page: page.index
+        s._wire = lambda page: None
+        s._schedule_hud = lambda: None
+        s._push_hud = lambda: None
+        return s
+
+    def test_second_event_merges_into_pending_marker(self):
+        s = self._session()
+        s._handle_new_page(self._Page(1))
+        s._handle_new_page(self._Page(2))
+        self.assertEqual([x['type'] for x in s._steps], ['call', 'new_page'])
+        # 合并后页序号跟到后者：真正要操作的是后一个页面。
+        self.assertEqual(s._steps[-1]['page_index'], 2)
+
+    def test_marker_still_added_when_previous_already_navigated(self):
+        s = self._session()
+        s._handle_new_page(self._Page(1, 'https://a'))
+        s._handle_new_page(self._Page(2, 'https://b'))
+        self.assertEqual([x['type'] for x in s._steps], ['call', 'new_page', 'new_page'])
+        self.assertEqual(s._steps[-1]['url'], 'https://b')
+
+
+class AddGotoStepTest(unittest.TestCase):
+    """手动插入「打开页面」。
+
+    录制时本来只能靠地址栏操作自动记 goto，漏了就补不回来——用户想在中间换一页
+    继续录时没有任何入口。
+    """
+
+    def test_stopped_session_only_appends_a_step(self):
+        """停止录制后没有「当前页面」要对齐，只往列表里加一条。"""
+        s = _session([_step('goto', 'open')])
+        s.add_goto_step('https://example.com/a')
+        self.assertEqual([x['type'] for x in s._steps], ['goto', 'goto'])
+        self.assertEqual(s._steps[-1]['url'], 'https://example.com/a')
+        self.assertEqual(s._steps[-1]['source'], 'manual')
+        self.assertEqual([x['no'] for x in s._steps], [1, 2])
+
+    def test_rejects_non_http_url(self):
+        s = _session([_step('goto', 'open')])
+        for bad in ('file:///etc/passwd', 'javascript:alert(1)', '', '   '):
+            with self.assertRaises(RecordingError):
+                s.add_goto_step(bad)
+        # 一条都不该落进去
+        self.assertEqual(len(s._steps), 1)
 
 
 if __name__ == '__main__':
