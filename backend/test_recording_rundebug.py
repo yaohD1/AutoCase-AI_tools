@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -363,6 +364,251 @@ class ListenerFrameTest(unittest.TestCase):
         self.assertEqual(self._frame()['path'][-1], 'Click Element')
 
 
+class ListenerStageTest(unittest.TestCase):
+    """前置/后置失败必须报出来。
+
+    手写脚本常把「打开浏览器并登录」放在 `Suite Setup`：它一挂，robot 直接把用例判
+    FAIL，用例体一个关键字都不执行，步骤表全是 pending。只按步骤表收尾就会得出
+    「已完成」——用户以为跑通了，实际一行都没跑。这一组用例盯的就是这个假绿灯。
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-stage-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'state.json').write_text(json.dumps({
+            'status': 'starting', 'index': 0, 'total': 2, 'current': None,
+            'steps': [{'no': 1, 'name': '进入服务器管理二级菜单', 'lineno': 6,
+                       'status': 'pending', 'ms': None, 'error': None},
+                      {'no': 2, 'name': '删除服务器', 'lineno': 7,
+                       'status': 'pending', 'ms': None, 'error': None}],
+            'error': None,
+        }, ensure_ascii=False), encoding='utf-8')
+        self._control('pause', 1)
+        os.environ['AUTOCASE_DEBUG_DIR'] = str(self.dir)
+        self.addCleanup(os.environ.pop, 'AUTOCASE_DEBUG_DIR', None)
+
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_stage', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.listener = module.RfDebugListener()
+
+    def _control(self, mode, rev, stop=False):
+        (self.dir / 'control.json').write_text(
+            json.dumps({'mode': mode, 'rev': rev, 'stop': stop, 'breaks': []}),
+            encoding='utf-8')
+
+    def _state(self):
+        with open(self.dir / 'state.json', encoding='utf-8') as fh:
+            return json.load(fh)
+
+    def _wait(self, check, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self._state()
+            if check(state):
+                return state
+            time.sleep(0.02)
+        self.fail('等不到期望的状态：%s' % self._state())
+
+    def test_setup_does_not_consume_a_step_number(self):
+        """前置不在用例正文里，占掉序号会让后面的步骤全部错位。"""
+        self.listener.start_keyword('打开浏览器并登录网管2', {'type': 'Setup'})
+        self.listener.end_keyword('打开浏览器并登录网管2',
+                                  {'type': 'Setup', 'status': 'PASS'})
+        self.assertEqual(self.listener.index, 0)
+        self.assertEqual(self._state()['steps'][0]['status'], 'pending')
+
+    def test_test_setup_is_labelled_by_scope(self):
+        self.listener.start_test('用例', {})
+        self.listener.start_keyword('打开页面', {'type': 'Setup'})
+        self.assertEqual(self.listener.stage, 'test_setup')
+        self.assertEqual(self._state().get('stage'), 'test_setup')
+
+    def test_suite_setup_failure_is_reported_and_held(self):
+        """失败要写进 error + stage，并且停在原地——teardown 一跑浏览器就没了。"""
+        self.listener.start_keyword('打开浏览器并登录网管2', {'type': 'Setup'})
+        self.listener.log_message({'level': 'FAIL',
+                                   'message': "Button with locator '//button[text()=\"登录\"]' not found."})
+        worker = threading.Thread(
+            target=self.listener.end_keyword,
+            args=('打开浏览器并登录网管2', {'type': 'Setup', 'status': 'FAIL'}))
+        worker.start()
+        self.addCleanup(lambda: worker.is_alive() and self._control('run', 99, stop=True))
+        state = self._wait(lambda item: item.get('status') == 'failed')
+        self.assertEqual(state.get('stage'), 'suite_setup')
+        self.assertIn('登录', state.get('error'))
+        self.assertTrue(worker.is_alive(), '前置失败后应该停在原地，而不是继续往下跑')
+
+        self._control('run', 99)
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+
+        # 收尾必须落在 failed：步骤一个都没跑，只能靠这一条说明白。
+        self.listener.close()
+        final = self._state()
+        self.assertEqual(final['status'], 'failed')
+        self.assertEqual(final['stage'], 'suite_setup')
+        self.assertIn('登录', final['error'])
+
+    def test_clean_run_is_still_done(self):
+        self.listener.start_keyword('打开浏览器并登录网管2', {'type': 'Setup'})
+        self.listener.end_keyword('打开浏览器并登录网管2',
+                                  {'type': 'Setup', 'status': 'PASS'})
+        self.listener.start_test('用例', {})
+        self.listener.end_test('用例', {'status': 'PASS'})
+        self.listener.end_suite('套件', {'status': 'PASS'})
+        self.listener.close()
+        self.assertEqual(self._state()['status'], 'done')
+
+    def test_failure_without_a_step_is_still_failed(self):
+        """没有落点的失败（用例级前置、模板、teardown）也不能被收尾写成 done。"""
+        self.listener.start_test('用例', {})
+        self.listener.end_test('用例', {'status': 'FAIL',
+                                       'message': 'Parent suite setup failed: X'})
+        self.listener.close()
+        state = self._state()
+        self.assertEqual(state['status'], 'failed')
+        self.assertIn('Parent suite setup failed', state['error'])
+
+
+IMPORT_ERROR_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<robot generator="Robot 3.1.2">
+<suite id="s1" name="服务器管理菜单中功能-2660">
+<test id="s1-t1" name="删除服务器信息-编号2660">
+<status status="FAIL">Parent suite setup failed</status>
+</test>
+<status status="FAIL">Suite setup failed</status>
+</suite>
+<statistics><total><stat pass="0" fail="1">All Tests</stat></total></statistics>
+<errors>
+<msg timestamp="20261210 16:10:44.744" level="ERROR">Error in file 'D:\\x\\页面对象层\\登录\\登录页面操作.resource': Importing test library 'MyTestLibrary2' failed: ModuleNotFoundError: No module named 'MyTestLibrary2'
+Traceback (most recent call last):
+  None</msg>
+<msg timestamp="20261210 16:10:44.744" level="ERROR">Error in file 'D:\\x\\页面对象层\\登录\\登录页面操作.resource': Importing test library 'MyTestLibrary2' failed: ModuleNotFoundError: No module named 'MyTestLibrary2'
+Traceback (most recent call last):
+  None</msg>
+<msg timestamp="20261210 16:10:44.900" level="ERROR">Error in file 'D:\\x\\页面对象层\\日常运维\\故障管理\\故障管理页面操作.resource': Importing test library 'AutoLibrary.yamllib.YamlEditLibrary' failed: ModuleNotFoundError: No module named 'AutoLibrary'</msg>
+</errors>
+</robot>
+"""
+
+
+class ImportWarningTest(unittest.TestCase):
+    """库/资源导入失败只写在 output.xml 的 <errors> 里，listener 收不到。
+
+    它们不判失败，但相关关键字一跑就报「找不到关键字」。界面上要先说清楚，
+    否则用户对着一句莫名其妙的报错根本不知道是环境缺包。
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-imp-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'rf-0').mkdir()
+        (self.dir / 'rf-0' / 'output.xml').write_text(IMPORT_ERROR_XML, encoding='utf-8')
+
+    def test_errors_are_shortened_and_deduped(self):
+        items = rundebug._import_warnings(self.dir / 'debug')
+        self.assertEqual(len(items), 2, items)
+        self.assertEqual(items[0]['file'], '登录页面操作.resource')
+        self.assertNotIn('Traceback', items[0]['text'])
+        self.assertIn('No module named', items[0]['text'])
+        self.assertEqual(items[1]['file'], '故障管理页面操作.resource')
+
+    def test_no_output_file_returns_empty(self):
+        empty = Path(tempfile.mkdtemp(prefix='rd-imp-empty-'))
+        self.addCleanup(shutil.rmtree, empty, True)
+        self.assertEqual(rundebug._import_warnings(empty / 'debug'), [])
+
+    def test_state_carries_warnings(self):
+        dbg = rundebug.DebugRun('t-imp', None, {}, self.dir)
+        dbg.dir.mkdir(parents=True, exist_ok=True)
+        (dbg.dir / 'state.json').write_text(json.dumps({
+            'status': 'done', 'index': 0, 'total': 0, 'steps': [], 'error': None,
+        }, ensure_ascii=False), encoding='utf-8')
+        self.assertEqual(len(dbg.state()['warnings']), 2)
+
+
+STAGE_LIVE_ROBOT = """*** Settings ***
+Suite Setup    打开浏览器并登录
+Suite Teardown    收尾清理
+Resource    helpers.resource
+
+*** Test Cases ***
+删除服务器信息
+    进入服务器管理二级菜单
+"""
+
+STAGE_LIVE_HELPERS = """*** Keywords ***
+打开浏览器并登录
+    Fail    Button with locator '//button[text()="登录"]' not found.
+
+收尾清理
+    Log    关闭浏览器
+
+进入服务器管理二级菜单
+    Log    进入
+"""
+
+
+@unittest.skipUnless(RF_PYTHON, '没有可用的 robot 解释器，跳过真跑用例')
+class LiveStageTest(unittest.TestCase):
+    """真跑一遍「Suite Setup 定义在资源文件里、并且失败」。
+
+    只喂假 attrs 不够：`type` 的真实取值、套件级 setup 的 depth、失败之后
+    robot 还会不会发 end_test/end_suite，都是 Robot 版本相关的行为。
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-live-stage-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'case.robot').write_text(STAGE_LIVE_ROBOT, encoding='utf-8')
+        (self.dir / 'helpers.resource').write_text(STAGE_LIVE_HELPERS, encoding='utf-8')
+        self.dbg = rundebug.DebugRun('t-live-stage', self.dir,
+                                     {'file': 'case.robot', 'title': '删除服务器信息'},
+                                     self.dir / 'run').prepare(mode='pause')
+        env = dict(os.environ)
+        env.update(self.dbg.env())
+        self.proc = subprocess.Popen(
+            [RF_PYTHON, '-m', 'robot', '--listener', self.dbg.listener_path(),
+             '--outputdir', str(self.dir / 'out'), '--output', 'output.xml',
+             '--log', 'NONE', '--report', 'NONE',
+             '--test', '删除服务器信息', str(self.dir / 'case.robot')],
+            cwd=str(self.dir), env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self._kill)
+
+    def _kill(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(10)
+
+    def _wait(self, check, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.dbg.state()
+            if check(state):
+                return state
+            time.sleep(0.05)
+        self.fail('等不到期望的状态：%s' % self.dbg.state())
+
+    def test_suite_setup_failure_surfaces_instead_of_done(self):
+        state = self._wait(lambda item: item['status'] == 'failed')
+        self.assertEqual(state['stage'], 'suite_setup')
+        self.assertIn('登录', state['error'])
+        # 一步都没执行：这正是原来被误判成「已完成」的样子。
+        self.assertTrue(all(item['status'] == 'pending' for item in state['steps']))
+        # 失败留住进程：teardown 还没跑，窗口（这里是浏览器）还在现场。
+        self.assertIsNone(self.proc.poll(), '前置失败后 robot 不该继续跑到结束')
+
+        self.dbg.control('continue')
+        self.assertIsNotNone(self.proc.wait(30))
+        final = self._wait(lambda item: item['status'] in ('failed', 'done', 'stopped'))
+        self.assertEqual(final['status'], 'failed', '前置失败被收尾写成了 done')
+        self.assertEqual(final['stage'], 'suite_setup')
+        self.assertIn('登录', final['error'])
+
+
 @unittest.skipUnless(RF_PYTHON, '没有可用的 robot 解释器，跳过真跑用例')
 class LiveRunTest(unittest.TestCase):
     """真起 robot 子进程：验证「启动即暂停 / 单步 / 失败停住」这三件核心行为。"""
@@ -617,6 +863,14 @@ class DebugAnalysisTest(unittest.TestCase):
         packet = debug_analysis._packet(self.debug_dir, state)
         self.assertNotIn('line', packet)
         self.assertIn('not found', packet['error'])
+
+    def test_packet_names_the_stage_when_setup_failed(self):
+        """前置失败时 current 是 0：不换成名字，模型会去分析一个不存在的「第 0 步」。"""
+        state = self._state(stage='suite_setup', current=0,
+                            error='Button with locator \'//button[text()="登录"]\' not found.')
+        packet = debug_analysis._packet(self.debug_dir, state)
+        self.assertIsNone(packet['failed_step']['no'])
+        self.assertIn('Suite Setup', packet['failed_step']['name'])
 
     def test_refuses_when_not_failed(self):
         self._state(status='running', error=None)

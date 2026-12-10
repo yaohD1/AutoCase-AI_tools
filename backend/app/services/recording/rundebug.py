@@ -23,6 +23,7 @@ import json
 import os
 import re
 import threading
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 # 解析源码时最多认这么多步：一条用例超过这个数基本是模板生成的，
@@ -211,6 +212,69 @@ def _read_analysis(folder):
     return data if isinstance(data, dict) else None
 
 
+# output.xml 只在跑完时写一次，但前端每 300ms 轮询一次；每次都解析一个可能几 MB 的
+# 文件毫无意义，按 (mtime, size) 缓存一份。
+_WARN_CACHE = {}
+_WARN_LIMIT = 5
+_ERROR_LINE = re.compile(r"Error in file '([^']+)':\s*(.*)", re.S)
+
+
+def _parse_import_errors(path):
+    """从 output.xml 的 `<errors>` 里取「库/资源文件导入失败」。
+
+    这些错误进不了 listener（实测 Robot 3.1.2 不把它当 log_message 推给监听器），
+    只写在 output.xml 里。它们不判失败，但用到对应库的关键字一跑就报「找不到关键字」，
+    用户看到的是一个莫名其妙的失败，所以要在界面上先说明。
+    """
+    try:
+        root = ElementTree.parse(str(path)).getroot()
+    except (OSError, ElementTree.ParseError):
+        # 文件还没写完或被截断：这一轮先当没有，下次轮询再读。
+        return []
+    items = []
+    seen = set()
+    for node in root.findall('./errors/msg'):
+        text = (node.text or '').strip()
+        if not text:
+            continue
+        # 只取第一行：后面是 traceback 和 PYTHONPATH，界面上放不下也不需要。
+        head = text.splitlines()[0]
+        match = _ERROR_LINE.search(head)
+        if match:
+            name = Path(match.group(1).replace('\\', '/')).name
+            detail = match.group(2)
+        else:
+            name, detail = '', head
+        detail = re.sub(r'\s+', ' ', detail).strip()[:180]
+        if not detail or (name, detail) in seen:
+            continue
+        seen.add((name, detail))
+        items.append({'file': name, 'text': detail})
+        if len(items) >= _WARN_LIMIT:
+            break
+    return items
+
+
+def _import_warnings(folder):
+    """这次执行留下的导入错误（带缓存）。没有 output.xml 就是空列表。"""
+    path = Path(folder).parent / 'rf-0' / 'output.xml'
+    try:
+        stat = path.stat()
+    except OSError:
+        return []
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    cached = _WARN_CACHE.get(str(path))
+    if cached and cached[0] == stamp:
+        return cached[1]
+    items = _parse_import_errors(path)
+    if len(_WARN_CACHE) > 64:
+        # 一次调试一个目录，正常远到不了这个数；真到了说明跑了很多轮，
+        # 留着也没人再查，清掉比慢慢涨着好。
+        _WARN_CACHE.clear()
+    _WARN_CACHE[str(path)] = (stamp, items)
+    return items
+
+
 class DebugRun:
     """一次调试执行的父进程侧：管文件协议、给前端出状态、把命令写回去。"""
 
@@ -332,6 +396,12 @@ class DebugRun:
             # 失败画面。老的分析结果里没有 shot 字段，靠这一项兜底：
             # 用户重新分析之前也能在面板上看到当时页面长什么样。
             'shot': _latest_shot(self.dir),
+            # 失败发生在哪一侧：None = 普通步骤，suite_setup / test_setup /
+            # suite_teardown / test_teardown = 前置后置。它们不占步骤号，
+            # 前端据此把「第 N 步失败」换成「套件前置失败」。
+            'stage': raw.get('stage'),
+            # 库/资源文件导入失败的提示。不判失败，但相关关键字一跑就报找不到。
+            'warnings': _import_warnings(self.dir),
             # AI 分析结果（失败后点「AI 分析」才有）。单独一个文件：listener 会整份
             # 重写 state.json，把几十行结论塞进去等于每步都重写一遍。
             'analysis': _read_analysis(self.dir),

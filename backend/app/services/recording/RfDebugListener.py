@@ -73,6 +73,16 @@ class RfDebugListener:
         self.auto = False
         self.stopped = False
         self.last_error = ''
+        # 前置/后置（`Suite Setup` / `[Setup]` 这类）不是「第几步」，但失败最要命：
+        # 套件前置挂了，用例体一步都不会执行，步骤表全是 pending，光看步骤表会以为
+        # 一切正常。所以这里单独记一份，收尾时用它决定写 done 还是 failed。
+        self.stage = None            # 'setup' / 'teardown'：当前跑的是哪一侧
+        self.suite_error = ''        # 前置/后置失败的原话（带「套件前置失败：」前缀）
+        self.suite_stage = None      # 失败发生在哪一侧，收尾时回填给界面
+        self.in_test = False         # 已进入用例（用来区分套件级和用例级的前置）
+        self.result = ''             # robot 给的整体结果：PASS / FAIL / SKIP
+        self.result_message = ''     # 用例/套件级失败原因
+        self.step_failed = False     # 已标红过某一步（收尾时不再重复报 failed）
         # 这一步在闸门里等了多久（毫秒），算步骤耗时时要从 robot 给的 elapsedtime 里扣掉。
         self.waited_ms = 0
         self.state = self._load_state()
@@ -193,10 +203,12 @@ class RfDebugListener:
 
     def start_test(self, name, attrs):
         self.test = name
+        self.in_test = True
         self.index = 0
         self.depth = 0
         self.stack = []
-        self._save(test=name, frame=None)
+        self.stage = None
+        self._save(test=name, frame=None, stage=None)
 
     def start_keyword(self, name, attrs):
         self.depth += 1
@@ -207,6 +219,13 @@ class RfDebugListener:
         if kind == 'Keyword':
             frame['body'] = self.keywords.get(_norm(name))
         self.stack.append(frame)
+
+        # 前置/后置不是「一步」：它们不在用例正文里，占掉序号会让后面的步骤全部错位。
+        # 但要记下「现在跑的是前置」，否则它失败时没有任何地方能承接这条信息。
+        if self.depth == 1 and kind in ('Setup', 'Teardown'):
+            self.stage = ('test_' if self.in_test else 'suite_') + kind.lower()
+            self._save(stage=self.stage)
+            return
 
         # 只有顶层的关键字才算「一步」。FOR / IF 这类结构不是关键字，靠 type 排除。
         if self.depth != 1:
@@ -322,7 +341,20 @@ class RfDebugListener:
         }
 
     def end_keyword(self, name, attrs):
-        if self.depth == 1 and attrs.get('type') == 'Keyword':
+        # 栈必须和 depth 严格对应：下面任何一条分支提前 return，都不能漏掉这一对。
+        try:
+            self._end_keyword(name, attrs)
+        finally:
+            if self.stack:
+                self.stack.pop()
+            self.depth -= 1
+
+    def _end_keyword(self, name, attrs):
+        kind = attrs.get('type')
+        if self.depth == 1 and kind in ('Setup', 'Teardown'):
+            self._finish_stage(kind, attrs)
+            return
+        if self.depth == 1 and kind == 'Keyword':
             ok = attrs.get('status') == 'PASS'
             elapsed = attrs.get('elapsedtime')
             ms = None
@@ -342,18 +374,66 @@ class RfDebugListener:
                 self._save(status='failed', error=message, current=self.index,
                            browser='open')
                 self.last_error = ''
+                self.step_failed = True
                 # 失败即停，且**不往下走**：用例没结束，teardown 不会跑，
                 # 浏览器窗口留在失败现场。
-                self._gate(force_pause=True)
+                if not self._gate(force_pause=True):
+                    return
                 self._save(status='running', error=None)
-        if self.stack:
-            self.stack.pop()
-        self.depth -= 1
+
+    def _finish_stage(self, kind, attrs):
+        """前置/后置跑完。失败时留在现场——这一步挂了，用例体一步都不会执行。
+
+        这类失败在步骤表里**没有落点**（一步都还没开始），所以只能写进 error +
+        stage。不卡住的话 teardown 会立刻把浏览器关掉，唯一的现场也丢了。
+        """
+        stage = self.stage or ('suite_' + kind.lower())
+        self.stage = None
+        if attrs.get('status') == 'PASS':
+            return
+        self.suite_stage = stage
+        self.suite_error = self.last_error or attrs.get('message') or '这一步执行失败'
+        self.result = 'FAIL'
+        self.last_error = ''
+        self._save(status='failed', error=self.suite_error, current=self.index,
+                   browser='open', stage=stage)
+        if not self._gate(force_pause=True):
+            return
+        self._save(status='running', error=None, stage=None)
+
+    def end_test(self, name, attrs):
+        """用例级结果。前置失败时用例被直接判 FAIL，测试体里一个关键字都不会有——
+        这时只有这里能拿到 robot 的判词，所以要记下来给收尾用。"""
+        self.in_test = False
+        self.stage = None
+        if attrs.get('status') == 'FAIL':
+            self.result = 'FAIL'
+            self.result_message = str(attrs.get('message') or self.result_message)
+
+    def end_suite(self, name, attrs):
+        """套件级结果。`Suite setup failed: ...` 的原文在这里，作为最后一道兜底。"""
+        if attrs.get('status') == 'FAIL':
+            self.result = 'FAIL'
+            message = str(attrs.get('message') or '').strip()
+            if message and not self.suite_error:
+                self.result_message = message
 
     def log_message(self, message):
         if message.get('level') == 'FAIL':
             self.last_error = str(message.get('message') or '')[:400]
 
     def close(self):
-        if not self.stopped:
-            self._save(status='done', current=self.index)
+        if self.stopped:
+            return
+        # 这里原来无条件写 done。套件前置挂在登录上时用例体一步都没跑，步骤表全是
+        # pending，界面就显示「已完成」——用户以为跑通了，实际一行都没执行。
+        # 失败必须留得下来：前置/后置的失败优先，其次是没有落点的用例级失败。
+        if self.suite_error:
+            self._save(status='failed', error=self.suite_error, current=self.index,
+                       stage=self.suite_stage)
+            return
+        if self.result == 'FAIL' and not self.step_failed:
+            self._save(status='failed', error=self.result_message or '用例执行失败',
+                       current=self.index)
+            return
+        self._save(status='done', current=self.index)

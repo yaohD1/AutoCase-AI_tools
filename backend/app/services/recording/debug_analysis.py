@@ -34,6 +34,15 @@ LIMIT_FIXES = 2            # 建议最多几条
 LIMIT_LABEL = 24           # 建议标题（一个动作）
 LIMIT_ADVICE = 40          # 一句话说明
 
+# 前置/后置不占步骤号（它们不在用例正文里），失败时 current 是 0。
+# 喂给模型的名字要写成人话，别让它拿着「第 0 步」猜。
+STAGE_NAME = {
+    'suite_setup': '套件前置（Suite Setup）',
+    'test_setup': '用例前置（[Setup]）',
+    'suite_teardown': '套件后置（Suite Teardown）',
+    'test_teardown': '用例后置（[Teardown]）',
+}
+
 SYSTEM_PROMPT = (
     '你是自动化测试排障专家。根据一次 Robot Framework + SeleniumLibrary 调试执行的失败现场，\n'
     '判断这一步为什么失败、怎么改。\n'
@@ -235,14 +244,17 @@ def _packet(folder, state):
                       'ms': item.get('ms')})
     steps = steps[-MAX_STEPS:]
 
+    # 前置/后置失败时 ``current`` 还是 0（一步都没开始）。照原样填进去，模型会
+    # 拿着「第 0 步」去分析一个根本不存在的步骤，所以换成名字说清楚是哪一侧。
+    stage = state.get('stage') or ''
     packet = {
         'framework': 'robot-selenium',
         'env': 'Robot Framework 3.1.2 + SeleniumLibrary 3.0.0 + selenium 3.14；'
                'SeleniumLibrary 没有 actionability 自动等待，隐式等待 10s',
         'case': state.get('test') or '',
         'file': file,
-        'failed_step': {'no': current,
-                        'name': _step_name(steps, current),
+        'failed_step': {'no': None if stage else current,
+                        'name': STAGE_NAME.get(stage) or _step_name(steps, current),
                         'ms': _step_ms(steps, current)},
         'failed_at': ' > '.join(str(part) for part in (frame.get('path') or [])
                                 if part not in ('Capture Page Screenshot',)),

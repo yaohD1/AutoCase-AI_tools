@@ -20,16 +20,31 @@
       </div>
     </header>
 
+    <!-- 库导入失败：不判用例失败，但用到它的关键字一跑就报「找不到关键字」。
+         只写在 output.xml 的 <errors> 里，先在这里说清楚，省得对着一句莫名其妙的
+         「No keyword with name ... found」猜。 -->
+    <div v-if="state.warnings && state.warnings.length" class="rd-warn">
+      <span class="rd-warn-ico" aria-hidden="true">!</span>
+      <div class="rd-warn-body">
+        <div class="rd-warn-title">
+          {{ state.warnings.length }} 处导入失败，用到它们的关键字会报「找不到关键字」
+        </div>
+        <ul class="rd-warn-list">
+          <li v-for="(item, i) in state.warnings" :key="i" :title="item.text">
+            <span v-if="item.file" class="rd-warn-file">{{ item.file }}</span>
+            <span class="rd-warn-text">{{ item.text }}</span>
+          </li>
+        </ul>
+      </div>
+    </div>
+
     <!-- 失败横幅：这是整个功能最要紧的一条信息——浏览器还在，可以去现场看。 -->
     <div v-if="state.status === 'failed'" class="rd-fail">
       <span class="rd-fail-dot"></span>
       <div class="rd-fail-body">
-        <div class="rd-fail-title">第 {{ state.current || '?' }} 步失败{{ state.browser === 'open' ? ' · 浏览器窗口还开着' : '' }}</div>
+        <div class="rd-fail-title">{{ failTitle }}{{ state.browser === 'open' ? ' · 浏览器窗口还开着' : '' }}</div>
         <div class="rd-fail-text">{{ state.error || '这一步执行失败' }}</div>
-        <div class="rd-fail-hint">
-          用例停在这里，收尾步骤（Close Browser）没有执行，所以窗口还在。
-          可以切到浏览器查元素和页面状态；想接着看后面的步骤就点「继续」，想收工就点「停止」。
-        </div>
+        <div class="rd-fail-hint">{{ failHint }}</div>
       </div>
       <div class="rd-fail-acts">
         <el-button size="small" type="primary" plain :loading="analyzing || analysisRunning"
@@ -267,7 +282,8 @@ const router = useRouter()
 
 const EMPTY = { status: 'starting', steps: [], index: 0, total: 0, current: null,
                 error: null, drift: [], browser: null, file: '', test: '', mode: 'pause',
-                breaks: [], frame: null, shot: '', analysis: null }
+                breaks: [], frame: null, shot: '', analysis: null,
+                stage: null, warnings: [] }
 const state = ref({ ...EMPTY })
 const codeLines = ref([])
 const codeError = ref('')
@@ -382,9 +398,26 @@ const STATUS_TEXT = {
   starting: '准备中', running: '运行中', paused: '已暂停', breakpoint: '断点',
   failed: '失败', done: '已完成', stopped: '已停止',
 }
+// 前置/后置不占步骤号（它不在用例正文里），失败时 current 还是 0。
+// 不换成这套名字，界面会显示「第 0 步失败」——比没有信息更让人困惑。
+const STAGE_TEXT = {
+  suite_setup: '套件前置失败', test_setup: '用例前置失败',
+  suite_teardown: '套件后置失败', test_teardown: '用例后置失败',
+}
+const failTitle = computed(() => STAGE_TEXT[state.value.stage]
+  || `第 ${state.value.current || '?'} 步失败`)
+const failHint = computed(() => {
+  const stage = state.value.stage || ''
+  if (stage.endsWith('setup')) {
+    return '前置挂了，用例主体一步都没执行，收尾也还没跑，所以窗口还在。'
+      + '可以切过去看页面是什么样；点「继续」会执行收尾并结束，点「停止」直接收工。'
+  }
+  return '用例停在这里，收尾步骤（Close Browser）没有执行，所以窗口还在。'
+    + '可以切到浏览器查元素和页面状态；想接着看后面的步骤就点「继续」，想收工就点「停止」。'
+})
 const statusText = computed(() => {
   const status = state.value.status
-  if (status === 'failed') return `第 ${state.value.current || '?'} 步失败`
+  if (status === 'failed') return STAGE_TEXT[state.value.stage] || `第 ${state.value.current || '?'} 步失败`
   if (status === 'breakpoint') return `断点 · 第 ${state.value.current || '?'} 步`
   return STATUS_TEXT[status] || status
 })
@@ -856,6 +889,33 @@ onBeforeUnmount(() => {
 .rd-badge.brk { background: var(--danger-soft); color: var(--danger); }
 
 .rd-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
+
+/* 导入告警：整条通栏，和失败横幅同一套节奏（贴着头部，下边框收口）。
+   用 warn 那支黄，不要红——它不判失败，只是「这几条关键字一跑就会报找不到」。 */
+.rd-warn {
+  display: flex;
+  gap: 9px;
+  flex: none;
+  padding: 8px 16px;
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--warn-line);
+}
+.rd-warn-ico {
+  width: 14px; height: 14px; margin-top: 1px; flex: none;
+  border-radius: 50%;
+  background: var(--warn);
+  color: #fff;
+  font-size: 10px; font-weight: 700; line-height: 14px; text-align: center;
+}
+.rd-warn-body { min-width: 0; }
+.rd-warn-title { font-size: 12.5px; font-weight: 600; color: var(--warn); }
+.rd-warn-list { margin: 3px 0 0; padding-left: 15px; }
+.rd-warn-list li {
+  font-size: 11.5px; line-height: 1.65; color: var(--ink-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rd-warn-file { margin-right: 5px; color: var(--warn); font-family: var(--mono, ui-monospace, monospace); }
+.rd-warn-text { font-family: var(--mono, ui-monospace, monospace); }
 
 .rd-fail {
   display: flex;
