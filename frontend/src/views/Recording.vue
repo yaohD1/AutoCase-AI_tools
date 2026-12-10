@@ -486,20 +486,17 @@
               <div class="cfg-label">模型</div>
               <div v-if="cfgEditing !== 'model'" class="cfg-view" @click="beginEdit('model')">
                 <span :class="['cfg-text', 'cfg-mono', { 'is-empty': !config.model }]">{{ config.model || '还没选择模型' }}</span>
-                <!-- 选完就地验一次：模型不通的话，要等到点「生成」才失败，那时
-                     已经读完项目、写了大半；这一下只要两三秒。 -->
+                <!-- 选完就地调参数：思考强度 / 深度思考 / 最大输出都在弹窗里，
+                     顺带能测一次连通。这些只作用于生成与分组，滑块不走这里。 -->
                 <button
                   type="button"
                   class="cfg-test"
-                  :disabled="!config.model || modelTesting"
-                  :title="config.model
-                    ? '向该模型发一次最小请求，测量首字与总耗时'
-                    : '请先选择模型'"
-                  @click.stop="testModelConn"
+                  :disabled="!config.model"
+                  :title="config.model ? '调整这个模型的生成参数' : '请先选择模型'"
+                  @click.stop="openModelParams"
                 >
-                  <el-icon v-if="modelTesting" class="is-spin" :size="11"><Loading /></el-icon>
-                  <el-icon v-else :size="11"><Connection /></el-icon>
-                  {{ modelTesting ? '测试中' : '测试' }}
+                  <el-icon :size="11"><EditPen /></el-icon>
+                  编辑
                 </button>
                 <span class="cfg-hint">{{ config.model ? '更换' : '选择' }}</span>
               </div>
@@ -3854,6 +3851,8 @@
         @select="onPathSelected"
       />
 
+      <ModelParamsDialog v-model="modelParamsVisible" :model="config.model" />
+
       <!-- 任务书的写入位置：独立一个实例，不复用上面那个。
            上面那个是 dir/file 两模式共用，串一次就会把工作区改掉。 -->
       <PathPickerDialog
@@ -3920,7 +3919,7 @@ import { Aim, ArrowDown, ArrowRight, ArrowUp, Box, CaretRight, CircleCheck, Cloc
 import Sortable from 'sortablejs'
 import api from '../api'
 import PathPickerDialog from '../components/PathPickerDialog.vue'
-import { showModelTest } from '../utils/modelTest'
+import ModelParamsDialog from '../components/ModelParamsDialog.vue'
 import { useTheme } from '../composables/useTheme'
 
 // 面板 / 嵌入外壳是独立的浏览器窗口，拿不到主窗口的 localStorage —— 开始录制时
@@ -4115,9 +4114,14 @@ function onModelChange(value) {
   config.modelSource = value ? 'user' : 'auto'
   endEdit()
 }
-// 正在测的模型引用；空串表示空闲。同一时刻只允许测一个——
-// 连点几个会并发打好几次外部请求，提示也会互相盖掉。
-const modelTesting = ref(false)
+// 模型参数弹窗。参数只作用于生成 / AI 分组，滑块那条链路有自己的一套。
+const modelParamsVisible = ref(false)
+
+function openModelParams() {
+  if (!config.model) return ElMessage.warning('请先选择模型')
+  if (!config.model.includes('/')) return ElMessage.warning('模型引用应形如「服务/模型」，请重新选择')
+  modelParamsVisible.value = true
+}
 const detect = ref(null)
 const detecting = ref(false)
 // 高级设置（Python 解释器）默认收起：绝大多数工作区能自动找到 .venv。
@@ -11379,32 +11383,6 @@ onMounted(async () => {
   if (config.workspace) detectWorkspace()
   loadMemory(true)
 })
-
-/**
- * 就地测一次当前模型能不能用。
- *
- * 录制面板里选完模型就测，比在设置页翻半天快得多：模型不通时要等到点「生成」
- * 才失败，那时项目已经读完、脚本写了大半，白等一轮。这里只发一句招呼，
- * 实测两三秒返回、二十来个 token。
- */
-async function testModelConn() {
-  const ref = config.model
-  if (!ref || modelTesting.value) return
-  const cut = ref.indexOf('/')
-  if (cut <= 0) return ElMessage.warning('模型引用应形如「服务/模型」，请重新选择')
-  modelTesting.value = true
-  try {
-    const { data } = await api.testModel({
-      provider: ref.slice(0, cut),
-      model: ref.slice(cut + 1)
-    })
-    showModelTest(ElMessage, data)
-  } catch (error) {
-    ElMessage.error('测试请求未完成：' + (error.response?.data?.error || error.message || '未知错误'))
-  } finally {
-    modelTesting.value = false
-  }
-}
 
 // 页面被 keep-alive 缓存：回到页面时刷新会话状态，离开时停止轮询。
 onActivated(() => {

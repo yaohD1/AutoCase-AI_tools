@@ -190,6 +190,14 @@ batchDeleteTestcases(ids) {
   testModel(data, config = {}) {
     return api.post('/models/test', data, { silent: true, ...config })
   },
+  // 模型的生成参数 + 端点声明的可配档位。只给「生成 / AI 分组」用，
+  // 滑块那条链路是直连请求，不读这里。
+  getModelParams(ref) {
+    return api.get('/models/params', { params: { ref }, silent: true })
+  },
+  setModelParams(data) {
+    return api.put('/models/params', data)
+  },
   // 拉服务商的模型目录：只读请求，不消耗 token。「拉不到」同样是要报告的
   // 结果，所以也是 silent。
   remoteModels(data, config = {}) {

@@ -237,6 +237,49 @@ def set_slider_model():
         return _fail(exc)
 
 
+@models_bp.route('/models/params', methods=['GET'])
+def get_model_params():
+    """某个模型的生成参数 + 端点声明的可配档位。
+
+    只给「录制生成 / AI 分组」这条链路用；滑块那一套是直连请求，不受这里影响。
+    端点没有声明能力（中转多数如此）时 available=False，前端只显示默认值。
+    """
+    ref = (request.args.get('ref') or '').strip()
+    try:
+        caps = models_config.model_capabilities(ref)
+        return jsonify({
+            'ref': ref,
+            'params': models_config.model_params(ref),
+            'capabilities': caps.get('capabilities'),
+            'available': bool(caps.get('available')),
+            'reason': caps.get('reason') or '',
+        }), 200
+    except ModelConfigError as exc:
+        return _fail(exc)
+
+
+@models_bp.route('/models/params', methods=['PUT'])
+def save_model_params():
+    data = request.get_json(silent=True) or {}
+    ref = (data.get('ref') or '').strip()
+    try:
+        params = models_config.set_model_params(
+            ref,
+            reasoning=data.get('reasoning'),
+            thinking=data.get('thinking'),
+            max_output=data.get('maxOutput'),
+        )
+        # 重建运行时配置：下一次生成会起新的 serve，正在跑的那次不受影响。
+        try:
+            models_config.runtime_config()
+        except ModelConfigError:
+            pass
+        return jsonify({'ref': ref, 'params': params,
+                        'hint': '下次生成生效'}), 200
+    except ModelConfigError as exc:
+        return _fail(exc)
+
+
 @models_bp.route('/models/test', methods=['POST'])
 def test_model():
     data = request.get_json(silent=True) or {}

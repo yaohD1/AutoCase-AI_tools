@@ -277,6 +277,180 @@ def set_slider_model(ref):
     return slider_model()
 
 
+# ---------------------------------------------------------------- 生成参数
+#
+# 这里存的是「录制生成 / AI 分组」这条链路用的参数，和滑块那一套完全分开：
+# 滑块读的是 autocase.models[ref] 里的 temperature / maxTokens，并在请求里写死
+# thinking:disabled；这里只写 reasoning / thinking / maxOutput，落进 opencode 的
+# 模型条目，不会回头影响滑块（滑块慢不慢跟这里无关）。
+
+# 端点返回的档位名。不在这里校验具体值——每个模型支持的不一样，白名单只会把
+# 新模型挡在外面；只挡明显不是档位名的东西（空 / 太长 / 带空格）。
+_REASONING_MAX_LEN = 16
+
+_UNSET = object()
+
+
+def _params_of(entry):
+    entry = entry or {}
+    max_output = entry.get('maxOutput')
+    try:
+        max_output = int(max_output) if max_output not in (None, '') else None
+    except (TypeError, ValueError):
+        max_output = None
+    return {
+        'reasoning': str(entry.get('reasoning') or '').strip() or None,
+        'thinking': entry.get('thinking') if isinstance(entry.get('thinking'), bool) else None,
+        'maxOutput': max_output,
+    }
+
+
+def model_params(ref):
+    """某个 `服务/模型` 的生成参数。没配过就都是 None（= 端点默认）。"""
+    ref = (ref or '').strip()
+    with _LOCK:
+        data = load_local()
+    entry = ((data.get('autocase') or {}).get('models') or {}).get(ref)
+    return _params_of(entry)
+
+
+def set_model_params(ref, reasoning=_UNSET, thinking=_UNSET, max_output=_UNSET):
+    """保存生成参数。None / 空串表示「回到端点默认」，会把键删掉。
+
+    只动 autocase.models[ref] 的这三个键，别的（temperature / maxTokens / vision）
+    原样保留——那是别的调用链路在用的。
+    """
+    ref = (ref or '').strip()
+    if '/' not in ref:
+        raise ModelConfigError('模型引用应形如「服务/模型」')
+    if reasoning is not _UNSET and reasoning not in (None, ''):
+        reasoning = str(reasoning).strip().lower()
+        if not reasoning or len(reasoning) > _REASONING_MAX_LEN or ' ' in reasoning:
+            raise ModelConfigError('思考强度只能是端点给出的档位名')
+    if thinking is not _UNSET and thinking is not None and not isinstance(thinking, bool):
+        raise ModelConfigError('深度思考只能是开或关')
+    if max_output is not _UNSET and max_output not in (None, ''):
+        try:
+            max_output = int(max_output)
+        except (TypeError, ValueError):
+            raise ModelConfigError('最大输出必须是整数') from None
+        if max_output <= 0 or max_output > 2_000_000:
+            raise ModelConfigError('最大输出要在 1 ~ 2,000,000 之间')
+    else:
+        max_output = None
+
+    with _LOCK:
+        data = load_local()
+        entry = data.setdefault('autocase', {}).setdefault('models', {}).setdefault(ref, {})
+        if reasoning is not _UNSET:
+            if reasoning:
+                entry['reasoning'] = str(reasoning).strip().lower()
+            else:
+                entry.pop('reasoning', None)
+        if thinking is not _UNSET:
+            if thinking is None:
+                entry.pop('thinking', None)
+            else:
+                entry['thinking'] = bool(thinking)
+        if max_output is not _UNSET:
+            if max_output:
+                entry['maxOutput'] = max_output
+            else:
+                entry.pop('maxOutput', None)
+        if not entry:
+            # 全空就把这条记录删掉，别在配置里留一个空对象
+            (data.get('autocase', {}).get('models') or {}).pop(ref, None)
+        save_local(data)
+    return model_params(ref)
+
+
+# ---------------------------------------------------------------- 模型能力
+
+_CAPS_TTL = 300          # 端点目录缓存 5 分钟：档位不会一天变十次，但换模型要能看见
+_CAPS_TIMEOUT = 8
+_caps_cache = {}
+
+
+def _parse_capabilities(item):
+    """从 `/models` 的一条记录里取「能配什么」。
+
+    只有方舟这类网关会返回这些字段；OpenAI 兼容中转通常只有 id，此时返回的
+    effort / thinking 都是 None，前端据此把思考那两组收起来，而不是瞎猜。
+    """
+    features = item.get('features') or {}
+    thinking = features.get('thinking') or {}
+    effort = item.get('effort') or {}
+    limits = item.get('token_limits') or {}
+    modalities = item.get('modalities') or {}
+    return {
+        'effort': {
+            'levels': [str(v) for v in (effort.get('supported_levels') or [])],
+            'default': str(effort.get('default_level') or '') or None,
+        } if effort else None,
+        'thinking': {'types': [str(v) for v in (thinking.get('types') or [])]} if thinking else None,
+        'limits': {
+            'context': limits.get('context_window') or item.get('context_window'),
+            'output': limits.get('max_output_token_length') or item.get('max_output_tokens'),
+        },
+        'modalities': {
+            'input': list((modalities.get('input_modalities') or [])),
+            'output': list((modalities.get('output_modalities') or [])),
+        },
+        'tools': bool((features.get('tools') or {}).get('function_calling')),
+    }
+
+
+def model_capabilities(ref):
+    """问端点这个模型支持哪些参数。
+
+    拿不到不是错误：返回 available=False + reason，前端只显示「端点未声明」，
+    参数就按默认走。只有 key / baseURL 缺失这种才是配置问题。
+    """
+    ref = (ref or '').strip()
+    provider_id, _, model_id = ref.partition('/')
+    if not provider_id or not model_id:
+        raise ModelConfigError('模型引用应形如「服务/模型」')
+    raw = _raw_provider(provider_id)
+    options = raw.get('options') or {}
+    base = str(options.get('baseURL') or '').rstrip('/')
+    key = str(options.get('apiKey') or '')
+    if not base:
+        return {'available': False, 'reason': '这个服务没有配置 Base URL', 'capabilities': None}
+    cache_key = (base, model_id)
+    now = time.time()
+    cached = _caps_cache.get(cache_key)
+    if cached and now - cached[0] < _CAPS_TTL:
+        return cached[1]
+
+    url = base if base.endswith('/models') else base + '/models'
+    try:
+        resp = requests.get(url, headers={'Authorization': 'Bearer %s' % key,
+                                          'Accept': 'application/json'},
+                            timeout=_CAPS_TIMEOUT)
+    except requests.RequestException as exc:
+        return {'available': False, 'reason': '连不上端点：%s' % str(exc)[:120],
+                'capabilities': None}
+    if resp.status_code != 200:
+        return {'available': False, 'reason': '端点没有返回模型目录（%s）' % resp.status_code,
+                'capabilities': None}
+    try:
+        data = resp.json()
+    except ValueError:
+        return {'available': False, 'reason': '端点返回的不是 JSON', 'capabilities': None}
+    items = data.get('data') if isinstance(data, dict) else data
+    item = None
+    for row in items or []:
+        if isinstance(row, dict) and str(row.get('id') or '') == model_id:
+            item = row
+            break
+    if item is None:
+        return {'available': False, 'reason': '端点目录里没有这个模型，参数按默认走',
+                'capabilities': None}
+    result = {'available': True, 'reason': '', 'capabilities': _parse_capabilities(item)}
+    _caps_cache[cache_key] = (now, result)
+    return result
+
+
 # ---------------------------------------------------------------- 视图
 
 def _vision_flag(model, extra):
@@ -1140,6 +1314,44 @@ def _sync_modalities(providers, local):
         model['modalities'] = modalities
 
 
+def _sync_generation_params(providers, local):
+    """把生成参数写进 opencode 的模型条目。
+
+    写的是 `options.reasoningEffort` 和 `limit.output`，不是模型级的顶层键：
+    opencode 的配置 schema 会把模型条目的未知顶层键丢掉（实测 `reasoningEffort`
+    写在模型级会被吃），`options` 是自由字段，会原样交给 provider。
+
+    深度思考关 = `reasoning_effort: none`。没有这个档位的模型，前端不会显示开关，
+    所以这里不用再兜底。
+    """
+    meta = (local.get('autocase') or {}).get('models') or {}
+    for ref, entry in meta.items():
+        if not isinstance(entry, dict):
+            continue
+        reasoning = str(entry.get('reasoning') or '').strip()
+        thinking = entry.get('thinking')
+        max_output = entry.get('maxOutput')
+        if not reasoning and thinking is None and not max_output:
+            continue
+        provider_id, _, model_id = str(ref).partition('/')
+        model = ((providers.get(provider_id) or {}).get('models') or {}).get(model_id)
+        if not isinstance(model, dict):
+            continue
+        level = 'none' if thinking is False else (reasoning or None)
+        if level:
+            options = dict(model.get('options') or {})
+            options['reasoningEffort'] = level
+            model['options'] = options
+        if max_output:
+            try:
+                limit = dict(model.get('limit') or {})
+                limit['output'] = int(max_output)
+                model['limit'] = limit
+            except (TypeError, ValueError):
+                pass
+
+
+
 def runtime_config():
     """把 opencode.json 和本地模型配置合成一份，给 OPENCODE_CONFIG 用。
 
@@ -1158,6 +1370,7 @@ def runtime_config():
         merged['provider'] = _deep_merge(base.get('provider') or {},
                                          local.get('provider') or {})
         _sync_modalities(merged['provider'], local)
+        _sync_generation_params(merged['provider'], local)
         if local.get('model'):
             merged['model'] = local['model']
         if local.get('disabled_providers'):
