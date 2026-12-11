@@ -24,15 +24,15 @@ MAX_STEPS = 14
 # 一次 20～60 秒（带截图更慢），HTTP 请求扛不住，所以异步 + 轮询。
 ASK_TIMEOUT = 180
 
-# 面板只露三行，超出的部分靠代码裁，不指望模型自觉。
-# 实测：提示词写「reason 不超过 40 字」，模型给了一整段 200 字的推理过程。
-LIMIT_DETAIL = 40          # 报错在说什么
-LIMIT_REASON = 60          # 为什么失败
+# 面板按四段显示：报错翻译（一句）、位置（服务端算）、原因（一段）、改法（方向）。
+# 长度靠代码裁，不指望模型自觉：实测提示词写「不超过 40 字」，模型仍会给 200 字。
+LIMIT_ERROR_MEANING = 120  # 报错翻成人话
+LIMIT_CAUSE = 420          # 为什么报这个错（一段话，允许展开因果链）
 LIMIT_EVIDENCE = 3         # 依据最多几条
 LIMIT_EVIDENCE_CHAR = 50   # 每条依据多少字
 LIMIT_FIXES = 2            # 建议最多几条
 LIMIT_LABEL = 24           # 建议标题（一个动作）
-LIMIT_ADVICE = 40          # 一句话说明
+LIMIT_ADVICE = 60          # 方向说明
 
 # 前置/后置不占步骤号（它们不在用例正文里），失败时 current 是 0。
 # 喂给模型的名字要写成人话，别让它拿着「第 0 步」猜。
@@ -45,21 +45,22 @@ STAGE_NAME = {
 
 SYSTEM_PROMPT = (
     '你是自动化测试排障专家。根据一次 Robot Framework + SeleniumLibrary 调试执行的失败现场，\n'
-    '判断这一步为什么失败、怎么改。\n'
+    '按固定顺序回答四件事：这个报错是什么意思、错在哪一行、为什么错、怎么改。\n'
     '\n'
     '材料：框架与环境、用例与文件、失败步骤与耗时、失败关键字链、错误原文、\n'
     '出错行上下文、该关键字的全文、最近几步及其状态；可能附一张失败截图。\n'
+    '`keyword_file` 出现时，出错行和关键字全文都来自那个文件（资源文件），不是用例文件。\n'
+    '「错在哪一行」由界面直接用材料里的 `keyword_file` / `line` 显示，你不要重复完整路径。\n'
     '\n'
-    '读者是写这条用例的测试工程师，界面就在失败现场旁边。他只想快速知道三件事：\n'
-    '**这个报错是什么意思、为什么失败、怎么改。** 多写一个字都是噪音。\n'
+    '读者是写这条用例的测试工程师，界面就在失败现场旁边。多写一个字都是噪音。\n'
     '\n'
     '硬规则：\n'
     '1. 有截图就先看截图。画面能看到的（遮住按钮的弹窗/菜单/遮罩、加载中、空白页、\n'
     '   弹窗没关、跳到别的页）以画面为准，别只凭报错猜。画面里没有异常再按报错判断。\n'
     '2. 全用大白话。不要出现 actionability、隐式等待、DOM 残留、句柄、重渲染这类术语；\n'
     '   非用不可时用一句人话带过（「元素找到了，但当时不能输入」）。\n'
-    '3. 不解释框架原理，不列举「可能的原因」，不写「建议进一步排查」，不复述报错原文，\n'
-    '   不抄脚本代码行——报错和代码在界面上已经显示着，重复一遍等于让用户读两遍。\n'
+    '3. 不解释框架原理，不列举「可能的原因」，不写「建议进一步排查」。报错原文和代码行\n'
+    '   界面上已经显示着，不要整段复述；需要指认时只引用几个词。\n'
     '4. 先看报错类型再下结论，这几类的修法完全不同：\n'
     '   · `... not found`：定位没匹配到（可能匹配错了元素，也可能元素根本不在当前页）。\n'
     '   · `stale element reference`：元素找到过，但用之前被页面换掉了（点了页签、刷新了列表）。\n'
@@ -67,20 +68,26 @@ SYSTEM_PROMPT = (
     '   · `is not currently interactable` / `not user-editable`：元素在，但当时不能输入。\n'
     '   · `Timeout` / `timed out`：等的东西一直没出现，先查前置条件（上一步没成功、页面没跳转）。\n'
     '5. 只依据材料。材料里没有页面 DOM 时，不要编造 XPath/CSS；判定为定位失效就写\n'
-    '   「重新录制这一步的定位」，after 留空。\n'
-    '6. `before` 必须原样引用材料里的那一行（保留缩进）；`after` 给不出就留空字符串。\n'
-    '7. 只输出 JSON，不要输出 JSON 以外的任何内容。\n'
+    '   「重新录制这一步的定位」。\n'
+    '6. 只输出 JSON，不要输出 JSON 以外的任何内容。\n'
     '\n'
-    '字段（长度是硬上限，超了就砍到能表达意思为止）：\n'
+    '字段（按这个顺序理解，长度是硬上限）：\n'
+    '  error_meaning: 第 1 段「报错翻译」。把 error 原文翻成一句人话，不超过 80 字。\n'
+    '    要说清「哪个元素/什么操作、在什么条件下、没成功」，不要只写「元素未找到」。\n'
+    '  cause: 第 3 段「为什么报这个错」。一段话，120~260 字，必须把报错和给出的代码对上：\n'
+    '    这一步的代码要做什么 → 实际发生了什么（结合耗时、关键字链、截图）→\n'
+    '    为什么会对不上（定位写错 / 页面还没到 / 元素被遮住 / 上一步没生效 / 数据不对）→\n'
+    '    哪条材料能支持这个判断。可以点出关键代码片段（几个词），但不要整段照抄；\n'
+    '    材料不足时直接说「从现有材料只能确定到这里」，不要编。\n'
+    '  fixes: 第 4 段「推荐的改法」。1~2 条，按「最可能先试」排序，每项 {label, advice}：\n'
+    '    label 是一个动作（不超过 16 字，动词开头，例如「重新录制这一步的定位」\n'
+    '    「点击前先关掉提示弹窗」「修正登录前置步骤」）；\n'
+    '    advice 一句话说清这个动作解决什么（不超过 50 字）。\n'
+    '    只给方向，不要写 XPath/CSS 补丁，不要给 before/after 代码。\n'
     '  category: 定位失效 / 元素状态 / 等待时序 / 环境不可达 / 前置条件缺失 / 断言过期 / 脚本实现错误 / 测试数据问题 / 其它\n'
     '  verdict: script（要改脚本）/ env（环境或站点）/ data（测试数据）/ unknown\n'
-    '  detail: 「这个报错在说什么」，一句人话，不超过 30 字。例如「元素找到了，但当时不能输入」。\n'
-    '  reason: 「为什么会这样」，一句人话，不超过 40 字，指到具体元素或步骤。\n'
     '  evidence: 最多 3 条、每条不超过 40 字。只写界面上看不到、但材料里能验证的事实\n'
     '    （例如「这一步只花了 518ms，等待没有真正执行」「上一步刚点过保存」）。禁止抄报错原文和代码行。\n'
-    '  fixes: 最多 2 条，每项 {label, where, before, after, advice}。\n'
-    '    label 是要做的动作（不超过 20 字，动词开头）；advice 一句话说明（不超过 30 字）；\n'
-    '    能给出可粘贴的脚本改动才填 before/after，否则留空。\n'
     '  confidence: high / medium / low\n'
 )
 
@@ -125,11 +132,14 @@ def start(app, run_id, model=None):
         'category': '',
         'verdict': 'unknown',
         'confidence': '',
-        'reason': '',
-        'detail': '',
+        'error_meaning': '',
+        'cause': '',
         'evidence': [],
         'fixes': [],
         'line': state.get('frame', {}).get('lineno'),
+        # 第 2 段「错在哪一行」不交给模型：文件、行号、那行代码都是确定信息，
+        # 让模型复述一遍只会多一个出错的机会。
+        'location': _location(state),
     }
     _write(folder, data)
 
@@ -172,6 +182,7 @@ def _work(app, run_id, model):
             packet = _packet(folder, state)
             reply, vision = _ask(packet, model, shots)
             item = _normalize(reply, state.get('error') or '')
+            item['location'] = _location(state)
     except Exception as exc:  # noqa: BLE001 - 线程里的异常必须落盘，否则界面永远转圈
         data = _read(folder / 'analysis.json') or {}
         data.update({'status': 'failed',
@@ -230,7 +241,11 @@ def _packet(folder, state):
     lineno = _int(frame.get('lineno'))
     file = state.get('file') or ''
     workspace = state.get('workspace') or ''
-    source = _read_script(workspace, file)
+    # 出错行常常不在用例文件里：人工写的用例，关键字定义在页面对象层的 .resource。
+    # 拿用例文件的第 N 行去喂模型，模型看到的是完全无关的一段代码，结论必然是错的。
+    frame_file = str(frame.get('file') or '')
+    source_file = frame_file if (frame_file and frame_file != file) else file
+    source = _read_script(workspace, source_file)
     lines = source.splitlines() if source else []
 
     current = state.get('current')
@@ -260,6 +275,9 @@ def _packet(folder, state):
                                 if part not in ('Capture Page Screenshot',)),
         'error': error[:1500],
     }
+    if source_file and source_file != file:
+        # 说清楚「下面这段代码来自哪个文件」：和 file（用例文件）不是一份东西。
+        packet['keyword_file'] = source_file
 
     if lines and lineno:
         packet['line'] = {'no': lineno,
@@ -275,6 +293,64 @@ def _packet(folder, state):
     if not error and 'line' not in packet:
         raise AnalyzeError('这次失败没有留下错误信息，无从分析')
     return packet
+
+
+def _location(state):
+    """第 2 段「错在哪一行」：目录、文件、行号、那一行原文，全部由服务端算好。
+
+    优先用 listener 上报的 frame——它指向真正出错的那一行，常在资源文件里。
+    frame 为空（顶层直接调库关键字，或套件前置本身就是库关键字）时退回用例文件的步骤行。
+    两者都没有就返回 None，界面显示「行号未定位」，不编一个看起来精确的行号。
+    """
+    frame = state.get('frame') or {}
+    workspace = state.get('workspace') or ''
+    case_file = str(state.get('file') or '')
+    file = str(frame.get('file') or '')
+    line = _int(frame.get('lineno'))
+    kw_start = _int(frame.get('kw_start'))
+    kw_end = _int(frame.get('kw_end'))
+
+    step = _step_of(state)
+    case_line = _int(step.get('lineno')) if step else 0
+    if not file:
+        file = case_file
+        line = case_line
+        kw_start = kw_end = 0
+    if not file:
+        return None
+
+    dir_name, _, name = file.rpartition('/')
+    text = ''
+    if line:
+        rows = _read_script(workspace, file).splitlines()
+        if 0 < line <= len(rows):
+            text = rows[line - 1].strip()
+    return {
+        'file': file,
+        'dir': dir_name,
+        'name': name or file,
+        'line': line or None,
+        'text': text,
+        'keyword': str(frame.get('kw') or ''),
+        'kw_start': kw_start or None,
+        'kw_end': kw_end or None,
+        'in_case': bool(case_file and file == case_file),
+        # 出错行在资源文件里时，用例正文里是哪一行在调它——用户改脚本要先找到调用处。
+        # 同一个文件时不重复：那一行本身就是调用处。
+        'case_file': case_file if case_file and case_file != file else '',
+        'case_line': (case_line or None) if case_file and case_file != file else None,
+    }
+
+
+def _step_of(state):
+    """当前步骤在 state.steps 里的那一条。前置/后置失败时 current 是 0，返回空。"""
+    no = _int(state.get('current'))
+    if not no:
+        return {}
+    for item in state.get('steps') or []:
+        if _int(item.get('no')) == no:
+            return item
+    return {}
 
 
 def _step_name(steps, no):
@@ -390,10 +466,18 @@ def _normalize(reply, error=''):
     """
     from app.services.recording import diagnose
 
+    # diagnose._normalize 只保留它认识的字段，error_meaning / cause 会被滤掉，
+    # 所以新字段要从原始回复里取。
+    raw = reply if isinstance(reply, dict) else {}
     item = diagnose._normalize(reply)  # noqa: SLF001 - 同一套 JSON 契约
 
-    item['detail'] = _clip(item.get('detail'), LIMIT_DETAIL)
-    item['reason'] = _clip(item.get('reason'), LIMIT_REASON)
+    # 模型偶尔还按旧提示词返回 detail/reason，兼容一下：新字段缺了就取旧字段。
+    item['error_meaning'] = _clip(
+        raw.get('error_meaning') or item.get('detail'), LIMIT_ERROR_MEANING)
+    item['cause'] = _clip(raw.get('cause') or item.get('reason'), LIMIT_CAUSE)
+    # 旧字段也填上：已经落盘的老记录、以及还在读 detail/reason 的旧页面不用改。
+    item['detail'] = item['error_meaning']
+    item['reason'] = item['cause']
     item['evidence'] = [
         text for text in (_clip(line, LIMIT_EVIDENCE_CHAR)
                           for line in (item.get('evidence') or []))

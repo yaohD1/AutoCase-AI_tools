@@ -38,11 +38,24 @@ MAX_WAIT_SECONDS = 3600
 
 
 def _atomic_write(path, data):
-    """先写临时文件再 replace。父进程每 300ms 读一次，读到半截 JSON 会直接抛异常。"""
+    """先写临时文件再 replace。父进程每 300ms 读一次，读到半截 JSON 会直接抛异常。
+
+    **replace 必须重试**：Windows 上目标文件正被读取时，`os.replace` 会抛
+    PermissionError（实测：两个读者并发读 + 3000 次替换，失败 2124 次）。父进程
+    正好在读 state.json 的那几微秒撞上写入，整次状态更新就被丢掉——丢的要是
+    `failed`，界面会永远停在 running，测试也永远等不到失败态。
+    """
     tmp = path + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as fh:
         json.dump(data, fh, ensure_ascii=False)
-    os.replace(tmp, path)
+    for attempt in range(8):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.004 * (attempt + 1))
+        except OSError:
+            return
 
 
 def _norm(name):
@@ -216,7 +229,9 @@ class RfDebugListener:
         # 每一层都入栈（包括 FOR / IF），靠 type 判断要不要更新界面：
         # 栈必须和 depth 严格对应，否则退回父层时找不到自己的位置。
         frame = {'name': name, 'type': kind, 'body': None, 'cursor': 0, 'line': None}
-        if kind == 'Keyword':
+        # 前置/后置也是用户关键字（`打开浏览器及登录北京网管页面` 就是），正文一样要查：
+        # 登录挂了是最常见的失败，这时更需要看到它跑到资源文件的哪一行。
+        if kind in ('Keyword', 'Setup', 'Teardown'):
             frame['body'] = self.keywords.get(_norm(name))
         self.stack.append(frame)
 
@@ -224,7 +239,9 @@ class RfDebugListener:
         # 但要记下「现在跑的是前置」，否则它失败时没有任何地方能承接这条信息。
         if self.depth == 1 and kind in ('Setup', 'Teardown'):
             self.stage = ('test_' if self.in_test else 'suite_') + kind.lower()
-            self._save(stage=self.stage)
+            # 前置的正文常在资源文件里（`打开浏览器及登录北京网管页面`）。这里就把
+            # frame 挂上：停在「等前置跑完」的那一刻，下半栏也能看到它现在跑到哪一行。
+            self._save(stage=self.stage, frame=self._frame_of(frame, self_owner=True))
             return
 
         # 只有顶层的关键字才算「一步」。FOR / IF 这类结构不是关键字，靠 type 排除。
@@ -239,12 +256,16 @@ class RfDebugListener:
         steps = self.state.get('steps') or []
         if 0 <= self.index < len(steps):
             frame['line'] = steps[self.index].get('lineno')
+        # 顶层步骤自己就可能是资源文件里的用户关键字（人工写的用例几乎都这样）。
+        # 先把它的正文挂上，停在「等下一步」时下半栏才不是空的：用户想看的正是
+        # 「这一步要干什么」，而不是等它内部再调一个关键字时才闪一下。
+        frame_now = self._frame_of(frame, self_owner=True)
         # 断点：这一步在执行前要先停一下。把它当成一次「强制暂停」处理——
         # 不能只是把 auto 设成 False 就完事，那样用户点过一次「继续」之后
         # auto 又变 True，下一轮跑到同一个断点（循环里很常见）就悄悄溜过去了。
         if step_no in self._breaks():
             self.auto = False
-            self._save(status='breakpoint', current=step_no, frame=None)
+            self._save(status='breakpoint', current=step_no, frame=frame_now)
         wait_from = time.monotonic()
         if not self._gate():
             return
@@ -256,7 +277,7 @@ class RfDebugListener:
         # 源码被改过或脚本里有循环，行号高亮会漂——这种情况必须让用户看见，
         # 而不是给一个看起来精确、实际错位的行号。
         self._mark(status='running', actual=name)
-        self._save(status='running', current=self.index + 1, error=None, frame=None)
+        self._save(status='running', current=step_no, error=None, frame=frame_now)
 
     def _owner_line(self):
         """栈里最近的、有确定行号的一层。全都没有就返回 None。"""
@@ -315,28 +336,35 @@ class RfDebugListener:
         parent['cursor'] = found + 1
         frame['line'] = calls[found]['lineno']
 
-    def _frame_of(self, frame):
+    def _frame_of(self, frame, self_owner=False):
         """把「当前在哪个关键字体里」压成前端要的一小块。
 
         `owner` 取最近的、有正文的祖先——也就是当前这一行所属的关键字。
         这样嵌一层用户关键字时，下半栏会换成内层关键字的正文；而进到库关键字
         内部时，仍然停在调用它的那一行，不会跳到一个项目里不存在的定义。
+
+        `self_owner` 用于顶层步骤自己就有正文的情况（关键字写在 Resource 里）：
+        这时界面要显示的是「这一步的实现」，`lineno` 必须留空——用例文件那一行
+        的行号拿去高亮资源文件，会指到完全无关的一行。同理 `file` 取正文所在的
+        文件，前端据此去加载源码，而不是拿用例文件去切。
         """
-        owner = None
-        for item in reversed(self.stack[:-1]):
-            if item.get('body'):
-                owner = item
-                break
+        owner = frame if (self_owner and frame.get('body')) else None
+        if owner is None:
+            for item in reversed(self.stack[:-1]):
+                if item.get('body'):
+                    owner = item
+                    break
         if owner is None:
             return None
         body = owner['body']
         return {
             'path': [_short(item['name']) for item in self.stack],
             'name': _short(frame['name']),
-            'lineno': frame.get('line'),
+            'lineno': None if owner is frame else frame.get('line'),
             'kw': body['name'],
             'kw_start': body['lineno'],
             'kw_end': body['end'],
+            'file': body.get('file') or '',
             'depth': len(self.stack),
         }
 

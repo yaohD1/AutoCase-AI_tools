@@ -262,8 +262,8 @@ class ParseRobotKeywordsTest(unittest.TestCase):
         # [Arguments] 是设置项，不是调用；续行也不算。
         self.assertEqual([call['lineno'] for call in item['calls']], [8, 9, 10, 11])
         self.assertEqual(item['calls'][0]['name'], 'Wait Until Element Is Visible')
-        # 显示用的正文要完整，含 [Arguments]。
-        self.assertEqual(item['lines'][0]['lineno'], 7)
+        # 正文所在的文件必须跟着走：跨文件时前端要拿它去加载源码。
+        self.assertEqual(item['file'], 'case.robot')
 
     def test_assignment_cell_stripped(self):
         path = self._write(KEYWORD_CASE)
@@ -280,6 +280,186 @@ class ParseRobotKeywordsTest(unittest.TestCase):
         path = self._write(KEYWORD_CASE)
         defs = rundebug.parse_robot_keywords(path)
         self.assertNotIn('queryterminal', defs)
+
+
+CROSS_CASE = """*** Settings ***
+Resource    ../pages/order.resource
+Resource    ${CURDIR}/local.resource
+
+*** Test Cases ***
+下单
+    提交订单
+"""
+
+ORDER_RESOURCE = """*** Settings ***
+Resource    common.resource
+
+*** Keywords ***
+提交订单
+    [Arguments]    ${id}
+    点击下单
+    Sleep    1
+"""
+
+COMMON_RESOURCE = """*** Keywords ***
+点击下单
+    Click Element    id=submit
+"""
+
+LOCAL_RESOURCE = """*** Keywords ***
+本地关键字
+    Log    本地
+"""
+
+
+class CrossFileKeywordTest(unittest.TestCase):
+    """跨文件关键字索引。
+
+    人工写的用例正文几乎不放在自己文件里：`*** Keywords ***` 是空的，实现全在
+    `Resource` 指向的页面对象层。只解析本文件的话索引为空，调试下半栏永远不出现，
+    用户会以为功能坏了——所以这条链必须展开，并且带上是哪个文件。
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-xkw-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _write(self, rel, text):
+        path = self.dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def test_resource_chain_is_followed(self):
+        self._write('cases/case.robot', CROSS_CASE)
+        self._write('pages/order.resource', ORDER_RESOURCE)
+        self._write('pages/common.resource', COMMON_RESOURCE)
+        self._write('cases/local.resource', LOCAL_RESOURCE)
+
+        defs = rundebug.parse_robot_keywords(self.dir / 'cases/case.robot', root=self.dir)
+
+        self.assertIn('提交订单', defs)
+        self.assertIn('点击下单', defs)
+        self.assertIn('本地关键字', defs, '${CURDIR} 要按当前文件目录展开')
+        body = defs['提交订单']
+        self.assertEqual(body['file'], 'pages/order.resource')
+        self.assertEqual((body['lineno'], body['end']), (5, 8))
+        # 调用行号是各自文件内的行号，不是用例文件里的。
+        self.assertEqual([call['lineno'] for call in body['calls']], [7, 8])
+        self.assertEqual(defs['点击下单']['file'], 'pages/common.resource')
+
+    def test_case_file_keywords_win(self):
+        """用例文件自己定义的同名关键字优先级最高（Robot 先查本 suite）。"""
+        self._write('cases/case.robot', CROSS_CASE + """
+*** Keywords ***
+提交订单
+    Log    本文件覆盖
+""")
+        self._write('pages/order.resource', ORDER_RESOURCE)
+        self._write('pages/common.resource', COMMON_RESOURCE)
+        self._write('cases/local.resource', LOCAL_RESOURCE)
+
+        defs = rundebug.parse_robot_keywords(self.dir / 'cases/case.robot', root=self.dir)
+        self.assertEqual(defs['提交订单']['file'], 'cases/case.robot')
+
+    def test_later_resource_wins(self):
+        """同级资源同名时按「后 import 覆盖」——和 Robot 的搜索顺序一致。"""
+        self._write('cases/case.robot', '*** Settings ***\n'
+                    'Resource    ../pages/a.resource\n\n'
+                    '*** Test Cases ***\n用例\n    Log    1\n')
+        self._write('pages/a.resource', '*** Settings ***\n'
+                    'Resource    b.resource\nResource    c.resource\n')
+        self._write('pages/b.resource', '*** Keywords ***\n同名\n    Log    b\n')
+        self._write('pages/c.resource', '*** Keywords ***\n同名\n    Log    c\n')
+
+        defs = rundebug.parse_robot_keywords(self.dir / 'cases/case.robot', root=self.dir)
+        self.assertEqual(defs['同名']['file'], 'pages/c.resource')
+
+    def test_circular_import_terminates(self):
+        self._write('pages/a.resource', '*** Settings ***\nResource    b.resource\n'
+                    '*** Keywords ***\n甲\n    Log    1\n')
+        self._write('pages/b.resource', '*** Settings ***\nResource    a.resource\n'
+                    '*** Keywords ***\n乙\n    Log    1\n')
+        self._write('cases/case.robot', '*** Settings ***\n'
+                    'Resource    ../pages/a.resource\n\n'
+                    '*** Test Cases ***\n用例\n    Log    1\n')
+
+        defs = rundebug.parse_robot_keywords(self.dir / 'cases/case.robot', root=self.dir)
+        self.assertEqual(sorted(defs), ['乙', '甲'])
+
+    def test_missing_resource_is_skipped(self):
+        """一个坏 import 不该让整次调试起不来：索引少几条，最多是高亮不准。"""
+        self._write('cases/case.robot', '*** Settings ***\n'
+                    'Resource    ../pages/不存在的文件.resource\n\n'
+                    '*** Test Cases ***\n用例\n    Log    1\n')
+        self.assertEqual(
+            rundebug.parse_robot_keywords(self.dir / 'cases/case.robot', root=self.dir), {})
+
+    def test_variable_path_is_not_guessed(self):
+        """路径里有静态求不出的变量时跳过，不猜——猜错了会指向同名的另一个文件。"""
+        self._write('cases/case.robot', '*** Settings ***\n'
+                    'Resource    ${工作区}/页面对象层/x.resource\n\n'
+                    '*** Test Cases ***\n用例\n    Log    1\n')
+        self.assertEqual(
+            rundebug.parse_robot_keywords(self.dir / 'cases/case.robot', root=self.dir), {})
+
+    def test_gbk_resource_is_decoded(self):
+        """老项目的资源文件有 GBK 的：硬按 utf-8 读会把关键字名解成乱码，永远对不上。"""
+        path = self.dir / 'pages' / 'gbk.resource'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes('*** Keywords ***\n中文关键字\n    Log    1\n'.encode('gbk'))
+        self._write('cases/case.robot', '*** Settings ***\n'
+                    'Resource    ../pages/gbk.resource\n\n'
+                    '*** Test Cases ***\n用例\n    Log    1\n')
+
+        defs = rundebug.parse_robot_keywords(self.dir / 'cases/case.robot', root=self.dir)
+        self.assertIn('中文关键字', defs)
+
+
+class AtomicWriteRetryTest(unittest.TestCase):
+    """replace 失败必须重试。
+
+    Windows 上目标文件正被读时 `os.replace` 抛 PermissionError（实测：两个读者 +
+    3000 次替换失败 2124 次）。一次失败就放手的话，`failed` 这条状态会整条丢掉：
+    界面永远停在 running，调试也永远等不到失败态。这里用「前几次必定失败」锁住重试。
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-atomic-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _flaky(self, module, failures):
+        calls = {'n': 0}
+        real = module.os.replace
+
+        def flaky(src, dst):
+            calls['n'] += 1
+            if calls['n'] <= failures:
+                raise PermissionError(13, 'file is being read')
+            return real(src, dst)
+
+        orig = module.os.replace
+        module.os.replace = flaky
+        self.addCleanup(lambda: setattr(module.os, 'replace', orig))
+        return calls
+
+    def test_parent_write_retries(self):
+        path = self.dir / 'state.json'
+        calls = self._flaky(rundebug, 3)
+        rundebug._atomic_write(path, {'status': 'failed'})
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['status'], 'failed')
+        self.assertEqual(calls['n'], 4)
+
+    def test_listener_write_retries(self):
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_atomic', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        path = self.dir / 'state.json'
+        calls = self._flaky(module, 2)
+        module._atomic_write(str(path), {'status': 'failed'})
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['status'], 'failed')
+        self.assertEqual(calls['n'], 3)
 
 
 class ListenerFrameTest(unittest.TestCase):
@@ -314,7 +494,13 @@ class ListenerFrameTest(unittest.TestCase):
             'rf_debug_listener_test', Path(rundebug.__file__).with_name('RfDebugListener.py'))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        self.module = module
         self.listener = module.RfDebugListener()
+
+    def _reload_listener(self):
+        """listener 只在 __init__ 读一次 keywords.json，换索引就得换一个实例。"""
+        self.listener = self.module.RfDebugListener()
+        return self.listener
 
     def _frame(self):
         with open(self.dir / 'state.json', encoding='utf-8') as fh:
@@ -362,6 +548,48 @@ class ListenerFrameTest(unittest.TestCase):
         self.listener.start_keyword('Click Element', {'type': 'Keyword'})
         self.assertEqual(self._frame()['lineno'], 9, '循环体里的调用仍然要对到真实行')
         self.assertEqual(self._frame()['path'][-1], 'Click Element')
+
+    def test_top_step_exposes_its_own_body(self):
+        """停在顶层步骤上时就要能看到这一步的实现，不能等到进了子调用才闪一下。
+
+        人工写的用例正文都在资源文件里，暂停时下半栏空着等于什么都没说。
+        """
+        self.listener.start_keyword('查询终端导入日志', {'type': 'Keyword'})
+        frame = self._frame()
+        self.assertEqual(frame['kw'], '查询终端导入日志')
+        self.assertEqual((frame['kw_start'], frame['kw_end']), (6, 11))
+        self.assertIsNone(frame['lineno'], '还没跑进正文，行号必须留空，不能拿用例文件的行号顶上')
+
+    def test_frame_carries_source_file(self):
+        """正文在资源文件里时，frame 必须带 file：前端拿用例文件去切行号会切到别处。"""
+        (self.dir / 'keywords.json').write_text(json.dumps({
+            '查询终端导入日志': {
+                'name': '查询终端导入日志', 'lineno': 6, 'end': 11,
+                'file': '页面对象层/查询页面操作.resource',
+                'calls': [{'lineno': 8, 'name': 'Click Element'}],
+            },
+        }, ensure_ascii=False), encoding='utf-8')
+        listener = self._reload_listener()
+        listener.start_keyword('查询终端导入日志', {'type': 'Keyword'})
+        listener.start_keyword('Click Element', {'type': 'Keyword'})
+        frame = self._frame()
+        self.assertEqual(frame['file'], '页面对象层/查询页面操作.resource')
+        self.assertEqual(frame['lineno'], 8)
+
+    def test_setup_keyword_body_is_indexed(self):
+        """`Suite Setup` 也要查正文：登录挂掉是最常见的失败，那一步最需要看到行号。"""
+        (self.dir / 'keywords.json').write_text(json.dumps({
+            '打开浏览器及登录北京网管页面': {
+                'name': '打开浏览器及登录北京网管页面', 'lineno': 40, 'end': 52,
+                'file': '登录/公共的前置后置.resource', 'calls': [],
+            },
+        }, ensure_ascii=False), encoding='utf-8')
+        listener = self._reload_listener()
+        listener.start_keyword('打开浏览器及登录北京网管页面', {'type': 'Setup'})
+        frame = self._frame()
+        self.assertEqual(frame['kw'], '打开浏览器及登录北京网管页面')
+        self.assertEqual(frame['file'], '登录/公共的前置后置.resource')
+        self.assertIsNone(frame['lineno'])
 
 
 class ListenerStageTest(unittest.TestCase):
@@ -595,6 +823,10 @@ class LiveStageTest(unittest.TestCase):
     def test_suite_setup_failure_surfaces_instead_of_done(self):
         state = self._wait(lambda item: item['status'] == 'failed')
         self.assertEqual(state['stage'], 'suite_setup')
+        # 真跑一遍才能确认 attrs 里的 type 是 'Setup'、正文在资源文件里也能定位到行：
+        # 这两件事都是 Robot 版本相关的行为，喂假 attrs 是测不出来的。
+        self.assertEqual(state['frame']['file'], 'helpers.resource')
+        self.assertEqual(state['frame']['lineno'], 3)
         self.assertIn('登录', state['error'])
         # 一步都没执行：这正是原来被误判成「已完成」的样子。
         self.assertTrue(all(item['status'] == 'pending' for item in state['steps']))
@@ -864,6 +1096,26 @@ class DebugAnalysisTest(unittest.TestCase):
         self.assertNotIn('line', packet)
         self.assertIn('not found', packet['error'])
 
+    def test_packet_reads_keyword_file(self):
+        """出错行在资源文件里时要读那个文件。
+
+        拿用例文件的第 N 行去喂模型，模型看到的是完全无关的一段代码，
+        结论必然是错的——这比不给代码更糟。
+        """
+        (self.dir / 'pages').mkdir()
+        (self.dir / 'pages' / 'kw.resource').write_text(
+            '*** Keywords ***\n进入页面\n    Click Element    ${按钮}\n', encoding='utf-8')
+        state = self._state(frame={
+            'path': ['进入页面', 'Click Element'], 'lineno': 3,
+            'kw': '进入页面', 'kw_start': 1, 'kw_end': 3,
+            'file': 'pages/kw.resource',
+        })
+        packet = debug_analysis._packet(self.debug_dir, state)
+        self.assertEqual(packet['file'], 'case.robot')
+        self.assertEqual(packet['keyword_file'], 'pages/kw.resource')
+        self.assertIn('Click Element', packet['line']['text'])
+        self.assertIn('进入页面', packet['keyword'])
+
     def test_packet_names_the_stage_when_setup_failed(self):
         """前置失败时 current 是 0：不换成名字，模型会去分析一个不存在的「第 0 步」。"""
         state = self._state(stage='suite_setup', current=0,
@@ -871,6 +1123,64 @@ class DebugAnalysisTest(unittest.TestCase):
         packet = debug_analysis._packet(self.debug_dir, state)
         self.assertIsNone(packet['failed_step']['no'])
         self.assertIn('Suite Setup', packet['failed_step']['name'])
+
+    def test_location_points_to_keyword_file(self):
+        """第 2 段「错在哪一行」：资源文件的目录、文件名、行号、那行代码都要给全。"""
+        (self.dir / 'pages').mkdir()
+        (self.dir / 'pages' / 'kw.resource').write_text(
+            '*** Keywords ***\n进入页面\n    Click Element    ${按钮}\n', encoding='utf-8')
+        state = self._state(frame={
+            'path': ['进入页面', 'Click Element'], 'lineno': 3,
+            'kw': '进入页面', 'kw_start': 1, 'kw_end': 3,
+            'file': 'pages/kw.resource'})
+        loc = debug_analysis._location(state)
+        self.assertEqual(loc['dir'], 'pages')
+        self.assertEqual(loc['name'], 'kw.resource')
+        self.assertEqual(loc['file'], 'pages/kw.resource')
+        self.assertEqual(loc['line'], 3)
+        self.assertEqual(loc['text'], 'Click Element    ${按钮}')
+        self.assertFalse(loc['in_case'])
+        # 用例正文里是第 3 行在调它，用户改脚本要先找到调用处。
+        self.assertEqual(loc['case_line'], 3)
+
+    def test_location_falls_back_to_case_step(self):
+        """顶层直接调库关键字时 listener 给不出 frame，退回用例文件的步骤行。"""
+        loc = debug_analysis._location(self._state(frame=None))
+        self.assertEqual(loc['file'], 'case.robot')
+        self.assertEqual(loc['line'], 3)
+        self.assertTrue(loc['in_case'])
+        self.assertIsNone(loc['case_line'], '同一个文件不用再报一次调用处')
+
+    def test_location_without_line_keeps_keyword_range(self):
+        """只知道关键字定义范围时给范围，不编一个假行号。"""
+        state = self._state(frame={'path': ['进入页面'], 'lineno': None,
+                                   'kw': '进入页面', 'kw_start': 6, 'kw_end': 8,
+                                   'file': 'case.robot'})
+        loc = debug_analysis._location(state)
+        self.assertIsNone(loc['line'])
+        self.assertEqual(loc['kw_start'], 6)
+        self.assertEqual(loc['kw_end'], 8)
+
+    def test_normalize_maps_new_fields_and_keeps_old_ones(self):
+        long_cause = '页面还停在加载中，按钮没有渲染出来，所以定位不到。' * 20
+        item = debug_analysis._normalize({
+            'error_meaning': '登录按钮没找到',
+            'cause': long_cause,
+            'fixes': [{'label': '点击前等页面加载完', 'advice': '避免抢在渲染前点击'}],
+        })
+        self.assertEqual(item['error_meaning'], '登录按钮没找到')
+        self.assertTrue(item['cause'].startswith('页面还停在加载中'))
+        self.assertLessEqual(len(item['cause']), debug_analysis.LIMIT_CAUSE)
+        # 旧字段填同一份内容：老页面和外部脚本还在读 detail/reason。
+        self.assertEqual(item['detail'], item['error_meaning'])
+        self.assertEqual(item['reason'], item['cause'])
+        self.assertEqual(item['fixes'][0]['label'], '点击前等页面加载完')
+
+    def test_normalize_accepts_old_detail_reason_reply(self):
+        """模型偶尔还按旧提示词返回 detail/reason，不能因此变成空白结论。"""
+        item = debug_analysis._normalize({'detail': '元素没出现', 'reason': '上一步没跳转'})
+        self.assertEqual(item['error_meaning'], '元素没出现')
+        self.assertEqual(item['cause'], '上一步没跳转')
 
     def test_refuses_when_not_failed(self):
         self._state(status='running', error=None)
@@ -1012,8 +1322,11 @@ class AnalysisBrevityTest(unittest.TestCase):
 
     def test_long_fields_are_clipped(self):
         item = debug_analysis._normalize(self._reply(), self.ERROR)
-        self.assertLessEqual(len(item['detail']), debug_analysis.LIMIT_DETAIL)
-        self.assertLessEqual(len(item['reason']), debug_analysis.LIMIT_REASON)
+        self.assertLessEqual(len(item['error_meaning']), debug_analysis.LIMIT_ERROR_MEANING)
+        self.assertLessEqual(len(item['cause']), debug_analysis.LIMIT_CAUSE)
+        # 旧字段与新字段同源：老页面、老记录都还能读到内容。
+        self.assertEqual(item['error_meaning'], item['detail'])
+        self.assertEqual(item['cause'], item['reason'])
         self.assertEqual(len(item['evidence']), debug_analysis.LIMIT_EVIDENCE)
         self.assertEqual(len(item['fixes']), debug_analysis.LIMIT_FIXES)
         self.assertLessEqual(len(item['fixes'][0]['label']), debug_analysis.LIMIT_LABEL)

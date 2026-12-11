@@ -12,6 +12,8 @@
 停下来的位置仍只到**顶层步骤**，但用户需要知道「这一步里面跑到哪一行」——比如
 `查询终端导入日志` 卡在某个 `Wait Until` 上。所以 listener 会额外上报当前调用栈，
 父进程把栈里的关键字名映射到 `*** Keywords ***` 的正文行，前端在下半栏跟着高亮。
+关键字定义常在 `Resource` 指向的页面对象层（人工写的用例尤其如此），所以这张索引
+沿 Resource 递归展开，每条正文带上所在文件；前端按文件加载源码、按各自的行号高亮。
 单步和断点仍停在顶层：进入每一行会让「单步」变成几十次点击，成本远高于收益。
 
 为什么不是通用调试器（pdb / debugpy / DAP）：
@@ -23,6 +25,7 @@ import json
 import os
 import re
 import threading
+import time
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
@@ -44,6 +47,14 @@ ASSIGN_RE = re.compile(r'^[$@&]\{[^}]*\}=?$')
 # 混进 calls 会让行号匹配错位。
 KEYWORD_STRUCTURE = {'for', 'end', 'if', 'else', 'else if', 'while', 'try', 'except',
                      'finally', 'return', 'break', 'continue', 'var'}
+
+# `Resource` 只在 `*** Settings ***` 段里成立。路径允许带 `${CURDIR}`/`${EXECDIR}`，
+# 这两个 Robot 自己会展开，静态解析时按同样规则补全，否则跨目录引用全找不到。
+RESOURCE_RE = re.compile(r'^\s*Resource\s{1,}(.+?)\s*$', re.IGNORECASE)
+# 一个用例正常带 20~30 个资源文件（实测这个项目 24 个）。80 已经能兜住「公共关键字
+# 全 import」的极端写法；再多基本是路径写错或循环展开，继续走只会更慢。
+MAX_RESOURCE_FILES = 80
+MAX_RESOURCE_DEPTH = 6
 
 
 class DebugError(Exception):
@@ -117,46 +128,87 @@ def parse_robot_steps(path, test_name=None):
     return steps, matched
 
 
-def parse_robot_keywords(path):
-    """把 `*** Keywords ***` 里每个用户关键字的正文解析出来。
+def parse_robot_keywords(path, root=None):
+    """把 `*** Keywords ***` 里每个用户关键字的正文解析出来——**跨文件**。
 
     为什么需要它：调试一旦停在某个步骤上，用户要看的是「这个关键字跑到第几行」。
     Robot 3.1.2 的 listener 只给名字，行号得自己从源码里数，所以先把每个关键字的
-    正文行和「可执行的调用行」都记下来，listener 进到下一层时按名字对号入座。
+    正文起止行和「可执行的调用行」都记下来，listener 进到下一层时按名字对号入座。
 
-    `lines` 是给界面显示的完整正文（含 `[Arguments]`、续行），`calls` 只放真正会触发
-    listener 事件的调用行。两者分开：前者要完整，后者要干净，混在一起匹配就会错位。
+    **为什么必须跨文件**：人工写的用例基本不在自己文件里写关键字，正文全在
+    `Resource` 指定的页面对象层——只解析本文件的话这张表是空的，调试下半栏永远
+    不出现，用户以为功能坏了。这里沿 `Resource` 递归展开，每个正文带上 `file`
+    （相对 root 的路径），listener 原样透传给前端，前端才知道该加载哪个文件。
 
-    同名关键字以最后一次定义为准（和 Robot 自己的解析结果一致）。
+    优先级沿用 Robot 的搜索顺序：本文件的定义优先于它 import 的资源；同级资源里
+    **后 import 的优先**（DFS 先展开子资源、再合并本文件，后合并的覆盖先合并的）。
+
+    `calls` 只放真正会触发 listener 事件的调用行，行号是**各自文件内**的行号。
     """
-    try:
-        lines = Path(path).read_text(encoding='utf-8', errors='replace').splitlines()
-    except OSError as exc:
-        raise DebugError('读不到源码文件：%s' % exc)
+    path = Path(path)
+    base = Path(root) if root else path.resolve().parent
+    index = {}
+    seen = set()
+    _collect_keywords(path, base, index, seen, 0)
+    return index
 
-    in_keywords = False
-    current = None
+
+def _collect_keywords(path, root, index, seen, depth):
+    """递归一个文件：先展开它 import 的资源，再用自己的定义覆盖。"""
+    try:
+        key = os.path.normcase(str(Path(path).resolve()))
+    except OSError:
+        return
+    if key in seen or depth > MAX_RESOURCE_DEPTH or len(seen) >= MAX_RESOURCE_FILES:
+        return
+    seen.add(key)
+    try:
+        text = _read_source(path)
+    except OSError:
+        # 单个文件读不到不该让整次调试起不来：调用它的那一步最多是高亮不准。
+        return
+    defs, imports = _parse_keyword_file(text)
+    rel = _rel_posix(path, root)
+    for body in defs.values():
+        body['file'] = rel
+    for raw in imports:
+        target = _resource_target(path, raw)
+        if target is not None:
+            _collect_keywords(target, root, index, seen, depth + 1)
+    # 放在子资源之后合并：本文件自己的定义优先级更高。
+    index.update(defs)
+
+
+def _parse_keyword_file(text):
+    """一次扫完：`*** Keywords ***` 的正文 + `*** Settings ***` 里的 Resource 引用。"""
     defs = {}
-    for lineno, raw in enumerate(lines, 1):
+    imports = []
+    section = ''
+    current = None
+    for lineno, raw in enumerate(text.splitlines(), 1):
         head = SECTION_RE.match(raw)
         if head:
-            in_keywords = head.group(1).strip().lower() in ('keywords', 'keyword')
+            section = head.group(1).strip().lower()
             current = None
             continue
-        if not in_keywords:
-            continue
         stripped = raw.strip()
+        if section in ('settings', 'setting'):
+            if stripped and not stripped.startswith('#'):
+                found = RESOURCE_RE.match(raw)
+                if found:
+                    imports.append(found.group(1).strip())
+            continue
+        if section not in ('keywords', 'keyword'):
+            continue
         if not stripped or stripped.startswith('#'):
             continue
         # 关键字名不缩进；缩进的都是正文。用例正文里的空行不影响归属。
         if raw[:1] not in (' ', '\t'):
-            current = {'name': stripped, 'lineno': lineno, 'end': lineno,
-                       'lines': [], 'calls': []}
+            current = {'name': stripped, 'lineno': lineno, 'end': lineno, 'calls': []}
             defs[_norm(stripped)] = current
             continue
         if current is None:
             continue
-        current['lines'].append({'lineno': lineno, 'text': raw.rstrip()})
         current['end'] = lineno
         if stripped.startswith('...'):
             continue
@@ -171,14 +223,71 @@ def parse_robot_keywords(path):
         if _norm(cells[0]) in KEYWORD_STRUCTURE:
             continue
         current['calls'].append({'lineno': lineno, 'name': cells[0]})
-    return defs
+    return defs, imports
+
+
+def _read_source(path):
+    """按 BOM → utf-8 → gbk 依次试。老项目里 `Resource` 有 GBK 的，硬按 utf-8
+
+    读会把关键字名解成乱码，listener 那边按名字就永远对不上。
+    """
+    raw = Path(path).read_bytes()
+    if raw.startswith(b'\xef\xbb\xbf'):
+        return raw.decode('utf-8-sig', errors='replace')
+    for encoding in ('utf-8', 'gbk'):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('utf-8', errors='replace')
+
+
+def _resource_target(importer, raw):
+    """把 `Resource` 那一格解析成真实文件。解不出来就返回 None，不猜。"""
+    text = str(raw or '').strip().strip('"').strip("'")
+    if not text or text.startswith('#'):
+        return None
+    # Robot 自己会展开这两个内置变量；其它变量静态求不出值，跳过比猜错强。
+    text = text.replace('${CURDIR}', str(Path(importer).parent))
+    text = text.replace('${EXECDIR}', os.getcwd())
+    if '${' in text or '%{' in text:
+        return None
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        candidate = Path(importer).parent / candidate
+    try:
+        candidate = candidate.resolve()
+    except OSError:
+        return None
+    return candidate if candidate.is_file() else None
+
+
+def _rel_posix(path, root):
+    try:
+        rel = os.path.relpath(str(path), str(root))
+    except ValueError:          # 跨盘符（Windows 上才有），给绝对路径
+        rel = str(path)
+    return rel.replace('\\', '/')
 
 
 def _atomic_write(path, data):
+    """先写临时文件再 replace，失败要重试。
+
+    Windows 上目标文件正被读取时 `os.replace` 会抛 PermissionError（实测并发读 +
+    3000 次替换失败 2124 次）。listener 每 60ms 读一次 control.json，撞上的话
+    「继续/单步」这一次点击就丢了，用户点了没反应。所以重试几次再放手。
+    """
     tmp = str(path) + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as fh:
         json.dump(data, fh, ensure_ascii=False)
-    os.replace(tmp, str(path))
+    for attempt in range(8):
+        try:
+            os.replace(tmp, str(path))
+            return
+        except PermissionError:
+            time.sleep(0.004 * (attempt + 1))
+        except OSError:
+            return
 
 
 def _latest_shot(folder):
@@ -303,7 +412,9 @@ class DebugRun:
         self.steps, self.matched = parse_robot_steps(source, self.case.get('title'))
         # 关键字体单独落一个文件给 listener 读：塞进 state.json 会让前端每 300ms
         # 轮询都拖着几十行源码，而且 listener 的 _save 每次都要把它整份重写一遍。
-        self.keywords = parse_robot_keywords(source)
+        # 跨文件之后这张表会带上整条 Resource 链（这个项目实测 24 个文件 / 400 个
+        # 关键字），所以只存行号和调用行，正文由前端按 file 去源码接口拿。
+        self.keywords = parse_robot_keywords(source, root=self.workspace)
         _atomic_write(self.dir / 'keywords.json', self.keywords)
         self.mode = 'run' if mode == 'run' else 'pause'
         _atomic_write(self.dir / 'state.json', {
@@ -355,12 +466,17 @@ class DebugRun:
 
     def _read_state(self):
         path = self.dir / 'state.json'
-        try:
-            with open(path, encoding='utf-8') as fh:
-                return json.load(fh)
-        except (OSError, ValueError):
-            return {'status': 'starting', 'index': 0, 'total': len(self.steps),
-                    'steps': self.steps, 'error': None}
+        # 读也可能撞上 listener 正在替换文件（同样是 Windows 的共享冲突）。
+        # 重试两次再退到占位状态：一次读不到就把界面打回 starting 太像「刚启动」。
+        for attempt in range(3):
+            try:
+                with open(path, encoding='utf-8') as fh:
+                    return json.load(fh)
+            except (OSError, ValueError):
+                if attempt < 2:
+                    time.sleep(0.01)
+        return {'status': 'starting', 'index': 0, 'total': len(self.steps),
+                'steps': self.steps, 'error': None}
 
     def state(self):
         """给前端的一份快照。行号对不上的步骤会标出来，不假装精确。"""
@@ -391,7 +507,7 @@ class DebugRun:
             'browser': raw.get('browser'),
             'breaks': sorted(self.breaks),
             # 关键字体内部的执行位置。null = 当前停在顶层步骤边界，没有更深的行。
-            # 结构见 RfDebugListener._frame_of：path / lineno / kw / kw_start / kw_end。
+            # 结构见 RfDebugListener._frame_of：path / lineno / kw / kw_start / kw_end / file。
             'frame': raw.get('frame'),
             # 失败画面。老的分析结果里没有 shot 字段，靠这一项兜底：
             # 用户重新分析之前也能在面板上看到当时页面长什么样。

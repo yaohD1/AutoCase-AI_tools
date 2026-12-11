@@ -87,25 +87,39 @@
         {{ analysis.error || '分析失败，稍后再试一次' }}
       </div>
       <div v-else class="rd-ai-body">
-        <!-- 只回答三件事：报错什么意思、为什么失败、怎么改。
-             依据和代码 diff 收在下面那一行按钮后面——报错原文和脚本行在界面上已经
-             显示着，重复摆出来只会让人多读一遍。 -->
-        <p v-if="analysis.detail" class="rd-ai-line">
+        <!-- 固定四段，顺序就是排查顺序：报错翻译 → 出错位置 → 原因分析 → 推荐改法。
+             「位置」不来自模型：文件、行号、那一行代码由服务端从现场算出，
+             模型只负责把报错翻成人话、解释为什么、给方向。 -->
+        <p v-if="errorMeaning" class="rd-ai-line">
           <span class="rd-ai-k">报错</span>
-          <span class="rd-ai-mean">{{ analysis.detail }}</span>
+          <span class="rd-ai-mean">{{ errorMeaning }}</span>
         </p>
+        <div v-if="loc" class="rd-ai-line">
+          <span class="rd-ai-k">位置</span>
+          <span class="rd-ai-loc">
+            <span class="rd-ai-file" :title="loc.file">
+              <span v-if="loc.dir" class="rd-ai-dir">{{ loc.dir }}/</span><b class="rd-ai-name">{{ loc.name }}</b>
+              <span class="rd-ai-ln">{{ locLine }}</span>
+              <span v-if="locCall" class="rd-ai-ln is-muted">{{ locCall }}</span>
+            </span>
+            <code v-if="loc.text" class="rd-ai-src">{{ loc.text }}</code>
+          </span>
+        </div>
         <p class="rd-ai-line">
           <span class="rd-ai-k">原因</span>
-          <span class="rd-ai-reason">{{ analysis.reason || '（模型没有给出结论）' }}</span>
+          <span class="rd-ai-reason">{{ causeText || '（模型没有给出结论）' }}</span>
         </p>
 
-        <div v-if="analysis.fixes && analysis.fixes.length" class="rd-ai-fixes">
-          <div v-for="(fix, i) in analysis.fixes" :key="i" class="rd-ai-fix-row">
-            <span class="rd-ai-num">{{ FIX_NUM[i] || i + 1 }}</span>
-            <span class="rd-ai-fix-text">
-              {{ fix.label }}
-              <span v-if="fix.advice" class="rd-ai-sep">·</span>{{ fix.advice }}
-            </span>
+        <div v-if="analysis.fixes && analysis.fixes.length" class="rd-ai-line">
+          <span class="rd-ai-k">改法</span>
+          <div class="rd-ai-fixes">
+            <div v-for="(fix, i) in analysis.fixes" :key="i" class="rd-ai-fix-row">
+              <span class="rd-ai-num">{{ FIX_NUM[i] || i + 1 }}</span>
+              <span class="rd-ai-fix-text">
+                {{ fix.label }}
+                <span v-if="fix.advice" class="rd-ai-sep">·</span>{{ fix.advice }}
+              </span>
+            </div>
           </div>
         </div>
 
@@ -249,14 +263,19 @@
 
         <!-- 当前关键字：上半栏是用例正文，位置不动；这里单独显示「正在执行的关键字体」。
              上下分栏而不是整份源码来回滚，是因为关键字定义通常在文件后半段，
-             跳过去再跳回来会让人丢掉「现在在流程的哪一步」。 -->
-        <section v-if="frameLines.length" class="rd-kw">
+             跳过去再跳回来会让人丢掉「现在在流程的哪一步」。
+             人工写的用例正文常在 Resource 里，所以这里要按 frame.file 单独加载：
+             拿用例文件去切资源文件的行号，会切出一段完全无关的代码。 -->
+        <section v-if="frame" class="rd-kw">
           <div class="rd-kw-head">
             <span class="rd-kw-badge">关键字内</span>
+            <span class="rd-kw-file" :title="frameFile || '用例文件'">{{ frameFileName }}</span>
             <span class="rd-kw-path" :title="framePath">{{ framePath }}</span>
             <span class="rd-kw-pos">{{ frame && frame.lineno ? `第 ${frame.lineno} 行` : '行号未定位' }}</span>
           </div>
           <div ref="kwEl" class="rd-kw-body">
+            <div v-if="frameLoading" class="rd-kw-tip">正在读 {{ frameFileName }}…</div>
+            <div v-else-if="frameError" class="rd-kw-tip is-err">{{ frameError }}</div>
             <div v-for="line in frameLines" :key="line.no"
                  :class="['rd-line', { current: frame && frame.lineno === line.no }]"
                  :data-kw-line="line.no">
@@ -342,6 +361,28 @@ const analysisOpen = ref(true)
 const aiDetailOpen = ref(false)
 const CONF_TEXT = { high: '高', medium: '中', low: '低' }
 const confidenceText = computed(() => CONF_TEXT[analysis.value?.confidence] || '')
+// 四段按固定顺序展示：报错翻译、出错位置、原因分析、推荐改法。
+// 老记录只有 detail/reason，取不到新字段时退回旧字段，历史分析不会变成一片空白。
+const errorMeaning = computed(() => (analysis.value?.error_meaning || analysis.value?.detail || '').trim())
+const causeText = computed(() => (analysis.value?.cause || analysis.value?.reason || '').trim())
+const loc = computed(() => analysis.value?.location || null)
+const locLine = computed(() => {
+  const item = loc.value
+  if (!item) return ''
+  if (item.line) return `第 ${item.line} 行`
+  if (item.kw_start) {
+    return item.kw_end && item.kw_end !== item.kw_start
+      ? `关键字第 ${item.kw_start}~${item.kw_end} 行`
+      : `第 ${item.kw_start} 行`
+  }
+  return '行号未定位'
+})
+// 出错行在资源文件里时，再补一句「用例第几行在调它」——改脚本要先找到调用处。
+const locCall = computed(() => {
+  const item = loc.value
+  if (!item || item.in_case || !item.case_line) return ''
+  return `用例第 ${item.case_line} 行调用`
+})
 // 后端在跑分析时按钮也要转：POST 立刻返回（202），只靠 analyzing 会一秒就停，
 // 看起来像点了个寂寞。
 const analysisRunning = computed(() => analysis.value?.status === 'running')
@@ -429,16 +470,64 @@ const currentStep = computed(() => {
   return (state.value.steps || []).find(item => item.no === no) || null
 })
 
-// 关键字体内部的执行位置。后端给的是「哪一行 + 这个关键字在源码里的起止行」，
-// 正文直接从这个已经加载好的 codeLines 里切，不用再发一份源码上来。
+// 关键字体内部的执行位置。后端给的是「哪一行 + 这个关键字在哪个文件的第几行到第几行」。
+// 人工写的用例关键字普遍定义在页面对象层的 .resource 里，所以正文不能只从
+// codeLines（用例文件）里切——文件不对，行号就指到别处去了。
 const frame = computed(() => state.value.frame || null)
 const framePath = computed(() => (frame.value?.path || []).join(' › '))
+// 按文件缓存资源文件正文：一次调试里同一个文件会被反复进入，每次重拉纯属浪费。
+const frameCode = ref({})
+const frameFile = computed(() => (frame.value?.file || state.value.file || ''))
+const frameFileName = computed(() => {
+  if (!frame.value) return ''
+  const file = frame.value.file || ''
+  if (!file || file === state.value.file) return baseName(state.value.file) || '用例文件'
+  return baseName(file)
+})
+const frameEntry = computed(() => {
+  const file = frameFile.value
+  // 用例文件已经在 codeLines 里，不用再拉一次。
+  if (!file || file === state.value.file) return null
+  return frameCode.value[file] || null
+})
+const frameLoading = computed(() => !!frameEntry.value?.loading)
+const frameError = computed(() => frameEntry.value?.error || '')
 const frameLines = computed(() => {
   const info = frame.value
   if (!info || !info.kw_start) return []
+  const file = info.file || ''
+  const lines = (!file || file === state.value.file)
+    ? codeLines.value
+    : (frameCode.value[file]?.lines || [])
   // kw_end 是闭区间的行号，slice 的结束下标正好等于它。
-  return codeLines.value.slice(info.kw_start - 1, info.kw_end)
+  return lines.slice(info.kw_start - 1, info.kw_end)
 })
+
+function baseName(path) {
+  return String(path || '').split(/[\\/]/).pop()
+}
+
+async function loadFrameCode(file) {
+  if (!file || file === state.value.file) return
+  const loaded = frameCode.value[file]
+  // 失败过的允许重试：文件可能刚被保存过，卡在错误上就永远看不到了。
+  if (loaded && !loaded.error) return
+  const mark = (patch) => {
+    frameCode.value = { ...frameCode.value, [file]: { ...(frameCode.value[file] || {}), ...patch } }
+  }
+  mark({ loading: true, error: '' })
+  try {
+    const { data } = await api.getTestSource(workspace.value, file)
+    mark({
+      loading: false,
+      lines: String(data.content || '').split('\n').map((text, i) => ({ no: i + 1, text })),
+    })
+  } catch (error) {
+    mark({ loading: false, lines: [], error: (error?.response?.data?.error) || `读不到 ${file}` })
+  }
+}
+
+watch(frameFile, (file) => { loadFrameCode(file) })
 
 // 一步一行，所以行号能直接反查步骤。源码解析失败时这个表是空的，
 // 代码区退化成纯文本展示，不影响单步本身。
@@ -771,6 +860,8 @@ async function restart(options = {}) {
       ...route.query, run: data.run_id,
     } })
     startPoll()
+    // 新一轮会把关键字索引和行号重新算一遍，缓存里的资源文件正文可能已经变了。
+    frameCode.value = {}
     await loadCode()
   } catch (error) {
     editing.value = wasEditing
@@ -818,8 +909,12 @@ function scrollToFrame() {
 
 watch(() => state.value.current, scrollToCurrent)
 // 关键字切了要重画下半栏（内容整体换了），同一关键字内只是行号变化时滚动跟随。
-watch(() => frame.value && `${frame.value.kw}:${frame.value.lineno}`, scrollToFrame)
-watch(() => state.value.file, () => loadCode())
+// 跨文件时文件名也得算进 key：同名关键字在两个资源里各有一份，行号可能一样。
+watch(() => frame.value && `${frame.value.file}:${frame.value.kw}:${frame.value.lineno}`, scrollToFrame)
+watch(() => state.value.file, () => {
+  frameCode.value = {}
+  loadCode()
+})
 
 onMounted(async () => {
   if (!runId.value) {
@@ -981,13 +1076,28 @@ onBeforeUnmount(() => {
 .rd-ai-pending { margin-top: 8px; font-size: 12.5px; color: var(--muted); line-height: 1.7; }
 .rd-ai-pending.bad { color: var(--danger); }
 .rd-ai-body { margin-top: 8px; max-width: 780px; }
-/* 报错 / 原因：左边一个 28px 的标签列，两行对齐；标签列固定宽度比用 em 空格稳。 */
-.rd-ai-line { display: flex; gap: 8px; margin: 0 0 3px; }
+/* 报错 / 位置 / 原因 / 改法 共用一条 28px 标签列，正文都从 36px 开始，读起来是一列。 */
+.rd-ai-line { display: flex; gap: 8px; margin: 0 0 5px; }
 .rd-ai-k { flex: none; width: 28px; font-size: 11.5px; color: var(--muted); line-height: 1.75; }
 .rd-ai-mean { font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
-.rd-ai-reason { font-size: 13.5px; font-weight: 600; color: var(--ink); line-height: 1.65; }
-/* 建议和上面两行左对齐（跳过 28px 标签列 + 8px 间距），读起来是一列。 */
-.rd-ai-fixes { margin: 6px 0 0 36px; display: flex; flex-direction: column; gap: 3px; }
+/* 原因是这一段的主体：正常字重、行高放宽。一百多字加粗会压成一坨。 */
+.rd-ai-reason { font-size: 13px; color: var(--ink); line-height: 1.8; }
+.rd-ai-loc { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.rd-ai-file { font-size: 12.5px; line-height: 1.6; color: var(--ink-2); word-break: break-all; }
+.rd-ai-dir { color: var(--muted); }
+.rd-ai-name { font-weight: 500; color: var(--ink); }
+.rd-ai-ln {
+  margin-left: 6px; font-family: ui-monospace, Consolas, monospace;
+  font-size: 11.5px; color: var(--accent-ink);
+}
+.rd-ai-ln.is-muted { color: var(--faint); }
+.rd-ai-src {
+  display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; padding: 1px 6px; border-radius: 4px;
+  background: var(--bg-sunken); border: 1px solid var(--line-faint);
+  font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; color: var(--ink-2);
+}
+.rd-ai-fixes { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .rd-ai-fix-row { display: flex; gap: 6px; font-size: 12.5px; line-height: 1.7; color: var(--ink-2); }
 .rd-ai-num { flex: none; font-size: 11.5px; line-height: 1.85; color: var(--accent-ink); }
 .rd-ai-fix-text { min-width: 0; }
@@ -1229,6 +1339,24 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   color: var(--ink-2);
 }
+/* 正文来自哪个文件。人工写的用例正文常年在页面对象层，不标出来会以为看的是
+   当前用例——两个文件的缩进结构完全不同，认错了行号也会跟着对错。 */
+.rd-kw-file {
+  flex: none;
+  max-width: 38%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-family: ui-monospace, Consolas, monospace;
+  color: var(--muted);
+  background: var(--bg-sunken);
+}
+.rd-kw-tip { padding: 10px 14px; font-size: 11.5px; color: var(--faint); }
+.rd-kw-tip.is-err { color: var(--warn); }
 .rd-kw-pos { flex: none; font-variant-numeric: tabular-nums; }
 .rd-kw-body { flex: 1; overflow: auto; padding: 4px 0 8px; background: var(--bg-page); }
 /* 关键字体里的「当前行」比顶层那行更亮一档：它是唯一的执行位置，
