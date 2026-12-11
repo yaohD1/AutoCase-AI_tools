@@ -60,6 +60,13 @@ def _prepare():
     if exe.is_file():
         os.environ['OPENCODE_BIN'] = str(exe)
 
+    # Playwright 的浏览器也随包带（--with-browser 打进去的）。它的默认位置是当前用户的
+    # %LOCALAPPDATA%\ms-playwright —— 换台机器、换个用户那个目录就是空的，录制/回放
+    # 会直接报 Executable doesn't exist。指到包内，解压就能用。
+    browsers = ROOT / 'runtime' / 'ms-playwright'
+    if browsers.is_dir():
+        os.environ['PLAYWRIGHT_BROWSERS_PATH'] = str(browsers)
+
     # 工作区根限制着「能选到哪些目录」（浏览接口和 _resolve_workspace 都按它校验）。
     # 默认放开到包所在盘的根：公司机器的被测项目通常不在包里面，卡在 storage 下会让
     # 人连工作区都选不出来。要收紧就在 .env 里设 AUTOMATION_WORKSPACE_ROOT，它优先。

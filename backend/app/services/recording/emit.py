@@ -209,6 +209,38 @@ FRAMEWORK_RULES = {
         '  · 中文文件名到磁盘可能被 URL 编码，断言优先用通配的 expected（*.xlsx），不要把全名写死。\n'
         '- 关闭浏览器（type 为 close）：写 Close Browser，位置就放在它那一步。'
         '这一步没有 target、没有值，不要加等待，也不要改成 Quit All Browsers。\n'
+        '- 接口请求（type 为 request，步骤里带 request / checks / captures）：'
+        '这一步不碰页面元素，不要给它建定位变量，也不要写点击、输入、等元素这类等待。'
+        '用例里有这类步骤时，*** Settings *** 里要有 Library    RequestsLibrary'
+        '（工作区已安装 0.9.6，不要再装）和 Library    Collections。\n'
+        '  · 每个用例第一次出现接口步骤时，先建 HTTP 会话，并且**必须沿用浏览器的登录态**：'
+        'Selenium 打开的浏览器登录过，但 requests 是另一个客户端，cookie 不会自动跟过去。\n'
+        '    ${cookies}=    Get Cookies\n'
+        '    ${jar}=    Create Dictionary\n'
+        '    FOR    ${c}    IN    @{cookies}\n'
+        '        Set To Dictionary    ${jar}    ${c}[name]    ${c}[value]\n'
+        '    END\n'
+        '    ${current}=    Get Location\n'
+        '    ${base}=    Evaluate    "/".join($current.split("/")[:3])\n'
+        '    Create Session    api    ${base}    cookies=${jar}\n'
+        '    同一个用例里只建一次：再写一次会报 Session with alias already exists，'
+        '后面的接口步骤直接复用 api 这个别名。\n'
+        '  · 请求：${resp}=    <METHOD> On Session    api    <request.url>'
+        '    data=<request.body>    headers=${headers}    expected_status=any\n'
+        '    expected_status=any 必须写：不写的话 4xx/5xx 直接抛 HTTPError，'
+        '报的是「请求失败」，用户会以为接口挂了，而实际是这次校验本来就想看 500。\n'
+        '    只有 request.body 非空时才写 data，body 原样传字符串，不要自己转成字典或列表。\n'
+        '    request.headers 非空就写一行 ${headers}=    Create Dictionary    键=值    键=值；'
+        '为空就整条 headers= 都不要写。\n'
+        '  · 状态码校验：Should Be Equal As Integers    ${resp.status_code}    <值>'
+        '（不等于用 Should Not Be Equal As Integers）。\n'
+        '  · JSON 字段校验：先 ${body}=    Set Variable    ${resp.json()}，再按 path 逐段 Get From Dictionary；'
+        '数组下标写成 ${列表}[0]。等于用 Should Be Equal As Strings，包含用 Should Contain；'
+        '大于 / 小于写成 ${ok}=    Evaluate    ${值} > <期望> 再 Should Be True    ${ok}；'
+        'exists 用 Dictionary Should Contain Key，不要先取值再判空——值为 null 也算存在。\n'
+        '  · 响应文本校验：Should Contain    ${resp.text}    <期望>（不含用 Should Not Contain）。\n'
+        '  · 取值（captures）：${<变量名>}=    Get From Dictionary    <上一层>    <字段>，'
+        '变量名必须原样用 captures[].var，后面的断言引用的就是它。\n'
     ),
     'playwright-ts': (
         '框架写法（Playwright，自带 auto-wait）：\n'
@@ -314,6 +346,26 @@ FRAMEWORK_RULES = {
         '  · 下载目录默认是项目根的 downloads/，不要改成绝对路径，也不要写死盘符。\n'
         '- 关闭浏览器（type 为 close）：写 await page.close()，位置就放在它那一步。'
         '不要写 browser.close()（关掉整个浏览器会让后续页面全部失效），也不要加 waitForTimeout。\n'
+        '- 接口请求（type 为 request，步骤里带 request / checks / captures）：不碰元素，'
+        '不要给它建定位变量，也不要写 page.locator。\n'
+        '  · 地址必须是绝对 URL —— page.request 传相对路径会抛 Invalid URL：\n'
+        '    const url = new URL("<request.url>", page.url()).toString();\n'
+        '    request.url 本身就是 http(s) 开头的，直接当字符串用，不要再套一层 new URL。\n'
+        '  · 发请求：const resp = await page.request.<method 小写>(url, '
+        '{ headers: {...}, data: <body>, timeout: <毫秒> });\n'
+        '    body_type 为 none 时不写 data；json / form / text 都把原字符串传给 data，'
+        '不要自己 JSON.stringify（用户写的键序和空格会被改，遇到签名接口就废）。\n'
+        '    没有 request.headers 时连 headers 这一项也省掉。\n'
+        '  · page.request 与当前 context 共享 cookie，登录态不用重做；但 Authorization 这类'
+        '自定义头不会自动带，request.headers 里有几项就写几项。\n'
+        '  · 响应体只能读一次：先 const raw = await resp.text();，需要 JSON 再 const body = JSON.parse(raw);。'
+        '不要既 await resp.json() 又 await resp.text()，第二次会抛 Response body is unavailable。\n'
+        '  · 状态码：expect(resp.status()).toBe(<值>)（不等于用 .not.toBe）。\n'
+        '  · JSON 校验：expect(String(body.data.total)).toBe("42")——一律转成字符串再比，'
+        '服务端可能返回数字也可能返回字符串；大于 / 小于用 Number(body.x) > 42；'
+        'exists 用 expect(body).toHaveProperty("data.total")；包含用 toContain。\n'
+        '  · 文本校验：expect(raw).toContain("成功")（不含用 .not.toContain）。\n'
+        '  · 取值：const <变量名> = body.<path 用点号和下标>; 变量名原样用 captures[].var。\n'
     ),
 }
 
@@ -658,6 +710,21 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
             continue
         # text 是元素上的原文，用来写注释；没有就不占位（null 对写手没有信息量）。
         item = {'no': step['no'], 'type': step['type']}
+        # 接口步骤不走 target 那套：把请求、校验、取值三块原样交给写手。
+        # 只滤掉空值——headers 空字典、空 body 交给写手只会诱使它写一行
+        # `headers: {}` 或 `data: ""`，那是噪声，服务端还可能因此判成有 body。
+        if step['type'] == 'request':
+            conf = step.get('request') or {}
+            request = {k: conf.get(k) for k in
+                       ('method', 'url', 'headers', 'body_type', 'body', 'timeout')
+                       if conf.get(k) not in (None, '', {})}
+            item['request'] = request
+            if step.get('checks'):
+                item['checks'] = step['checks']
+            if step.get('captures'):
+                item['captures'] = step['captures']
+            out.append(item)
+            continue
         if step.get('text'):
             item['text'] = step['text']
         # 带最长等待就是轮询等待。老数据里可能存在 type 仍是 assert 的，这里统一成 wait，
@@ -1030,7 +1097,8 @@ PLAN_RULES = (
     '每个步骤都要写 note，说清这一步做什么；只有录制里的 assert / wait 步骤才写断言或等待要求，'
     'click / fill 这类步骤不要自己加断言。upload 的 note 写「把哪个文件导进哪个控件」，'
     'download 的 note 写「等到什么文件、至少几行」——这两类的校验口径已经在 step.file / step.expect 里，'
-    '不要再另编一套断言。不要写定位表达式——'
+    '不要再另编一套断言。接口步骤（type 为 request）的 note 写「调哪个接口、验哪几个点」，'
+    '不要给它编造页面元素或定位。不要写定位表达式——'
     '录制时已经把定位算准了，写手会直接用 dispatch 里的 locator，'
     '你猜的跟它不一致反而要让写手在两个版本之间打架。\n'
     '- intent.reload 为 true 的等待步骤，note 只描述「反复刷新，直到条件成立」。'
@@ -1078,6 +1146,15 @@ def _plan_step(step):
         conf = step.get('capture') or {}
         item['capture'] = {k: conf.get(k) for k in ('var', 'mode', 'nth', 'wait')
                            if conf.get(k) is not None}
+    if step.get('type') == 'request':
+        # 规划只看「调了哪个接口、要验几个点、产出哪些变量」；
+        # 请求头里可能有 token，没必要发给规划模型，它也判断不了封装。
+        conf = step.get('request') or {}
+        item['request'] = {'method': conf.get('method'), 'url': conf.get('url')}
+        if step.get('checks'):
+            item['request']['checks'] = len(step['checks'])
+        if step.get('captures'):
+            item['request']['variables'] = [c.get('var') for c in step['captures']]
     if step.get('intent'):
         intent = step['intent']
         if intent.get('type') == 'row_match':
@@ -1607,7 +1684,15 @@ def steps_signature(steps):
     parts = []
     for step in steps or []:
         target = step.get('target') or {}
-        parts.append('%s:%s:%s' % (step.get('no'), step.get('type'), target.get('alias') or ''))
+        # 接口步骤没有元素别名，改地址/改方法必须也算「变了」：否则任务书里那句
+        # 「调 /api/a」会一直挂着，而实际步骤已经指向 /api/b。
+        # 只给接口步骤加后缀，老（纯 UI）计划的指纹保持原样，不会集体失效。
+        suffix = ''
+        if step.get('type') == 'request':
+            conf = step.get('request') or {}
+            suffix = ':%s:%s' % (conf.get('method') or '', conf.get('url') or '')
+        parts.append('%s:%s:%s%s' % (step.get('no'), step.get('type'),
+                                     target.get('alias') or '', suffix))
     return '|'.join(parts)
 
 
@@ -3216,7 +3301,36 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
         'degraded': degraded,
         # 定位资源文件：写了哪个文件、几个变量、正文里还有几条没走变量。
         'locator': locator_report,
+        # 接口步骤的明文凭据提醒。不拦生成（拦了就没法写脚本），只是说清楚。
+        'warnings': _request_secrets_warning(steps),
     }
+
+
+# 这些头里装的是凭据，写进脚本就是明文。生成时抓一遍，提醒用户分享前换掉。
+SECRET_HEADER_WORDS = ('authorization', 'cookie', 'token', 'apikey', 'api-key',
+                       'secret', 'password', 'x-auth')
+
+
+def _request_secrets_warning(steps):
+    """接口步骤的请求头里带凭据时给一句提醒。
+
+    为什么不在生成时就脱敏：录下来的值通常就是这次能跑通的值，直接替换成变量后
+    脚本第一次运行必然 401，用户还得回头改。先如实写、明确提示，让人自己决定
+    什么时候换成占位符——这也符合「导出/分享」这个真实风险点出现的位置。
+    """
+    hits = set()
+    for step in steps or []:
+        if step.get('type') != 'request':
+            continue
+        for name in ((step.get('request') or {}).get('headers') or {}):
+            low = str(name).lower()
+            if any(word in low for word in SECRET_HEADER_WORDS):
+                hits.add(str(name))
+    if not hits:
+        return []
+    names = '、'.join(sorted(hits)[:5])
+    return ['接口请求的请求头里有明文凭据（%s）。这份脚本发给别人或提交进仓库前，'
+            '先把它们换成变量或占位符。' % names]
 
 
 def _missing_target_details(before, target_path, reply):

@@ -1067,6 +1067,39 @@ def add_recording_goto():
         return _error(str(exc), 400)
 
 
+@recording_bp.route('/automation/recording/api-log', methods=['GET'])
+def recording_api_log():
+    """录制期间旁听到的接口请求，面板的请求池拉这一份。
+
+    没有录制时返回空列表而不是 404：面板会在任何时候打开这个抽屉，
+    「还没录到」是正常状态，不该在前端留一条红色报错。
+    """
+    session = RecordingSession.current()
+    items = session.api_log() if session is not None else []
+    return jsonify({'items': items}), 200
+
+
+@recording_bp.route('/automation/recording/steps/request', methods=['POST'])
+def add_recording_request():
+    """插入一步「接口请求」。
+
+    纯数据插入，不真的发请求：录制时发出去会改服务端数据，而用户此刻
+    只是想把这一步补进流程。要验证能不能通,用即时回放。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    body = request.get_json(silent=True) or {}
+    try:
+        after_no = body.get('after_no')
+        after_no = int(after_no) if after_no is not None else None
+        return jsonify(session.add_request_step(
+            body.get('request'), body.get('checks'), body.get('captures'),
+            after_no)), 200
+    except (RecordingError, TypeError, ValueError) as exc:
+        return _error(str(exc), 400)
+
+
 @recording_bp.route('/automation/recording/steps/close', methods=['POST'])
 def add_recording_close():
     """插入一步「关闭浏览器」。

@@ -197,12 +197,120 @@ def _values_match_lines(step, intent, timeout):
             % (probe, cmp, want, poll_opts)]
 
 
+def _request_lines(step, unsupported):
+    """接口步骤投影成 page.request 调用。
+
+    必须和 replay._do_request 等价：同样的 URL 补全、同样的 Content-Type 默认值、
+    同样的校验口径。投影里的请求和回放发的不是同一条，healer 就会去修一个
+    根本不存在的失败。
+
+    响应体只能读一次：先 `text()`，要 JSON 再从那段文本 parse。既 json() 又 text()
+    在 Playwright 里第二次会抛 Response body is unavailable。
+    """
+    conf = step.get('request') or {}
+    no = step.get('no') or 0
+    method = (conf.get('method') or 'GET').lower()
+    url = str(conf.get('url') or '')
+    target = js(url) if url.lower().startswith(('http://', 'https://')) \
+        else 'new URL(%s, page.url()).toString()' % js(url)
+
+    headers = dict(conf.get('headers') or {})
+    body_type = conf.get('body_type') or 'none'
+    has_ctype = any(k.lower() == 'content-type' for k in headers)
+    if body_type == 'json' and not has_ctype:
+        headers['Content-Type'] = 'application/json'
+    elif body_type == 'form' and not has_ctype:
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
+
+    opts = []
+    if headers:
+        opts.append('headers: { %s }' % ', '.join('%s: %s' % (js(k), js(v))
+                                                  for k, v in headers.items()))
+    body = conf.get('body') or ''
+    if body_type in ('json', 'form', 'text') and body:
+        opts.append('data: %s' % js(body))
+    opts.append('timeout: %d' % int(float(conf.get('timeout') or 15) * 1000))
+
+    resp = '__acResp%s' % no
+    text = '__acText%s' % no
+    data = '__acBody%s' % no
+    lines = [
+        '  const %s = await page.request.%s(%s, { %s })'
+        % (resp, method, target, ', '.join(opts)),
+        '  const %s = await %s.text()' % (text, resp),
+    ]
+    checks = step.get('checks') or []
+    captures = step.get('captures') or []
+    need_json = any((c.get('kind') == 'json') for c in checks) or bool(captures)
+    if need_json:
+        lines.append('  let %s = null' % data)
+        lines.append('  try { %s = JSON.parse(%s) } catch (e) { %s = null }'
+                     % (data, text, data))
+
+    for index, check in enumerate(checks):
+        kind = check.get('kind')
+        op = check.get('op') or 'eq'
+        want = check.get('value')
+        if kind == 'status':
+            bad = '%s.status() !== %s' % (resp, want) if op == 'eq' \
+                else '%s.status() === %s' % (resp, want)
+            lines.append('  if (%s) throw new Error("第 %s 步接口状态码不符：期望%s %s，实际 " '
+                         '+ %s.status())' % (bad, no, '不等于' if op == 'ne' else '', want, resp))
+            continue
+        if kind == 'json':
+            path = check.get('path') or ''
+            value = '__acV%s_%s' % (no, index)
+            lines.append('  const %s = __acPick(%s, %s)'
+                         % (value, data, js(path)))
+            if op == 'exists':
+                lines.append('  if (%s === undefined) throw new Error("第 %s 步响应里没有 %s")'
+                             % (value, no, path))
+            elif op in ('eq', 'ne'):
+                bad = '!==' if op == 'eq' else '==='
+                lines.append('  if (%s === undefined || String(%s) %s %s) '
+                             'throw new Error("第 %s 步 %s" + %s + %s + "，实际 " + String(%s))'
+                             % (value, value, bad, js(want), no, path,
+                                js(' 应为 ' if op == 'eq' else ' 不应为 '),
+                                js(str(want)), value))
+            elif op == 'contains':
+                lines.append('  if (%s === undefined || String(%s).indexOf(%s) < 0) '
+                             'throw new Error("第 %s 步 %s" + %s + %s)'
+                             % (value, value, js(want), no, path,
+                                js(' 不含 '), js(str(want))))
+            else:
+                sign = '>' if op == 'gt' else '<'
+                lines.append('  if (%s === undefined || !(Number(%s) %s %s)) '
+                             'throw new Error("第 %s 步 %s" + %s + %s + "，实际 " + String(%s))'
+                             % (value, value, sign, js(want), no, path,
+                                js(' 应大于 ' if op == 'gt' else ' 应小于 '),
+                                js(str(want)), value))
+            continue
+        if kind == 'text':
+            bad = 'indexOf(%s) < 0' % js(want) if op == 'contains' \
+                else 'indexOf(%s) >= 0' % js(want)
+            lines.append('  if (%s.%s) throw new Error("第 %s 步响应文本" + %s + %s)'
+                         % (text, bad, no, js(' 含 ' if op == 'contains' else ' 不该含 '),
+                            js(str(want))))
+
+    for item in captures:
+        var = item.get('var') or ''
+        path = item.get('path') or ''
+        value = '__acC%s_%s' % (no, var)
+        lines.append('  const %s = __acPick(%s, %s)' % (value, data, js(path)))
+        lines.append('  if (%s === undefined) throw new Error("第 %s 步响应里没有 %s，取不到变量 %s")'
+                     % (value, no, path, var))
+        lines.append('  const %s = String(%s)' % (var, value))
+    return lines
+
+
 def _step_lines(step, unsupported):
     kind = step.get('type')
     value = step.get('value')
 
     if kind == 'capture':
         return _capture_lines(step, unsupported)
+    if kind == 'request':
+        return _request_lines(step, unsupported)
     if kind == 'goto':
         return ['  await page.goto(%s, { waitUntil: \'domcontentloaded\' })' % js(step.get('url'))]
     if kind == 'reload':
@@ -266,6 +374,7 @@ def render(steps, title='AutoCase 录制回放', upto=None):
     unsupported = []
     uses_capture = any(s.get('type') == 'capture' for s in steps)
     uses_match = any(((s.get('intent') or {}).get('type') == 'values_match') for s in steps)
+    uses_request = any(s.get('type') == 'request' for s in steps)
     for step in steps:
         body.extend(_step_lines(step, unsupported))
 
@@ -288,6 +397,18 @@ def render(steps, title='AutoCase 录制回放', upto=None):
             '// 与回放同一套数字规则：千分位先匹配，避免 1,234 被拆成两个数。',
             'const __acNums = (s: string) => String(s).match(/[0-9]{1,3}(?:,[0-9]{3})+(?:[.][0-9]+)?|[0-9]+(?:[.][0-9]+)?/g) || []',
             "const __acNum = (s: string) => { const v = Number(String(s).replace(/,/g, '').trim()); return Number.isFinite(v) ? v : String(s).trim() }",
+            '',
+        ])
+    if uses_request:
+        head.extend([
+            '// 接口取值路径：与 ir.read_json_path 同一套规则（点分字段 + [n] 下标）。',
+            'const __acPick = (obj: any, path: string): any => path.split(".").reduce((cur: any, key: string) => {',
+            '  if (cur == null) return undefined',
+            '  const m = key.match(/^(.*?)\\[(\\d+)\\]$/)',
+            '  if (!m) return cur[key]',
+            '  const arr = m[1] ? cur[m[1]] : cur',
+            '  return Array.isArray(arr) ? arr[Number(m[2])] : undefined',
+            '}, obj)',
             '',
         ])
     head.append('test(%s, async ({ page }) => {' % js(title))

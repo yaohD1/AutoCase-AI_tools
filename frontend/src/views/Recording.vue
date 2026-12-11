@@ -625,6 +625,27 @@
           <div class="section-header">
             <span class="card-title">录制步骤</span>
             <div class="steps-head-right">
+              <!-- AI 分组从工具栏第 4 行挪上来：一次录制基本只用一次，占一格网格太贵，
+                   那一格让给「接口请求」。放在标题行右侧、"保存" 左边——它俩都是
+                   「对整条流程做一次」的动作，和工具栏里「往步骤里插东西」不是一类。 -->
+              <button
+                v-if="steps.length >= 2"
+                type="button"
+                class="steps-ai"
+                :disabled="!canEdit || aiGroup.loading"
+                :title="aiGroupScopeHint"
+                @click="startAiGroup"
+              >
+                <span v-if="aiGroup.loading" class="steps-ai-spin" aria-hidden="true"></span>
+                <!-- 和软盘一样手写图形：图标库里没有「一粒光」这种语义，Loading 是转圈，
+                     放着不动时看着像一直在加载。 -->
+                <svg v-else class="steps-ai-glyph" viewBox="0 0 24 24" width="12" height="12"
+                     fill="none" stroke="currentColor" stroke-width="1.6"
+                     stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3.4l1.9 5.7 5.7 1.9-5.7 1.9L12 18.6l-1.9-5.7L4.4 11l5.7-1.9z" />
+                </svg>
+                <span>AI 分组</span>
+              </button>
               <!-- 存档入口放标题行：录不完的脚本先存一份，下次从「录制记录」里续录。
                    图标按钮不占高度，但入口必须一直在视线里——放进配置抽屉底部时没人找得到。 -->
               <button
@@ -808,33 +829,38 @@
               <el-button :icon="FolderOpened" :disabled="!canEdit" title="导入本地文件到上传控件，或校验点击后落下来的文件；方向在表单里切" @click="openFileDraft(null)">文件操作</el-button>
             </template>
             <template v-else>
-            <el-dropdown trigger="click" placement="bottom-start" @command="onInsertTool">
-              <el-button :icon="Plus" :disabled="!canEdit" title="插入点击 / 输入 / 断言 / 等待加载 / 固定等待 / 刷新页面">
-                插入<span class="toolbar-caret">▾</span>
-              </el-button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <!-- 补录点击/输入放在最前：漏一步是最常见的情况，末尾补是它的默认落点 -->
-                  <el-dropdown-item command="click" :disabled="!canEdit"
-                                    title="在末尾补一步点击：拾取页面元素后插入">点击（拾取元素）</el-dropdown-item>
-                  <el-dropdown-item command="fill" :disabled="!canEdit"
-                                    title="在末尾补一步输入：拾取输入框并填好内容">输入（拾取输入框）</el-dropdown-item>
-                  <el-dropdown-item command="assert" :disabled="!canEdit" divided title="判断页面状态是否成立；可设「等到成立」">添加断言</el-dropdown-item>
-                  <el-dropdown-item command="sleep" :disabled="!canEdit" title="无条件等待指定秒数">固定等待</el-dropdown-item>
-                  <!-- 打开页面：录制中真的跳一次，后面的操作就录在新页上。
-                       跳转是显式加的一步，不是靠地址栏操作自动检测——那样只会把
-                       登录跳转之类的中间态也记进来。 -->
-                  <el-dropdown-item command="goto" :disabled="!canEdit" divided
-                                    :title="isRecording ? '插入「打开页面」并真的打开这个地址，后面的操作落在新页上' : '插入「打开页面」步骤（已停止录制，不会真跳）'">打开页面</el-dropdown-item>
-                  <!-- 刷新只由这里添加：SPA 一次刷新会触发多个导航事件，自动检测分不清真假 -->
-                  <el-dropdown-item command="reload" :disabled="!canEdit"
-                                    :title="isRecording ? '插入刷新步骤，并实际刷新浏览器' : '插入刷新步骤（已停止录制，不会真刷新）'">刷新页面</el-dropdown-item>
-                  <!-- 关闭浏览器是「脚本收尾」的声明：录制中的浏览器不会因为这一步被关掉 -->
-                  <el-dropdown-item command="close" :disabled="!canEdit"
-                                    title="插入关闭浏览器步骤：生成的脚本走到这里结束浏览器；录制中的浏览器不会被关掉">关闭浏览器</el-dropdown-item>
-                </el-dropdown-menu>
+            <!-- 和行内「+」共用同一份菜单：两处的项、顺序、禁用条件完全一致，
+                 否则就会出现「工具栏里有、行内找不到」。 -->
+            <el-popover
+              :visible="toolbarInsert"
+              trigger="manual"
+              placement="bottom-start"
+              :width="188"
+              :show-arrow="false"
+              :offset="6"
+              :persistent="false"
+              popper-class="step-insert-popper ui-buttons"
+            >
+              <template #reference>
+                <el-button
+                  :icon="Plus"
+                  class="toolbar-insert-trigger"
+                  :disabled="!canEdit"
+                  title="往流程末尾插入：步骤 / 重定向 / 刷新 / 等待 / 关闭浏览器"
+                  @click="toolbarInsert = !toolbarInsert"
+                >
+                  插入<span class="toolbar-caret">▾</span>
+                </el-button>
               </template>
-            </el-dropdown>
+              <StepInsertMenu
+                scope="toolbar"
+                :active="toolbarInsert"
+                :can-edit="canEdit"
+                :is-recording="isRecording"
+                @command="onInsertTool"
+                @close="toolbarInsert = false"
+              />
+            </el-popover>
             <el-dropdown trigger="click" placement="bottom-start" @command="onMoreTool">
               <el-button :icon="MoreFilled" :disabled="!canEdit" title="滑块验证 / 验证码 / 文件操作">
                 更多<span class="toolbar-caret">▾</span>
@@ -866,16 +892,16 @@
             >
               {{ selectMode ? '取消封装' : '封装' }}
             </el-button>
-            <!-- AI 分组常驻：不再跟着「封装」一起消失。它自己会判断作用范围——
-                 多选里选过就是那一段，没选就是整条流程。以前这里带 !selectMode，
-                 一点「封装」这颗按钮就没了，看起来像功能被吞掉。 -->
+            <!-- 接口请求：面板模式没有「插入」下拉，所以它必须在这里有独立入口。
+                 这一格原本是「AI 分组」——一次录制只用一次，占一格网格太贵，
+                 已经挪到卡片标题行（见 .steps-ai）。宽屏走「插入 ▾」里的那一项。 -->
             <el-button
-              v-if="steps.length >= 2"
-              :icon="Loading"
+              v-if="compactMode"
+              :icon="Connection"
               :disabled="!canEdit"
-              :title="aiGroupScopeHint"
-              @click="startAiGroup"
-            >AI 分组</el-button>
+              title="插入一步接口请求：可校验状态码 / JSON 字段 / 响应文本，把返回值存成变量"
+              @click="openApiStep(null, null)"
+            >接口请求</el-button>
             <el-popover
               v-model:visible="actionLib.open"
               placement="bottom-end"
@@ -1132,9 +1158,9 @@
                       : (actionEditBlockReason || '当前不能编辑动作')"
                     @click.stop="toggleActionEditor(step)"
                   />
-                  <span :class="['kind-tag', 'kind-' + stepTone(step.type)]">
+                  <span :class="kindTagClass(step)">
                     <!-- 带等待的断言和立即断言在列表里必须一眼分得开，加个小钟做标识 -->
-                    <el-icon v-if="step.type === 'wait'" class="kind-icon"><Timer /></el-icon>{{ stepKindLabel(step.type) }}
+                    <el-icon v-if="step.type === 'wait'" class="kind-icon"><Timer /></el-icon>{{ kindTagText(step) }}
                   </span>
                   <span class="step-text" :title="stepDescription(step)">{{ compactMode ? panelStepText(step) : stepDescription(step) }}</span>
                   <span v-if="step.no < 0" class="draft-out-tag" title="从动作里拖出来，保存后正式成为流程步骤">从动作移出</span>
@@ -1142,6 +1168,21 @@
                 <!-- 面板窄：goto 的地址单独一行等宽小字。挤在同一行时它会被省略成「打开 https:」，
                      而地址恰恰是这一步最该看清的东西。 -->
                 <div v-if="compactMode && step.type === 'goto' && step.url" class="step-url" :title="step.url">{{ step.url }}</div>
+                <!-- 接口步骤的副行：几条校验、取了哪些变量。
+                     以前直接借了 goto 的 .step-url（等宽 URL 小字），结果只有面板模式有样式，
+                     宽屏下这是一段没样式的正文——14px、贴到序号列、比自己标题还重。
+                     这里给它自己的排版：一行 11.5px 的弱化说明 + 变量做成小标签。 -->
+                <div v-if="step.type === 'request'" class="step-req" :title="apiStepDetail(step)">
+                  <el-icon class="step-req-icon"><CircleCheck /></el-icon>
+                  <span :class="['step-req-text', { 'is-none': !(step.checks || []).length }]">
+                    {{ requestCheckText(step) }}
+                  </span>
+                  <template v-if="requestVars(step).length">
+                    <span class="step-req-sep">·</span>
+                    <span class="step-req-text">变量</span>
+                    <code v-for="name in requestVars(step)" :key="name" class="step-req-var">{{ name }}</code>
+                  </template>
+                </div>
                 <!-- 调用卡：把这次调用的实参摊开。不同调用点通常只差这一两个值，
                      不显示的话用户得逐个点开才发现「这里传的还是 admin」。 -->
                 <div v-if="step.type === 'call'" class="call-args">
@@ -1238,7 +1279,7 @@
                             ? '标签页切换和它的前一步绑定，不能单独拖动'
                             : '按住拖动排序；拖到上面的流程里可移出动作'"
                         >{{ idx + 1 }}</span>
-                        <span :class="['kind-tag', 'kind-' + stepTone(item.step.type)]">{{ stepKindLabel(item.step.type) }}</span>
+                        <span :class="kindTagClass(item.step)">{{ kindTagText(item.step) }}</span>
                         <span class="action-step-text" :title="stepDescription(item.step)">{{ stepDescription(item.step) }}</span>
                         <span class="action-step-tail">
                           <span v-if="item.src === 'flow'" class="ae-from" title="从流程拖进来；保存后会从流程移走">来自流程</span>
@@ -1495,69 +1536,51 @@
                   />
                 </template>
               </span>
-              <el-dropdown
+              <el-popover
                 v-if="canEdit && stepMenuReady(step.no)"
-                trigger="click"
+                :visible="plusStep === step.no"
+                trigger="manual"
                 placement="bottom-end"
-                popper-class="ui-buttons"
-                @command="kind => onInsertCommand(kind, step.no)"
+                :width="188"
+                :show-arrow="false"
+                :offset="6"
+                :persistent="false"
+                popper-class="step-insert-popper ui-buttons"
               >
-                <el-button text :icon="Plus" title="在这一步之后插入：点击 / 输入 / 复制这一步 / 断言 / 等待 / 刷新" />
-                <template #dropdown>
-                  <el-dropdown-menu>
-                    <!-- 补录排在最前：录完发现漏了一步是最常发生的，不能让用户先滚过一堆断言项。 -->
-                    <el-dropdown-item command="click">插入点击（拾取元素）</el-dropdown-item>
-                    <el-dropdown-item command="fill">插入输入（拾取输入框）</el-dropdown-item>
-                    <!-- 复制紧跟在「插入」后面：断言、下载校验、提取变量这类步骤重填最费事，
-                         复制一条再改两个字段比从头写快得多。 -->
-                    <el-dropdown-item
-                      command="duplicate"
-                      :disabled="!canDuplicate(step)"
-                      :title="canDuplicate(step)
-                        ? '把这一步原样复制一份，插在它后面'
-                        : '这一步（收尾 / 标签页切换）不适合复制'"
-                    >复制这一步</el-dropdown-item>
-                    <el-dropdown-item
-                      command="anchor"
-                      divided
-                      :disabled="!isRecording"
-                    >从这一步之后继续录制{{ insertAfterNo === step.no ? '（已在此处）' : '' }}</el-dropdown-item>
-                    <el-dropdown-item
-                      v-if="insertAfterNo !== null"
-                      command="anchorOff"
-                    >结束就地续录，回到末尾</el-dropdown-item>
-                    <!-- 从任意一步起步：失败之后最常见的诉求不是「重跑失败那一步」，
-                         而是「退回到前几步、把页面自己调好、从那里往后跑」。
-                         浏览器不动，所以起点靠用户自己摆——不预判、不自动导航。 -->
-                    <el-dropdown-item
-                      command="replayFrom"
-                      :disabled="!canReplayHere || replayRunning || replayStopping"
-                      :title="canReplayHere
-                        ? '浏览器保持当前页面，从这一步往后跑；需要它已经是上一步跑完的样子'
-                        : '需要录制中且浏览器开着'"
-                    >从这一步开始回放</el-dropdown-item>
-                    <el-dropdown-item command="assert" divided>插入断言</el-dropdown-item>
-                    <el-dropdown-item command="sleep">插入固定等待</el-dropdown-item>
-                    <!-- 「插入关闭浏览器」已从这里去掉：一条用例只需要一个收尾，手动加这一步
-                         的频率极低，留着反而让人误以为要自己收尾（生成时会补 Close Browser）。
-                         真要加的话，工具栏「插入」下拉里还有。 -->
-                    <!-- 打开页面 / 刷新归一组：都是「让浏览器换一个页面」，和上面的断言、
-                         等待不是一类。两个入口（工具栏插入、行内 +）必须保持一致，
-                         少一个就会出现「工具栏里有、行内找不到」的情况。 -->
-                    <el-dropdown-item command="goto" divided
-                                      :title="isRecording ? '插入「打开页面」并真的打开这个地址，后面的操作落在新页上' : '插入「打开页面」步骤（已停止录制，不会真跳）'">插入打开页面</el-dropdown-item>
-                    <el-dropdown-item command="reload">插入刷新页面</el-dropdown-item>
-                  </el-dropdown-menu>
+                <template #reference>
+                  <el-button
+                    text
+                    class="step-plus-trigger"
+                    :icon="Plus"
+                    title="在这一步之后插入 / 复制 / 就地续录 / 从这里回放"
+                    @click.stop="togglePlus(step.no)"
+                  />
                 </template>
-              </el-dropdown>
-              <!-- 还没悬停过：先占个位。83 行各挂一个 el-dropdown，首屏实测 690ms，
+                <!-- 一级 7 项 + 一个悬浮二级。9 项平铺时卡片高约 370px，一点就盖住半屏步骤；
+                     分组之后约 210px，且「插入什么」这一层只在悬停时才展开。 -->
+                <StepInsertMenu
+                  scope="row"
+                  :active="plusStep === step.no"
+                  :can-edit="canEdit"
+                  :is-recording="isRecording"
+                  :anchored="insertAfterNo === step.no"
+                  :can-duplicate="canDuplicate(step)"
+                  :can-replay-here="canReplayHere"
+                  :replay-running="replayRunning"
+                  :replay-stopping="replayStopping"
+                  @command="kind => onInsertCommand(kind, step.no)"
+                  @close="closePlus(step.no)"
+                />
+              </el-popover>
+              <!-- 还没悬停过：先占个位。83 行各挂一个下拉，首屏实测 690ms，
                    其中约 640ms 都花在这些下拉上（对照：不挂 48ms）。鼠标要移到这一行
                    才点得到「+」，所以真去点的时候早就是真下拉了。 -->
               <el-button
                 v-else-if="canEdit"
                 text
+                class="step-plus-trigger"
                 :icon="Plus"
-                title="在这一步之后插入：点击 / 输入 / 复制这一步 / 断言 / 等待 / 刷新"
+                title="在这一步之后插入 / 复制 / 就地续录 / 从这里回放"
                 @mouseenter="warmStepMenu(step.no)"
                 @focus="warmStepMenu(step.no)"
                 @click.stop="warmStepMenu(step.no)"
@@ -2814,6 +2837,14 @@
               </li>
             </ul>
           </div>
+          <!-- 接口步骤的请求头带凭据：脚本里就是明文。生成时不改它（改了必然 401），
+               但要在用户分享之前说清楚，而不是等他发出去才发现。 -->
+          <div v-if="shownResult.warnings && shownResult.warnings.length" class="gen-degraded">
+            <div class="gen-degraded-title">分享前先处理接口里的明文凭据</div>
+            <ul>
+              <li v-for="(text, index) in shownResult.warnings" :key="index">{{ text }}</li>
+            </ul>
+          </div>
           <!-- 平台自己写的辅助库：不在任务书里，但不列出来用户只看到 .robot，
                目录里却多出 .autocase/，账对不上。 -->
           <!-- 定位资源单独一块：它是「改版只改一处」的载体，和工具库不是一回事。 -->
@@ -3853,6 +3884,16 @@
 
       <ModelParamsDialog v-model="modelParamsVisible" :model="config.model" />
 
+      <!-- 接口步骤：新建和编辑共用一个弹窗。它不属于「表单卡片」那一套，
+           因为字段是嵌套的（请求 / 校验 / 取值），就地编辑放不下。 -->
+      <ApiStepDialog
+        v-model="apiStep.visible"
+        :step="apiStep.step"
+        :after-no="apiStep.afterNo"
+        :base-url="apiStep.baseUrl"
+        @saved="onApiStepSaved"
+      />
+
       <!-- 任务书的写入位置：独立一个实例，不复用上面那个。
            上面那个是 dir/file 两模式共用，串一次就会把工作区改掉。 -->
       <PathPickerDialog
@@ -3919,6 +3960,8 @@ import { Aim, ArrowDown, ArrowRight, ArrowUp, Box, CaretRight, CircleCheck, Cloc
 import Sortable from 'sortablejs'
 import api from '../api'
 import PathPickerDialog from '../components/PathPickerDialog.vue'
+import ApiStepDialog from '../components/ApiStepDialog.vue'
+import StepInsertMenu from '../components/StepInsertMenu.vue'
 import ModelParamsDialog from '../components/ModelParamsDialog.vue'
 import { useTheme } from '../composables/useTheme'
 
@@ -3973,11 +4016,11 @@ const STEP_LABELS = {
   goto: '打开页面', reload: '刷新', click: '点击', fill: '输入', select: '选择', press: '按键',
   dialog: '弹窗', new_page: '新标签页', call: '动作', close: '关闭浏览器',
   assert: '断言', wait: '等待', sleep: '固定等待', slider: '滑块验证', captcha: '验证码识别',
-  upload: '文件操作', download: '文件操作', capture: '提取变量'
+  upload: '文件操作', download: '文件操作', capture: '提取变量', request: '接口'
 }
 // 动作调用用紫色系（kind-action 在样式里单独定义）：它不是一种操作，
 // 而是「一串操作的入口」，跟任何一种原子步骤共色都会让人误读。
-const STEP_TONES = { goto: 'info', reload: 'warning', click: 'primary', fill: 'primary', select: 'primary', press: 'primary', dialog: 'warning', new_page: 'info', assert: 'success', wait: 'warning', sleep: 'danger', call: 'action', slider: 'warning', captcha: 'warning', upload: 'primary', download: 'primary', close: 'danger', capture: 'success' }
+const STEP_TONES = { goto: 'info', reload: 'warning', click: 'primary', fill: 'primary', select: 'primary', press: 'primary', dialog: 'warning', new_page: 'info', assert: 'success', wait: 'warning', sleep: 'danger', call: 'action', slider: 'warning', captcha: 'warning', upload: 'primary', download: 'primary', close: 'danger', capture: 'success', request: 'action' }
 const STATE_LABELS = {
   idle: '未开始', starting: '启动中', recording: '录制中', stopping: '停止中', stopped: '已停止',
   cancelled: '已取消', failed: '失败', idle_timeout: '超时已停止', closed: '浏览器已关闭'
@@ -4485,6 +4528,9 @@ const targetPlaceholder = computed(() => (config.framework === 'robot-selenium'
 // ---- 路径选择（浏览工作区目录 / 目标文件）----
 // 浏览器拿不到本地绝对路径，所以由后端在 AUTOMATION_WORKSPACE_ROOT 内列目录，前端只填相对路径。
 const picker = reactive({ visible: false, mode: 'dir', start: '' })
+// 接口步骤弹窗：step 非空是编辑，afterNo 决定新建时插在哪一步之后（null = 末尾）。
+// baseUrl 用来把请求池里的完整地址折成相对路径——同源写相对，换域名还能用。
+const apiStep = reactive({ visible: false, step: null, afterNo: null, baseUrl: '' })
 const workspaceRoot = ref('')
 const EXT_BY_FRAMEWORK = { 'robot-selenium': '.robot', 'playwright-ts': '.spec.ts' }
 const KNOWN_EXTS = ['.spec.ts', '.test.ts', '.robot', '.resource', '.ts']
@@ -7029,6 +7075,32 @@ function stepMenuReady(no) {
   return warmMenus.value.has(no)
 }
 
+// 行内「+」与工具栏「插入」共用一份菜单组件，同一时刻只开一个。
+// 用了 trigger="manual"：菜单里要挂二级悬浮，不能被它自己的 click 逻辑抢走焦点，
+// 所以「点空白关闭」交给下面 closeInsertMenus 统一处理。
+const plusStep = ref(null)
+const toolbarInsert = ref(false)
+
+function togglePlus(no) {
+  toolbarInsert.value = false
+  plusStep.value = plusStep.value === no ? null : no
+}
+
+function closePlus(no) {
+  if (no === undefined || plusStep.value === no) plusStep.value = null
+}
+
+function closeInsertMenus(target) {
+  if (plusStep.value === null && !toolbarInsert.value) return
+  const el = target instanceof Element ? target : null
+  // 触发器自己的 click 负责「再点一下收起」，这里放行，否则会先关再开、永远关不掉。
+  if (el && (el.closest('.step-insert-popper')
+    || el.closest('.step-plus-trigger')
+    || el.closest('.toolbar-insert-trigger'))) return
+  plusStep.value = null
+  toolbarInsert.value = false
+}
+
 const groupById = computed(() => {
   const map = {}
   for (const g of (session.value?.groups || [])) map[g.id] = g
@@ -7367,6 +7439,12 @@ function onPauseHotkey(event) {
 }
 
 function onSelectKeydown(event) {
+  // 插入菜单是最上面那层浮层：Esc 先收它，别顺手把下面的封装选择也退掉。
+  if (event.key === 'Escape' && (plusStep.value !== null || toolbarInsert.value)) {
+    plusStep.value = null
+    toolbarInsert.value = false
+    return
+  }
   if (event.key === 'Escape' && emitModal.open) {
     dismissEmitModal()
     return
@@ -8423,12 +8501,19 @@ function canDuplicate(step) {
 
 function editableFields(step) {
   if (!canEdit.value) return []
+  // 接口步骤的三个字段都能改，但入口是弹窗（见 startEdit），不是就地编辑。
+  if (step.type === 'request') return ['request', 'checks', 'captures']
   if (FORM_EDIT_TYPES.has(step.type)) return ['config']
   return EDITABLE[step.type] || []
 }
 
 function startEdit(step) {
   if (actionEditBlocked()) return
+  // 接口步骤的字段是嵌套的（请求 / 校验 / 取值三块），就地编辑塞不下，交给弹窗。
+  if (step.type === 'request') {
+    openApiStep(step)
+    return
+  }
   if (FORM_EDIT_TYPES.has(step.type)) {
     openDraftForStep(step)
     return
@@ -9538,6 +9623,9 @@ function onInsertCommand(kind, afterNo) {
   if (kind === 'goto') return insertGoto(afterNo)
   if (kind === 'reload') return insertReload(afterNo)
   if (kind === 'close') return insertClose(afterNo)
+  // 接口步骤走弹窗，不进 openDraft：它的字段是嵌套的（请求/校验/取值），
+  // 表单卡片那套一层平铺的字段放不下。
+  if (kind === 'api') return openApiStep(null, afterNo)
   openDraft(kind, afterNo)
 }
 
@@ -9621,12 +9709,26 @@ async function insertReload(afterNo = null) {
 // 打开页面：录制中后端会真的导航一次（等到 domcontentloaded 才返回），
 // 所以按钮要有 loading，接口超时也给得比别的操作宽。
 // 地址默认填「最近一步记下的 URL」：用户往往就是想在当前这页之后换个地址继续。
+// 接口步骤：新建时 afterNo 是落点，编辑时 step 非空。
+function openApiStep(step = null, afterNo = null) {
+  if (actionEditBlocked()) return
+  apiStep.step = step || null
+  apiStep.afterNo = (afterNo === null || afterNo === undefined) ? defaultInsertAfter() : afterNo
+  apiStep.baseUrl = (session.value && session.value.base_url) || config.baseUrl || ''
+  apiStep.visible = true
+}
+
+function onApiStepSaved(snapshot) {
+  applySession(snapshot)
+  revealInserted(apiStep.step ? apiStep.step.no : apiStep.afterNo)
+}
+
 async function insertGoto(afterNo = null) {
   if (addingGoto.value) return
   const at = afterNo === null || afterNo === undefined ? defaultInsertAfter() : afterNo
   let url = ''
   try {
-    const res = await ElMessageBox.prompt('要打开的地址（http / https）', '插入「打开页面」', {
+    const res = await ElMessageBox.prompt('要重定向到的地址（http / https）', '插入「页面重定向」', {
       confirmButtonText: isRecording ? '打开并插入' : '插入',
       cancelButtonText: '取消',
       inputValue: recentPageUrl(),
@@ -10370,6 +10472,29 @@ function intentDescription(intent, target) {
 function stepKindLabel(type) { return STEP_LABELS[type] || type }
 function stepTone(type) { return STEP_TONES[type] || 'info' }
 
+// 接口步骤不用「接口」这个词当标签：它只是说「这是个请求」，等于什么都没说。
+// 换成 HTTP 方法本身——GET / POST / DELETE 才是这一步最该被一眼看到的信息，
+// 而且方法名短，正好填掉原来那两格汉字的位置。正文因此只留路径，不再重复。
+const METHOD_TONES = {
+  GET: 'get', HEAD: 'get', OPTIONS: 'get',
+  POST: 'post',
+  PUT: 'put', PATCH: 'put',
+  DELETE: 'delete',
+}
+function requestMethod(step) {
+  return String((step && step.request && step.request.method) || 'GET').toUpperCase()
+}
+function kindTagClass(step) {
+  if (step && step.type === 'request') {
+    return ['kind-tag', 'kind-method', 'kind-m-' + (METHOD_TONES[requestMethod(step)] || 'other')]
+  }
+  return ['kind-tag', 'kind-' + stepTone(step ? step.type : '')]
+}
+function kindTagText(step) {
+  if (step && step.type === 'request') return requestMethod(step)
+  return stepKindLabel(step ? step.type : '')
+}
+
 // 步骤行里只放路径：完整 URL 一半是同一个 origin，挤掉真正有区分度的部分。
 function navPath(url) {
   try {
@@ -10384,6 +10509,23 @@ function navPath(url) {
 function panelStepText(step) {
   if (step.type === 'goto' && step.url) return ''
   return stepDescription(step)
+}
+
+// 接口步骤行下面的小字：「校验 2 条 · 变量 total / count」。
+// 没有校验也要说一句，否则用户会以为这一步什么都没验。
+function apiStepDetail(step) {
+  const checks = (step.checks || []).length
+  const vars = requestVars(step)
+  const bits = [checks ? `校验 ${checks} 条` : '无校验']
+  if (vars.length) bits.push(`变量 ${vars.join(' / ')}`)
+  return bits.join(' · ')
+}
+function requestCheckText(step) {
+  const n = (step.checks || []).length
+  return n ? `校验 ${n} 条` : '没设校验'
+}
+function requestVars(step) {
+  return (step.captures || []).map(item => item && item.var).filter(Boolean)
 }
 
 function stepDescription(step) {
@@ -10402,6 +10544,14 @@ function stepDescription(step) {
       return message ? `弹窗「${message}」→ 点${action}` : `弹窗 → 点${action}`
     }
     case 'new_page': return '切换到新打开的标签页'
+    // 接口步骤：方法 + 地址就是它的身份。校验和变量放在下面那行小字里，
+    // 挤进同一行会把地址截断——地址恰恰是这一步最该看清的。
+    case 'request': {
+      // 方法已经做了标签，正文只留路径：同源地址那半截（https://host）没有区分度，
+      // 挤掉的正是查询参数这种真正要看的东西。
+      const conf = step.request || {}
+      return navPath(conf.url) || '（未填地址）'
+    }
     // 关浏览器只是一条收尾声明：录制里的浏览器不会因为这一步被关掉。
     case 'close': return '关闭浏览器'
     // 名字后面跟「调用」，一眼能和普通步骤区分：这一步本身什么都不做。
@@ -10889,6 +11039,7 @@ function clearSelTip() {
 
 // 点在气泡外面就收：任务书很长，用户可能直接去滚下一段。
 function onDocMouseDown(event) {
+  closeInsertMenus(event.target)
   if (!noteComposer.open) return
   if (event.target && event.target.closest && event.target.closest('.note-pop')) return
   closeNoteComposer()
@@ -11599,6 +11750,25 @@ h1 { margin:0; color:var(--ink); font-size:22px; font-weight:600; letter-spacing
 .steps-save:hover:not(:disabled) { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); }
 .steps-save:disabled { cursor:default; opacity:.6; }
 .steps-save.is-saved { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); }
+/* AI 分组是「对整条流程做一次」的动作，不是往步骤里插东西：
+   放进标题行、和存档并排，用 ghost 形态——它比一个图标承载更多字，
+   但常态不着色，免得和状态胶囊抢注意力。 */
+.steps-ai {
+  display:inline-flex; align-items:center; gap:5px;
+  height:24px; padding:0 8px 0 7px;
+  border:1px solid transparent; border-radius:6px;
+  background:transparent; color:var(--ink-2);
+  font-size:12px; font-weight:600; cursor:pointer;
+  transition:color .14s ease, background .14s ease, border-color .14s ease;
+}
+.steps-ai:hover:not(:disabled) { border-color:var(--accent-line); background:var(--accent-soft); color:var(--accent); }
+.steps-ai:disabled { opacity:.5; cursor:default; }
+.steps-ai-glyph { display:block; flex:none; }
+.steps-ai-spin {
+  width:11px; height:11px; border-radius:50%; flex:none;
+  border:1.5px solid var(--line-ctl); border-top-color:var(--accent);
+  animation:closing-spin .8s linear infinite;
+}
 .steps-save-glyph { display:block; flex:none; }
 .steps-save-spin {
   width:12px; height:12px; border-radius:50%;
@@ -11979,8 +12149,9 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .toolbar.is-lean :deep(.el-button--success.is-plain) { background:var(--ok-soft); border-color:var(--ok-line); color:var(--ok); }
 .toolbar.is-lean :deep(.el-button > span) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
 .toolbar.is-lean .toolbar-sep { display:block; grid-column:1 / -1; width:100%; height:1px; margin:2px 0; background:var(--bg-sunken); }
-/* 未录制时这一组只有两个按钮：主按钮占两列补齐整行，右边界正好和下面「添加等待」对齐 */
-.toolbar.is-lean :deep(.lean-wide) { grid-column:span 2; }
+/* 未录制时这排只有「开始」一个主行动，其余全是步骤操作：
+   让它整行铺满，下面 9 个按钮正好三行，不会在末尾留下一个空格子。 */
+.toolbar.is-lean :deep(.lean-wide) { grid-column:1 / -1; }
 .pick-hint { margin-top:12px; padding:9px 12px; border-radius:9px; background:var(--warn-soft); color:var(--warn); font-size:12.5px; line-height:1.5; }
 /* 停止后浏览器还开着：这条提示必须常驻，否则用户会以为窗口是遗留的、直接关掉 */
 .keep-open-hint { margin-top:12px; padding:9px 12px; border-radius:9px; background:var(--accent-soft); color:var(--accent); font-size:12.5px; line-height:1.5; }
@@ -12137,6 +12308,17 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .step-main { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
 .step-text { color:var(--ink); font-size:14px; line-height:1.5; word-break:break-word; }
 .step-note { margin-top:4px; color:var(--muted); font-size:12.5px; }
+/* 接口步骤的副行：「校验几条、取了哪些变量」。它是说明不是正文——
+   11.5px、比标题弱一档，变量名做成小标签，扫一眼能数清取了几个值。 */
+.step-req { display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-top:4px; min-width:0;
+  font-size:11.5px; line-height:1.5; color:var(--muted); }
+.step-req-icon { flex:none; font-size:11px; color:var(--faint); }
+.step-req-text { white-space:nowrap; }
+/* 一条校验都没有时得说重一点：接口步骤不验等于没验，这一行不该看起来像装饰。 */
+.step-req-text.is-none { color:var(--warn); }
+.step-req-sep { color:var(--faint); }
+.step-req-var { font-family:var(--mono); font-size:10.5px; line-height:1.6; color:var(--ink-2);
+  background:var(--bg-sunken); border:1px solid var(--line-soft); border-radius:4px; padding:0 4px; }
 /* 点击引起的跳转落点：一行等宽小字，比正文更弱，只解释「为什么会多一行等待」 */
 .step-nav { display:flex; align-items:center; gap:5px; margin-top:5px; font-family:var(--mono); font-size:11.5px; color:var(--muted); }
 .step-nav-arrow { flex:none; color:var(--faint); }
@@ -12632,6 +12814,17 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .kind-warning { background:var(--warn-soft); color:var(--warn); }
 .kind-danger { background:var(--danger-soft); color:var(--danger); }
 .kind-info { background:var(--bg-sunken); color:var(--muted); }
+/* 接口步骤的标签是 HTTP 方法本身：等宽、全大写、比汉字窄一点，
+   靠颜色分读/写——GET 蓝（只读）、POST 绿（新建）、PUT 黄（修改）、DELETE 红（删）。 */
+.kind-method {
+  padding:0 7px; font-size:10.5px; font-weight:700; letter-spacing:.04em;
+  font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.kind-m-get { background:var(--accent-soft); color:var(--accent); }
+.kind-m-post { background:var(--ok-soft); color:var(--ok); }
+.kind-m-put { background:var(--warn-soft); color:var(--warn); }
+.kind-m-delete { background:var(--danger-soft); color:var(--danger); }
+.kind-m-other { background:var(--bg-sunken); color:var(--muted); }
 
 /* 断言 / 等待 / 编辑 共用同一张表单卡：同样的宽度和虚线，
    插入和编辑之间只差标题文案与底部那颗按钮——两张卡看起来必须是同一件东西。
@@ -13673,4 +13866,8 @@ button.call-arg { border:0; font-family:inherit; text-align:left; color:inherit;
 /* ElMessageBox 是 Teleport 到 body 的，scoped 样式到不了它；
    用自定义类名限定范围，别污染全局。正文里有「变化：…」这一行，按 \n 换行。 */
 .unsaved-draft-box .el-message-box__message p { white-space:pre-line; line-height:1.65; }
+
+/* 插入菜单（行内的 +、工具栏的「插入 ▾」）是受控 popover：内容自带 padding，
+   壳子只负责边框和定位。overflow 不能裁——二级悬浮是绝对定位，要能探出边界。 */
+.step-insert-popper.el-popover.el-popper { padding:0; border-radius:9px; overflow:visible; }
 </style>

@@ -6,9 +6,11 @@
 而不是「生成的脚本写得对不对」。所以两个框架都能校验：RF 的 rf_* 候选本来就是
 用 Playwright 的 xpath= / css= 在浏览器里数出来的，换一套候选即可，不需要 Selenium。
 """
+import json
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -16,7 +18,7 @@ from app.services.recording import (assets, captcha, files, slider, table_probe,
                                     yieldpoint)
 # 重新导出：取值规则是 values.py 定的，但回放调用点（含测试）一直按 replay 的名字用。
 from app.services.recording.values import extract_numbers, to_number
-from app.services.recording.ir import PAGE_READY
+from app.services.recording.ir import PAGE_READY, read_json_path
 from app.services.recording.locators import (best_effort, build_locator, pick_for,
                                              picked_candidate)
 
@@ -269,6 +271,154 @@ def _do_capture(step, page, framework, variables):
     variables[var] = value
     return chosen, {'capture': {'var': var, 'value': value, 'mode': mode,
                                 'nth': nth, 'raw': (raw or '')[:80]}}
+
+
+def _absolute_url(page, url):
+    """把 `/api/x` 补成完整地址。
+
+    APIRequestContext 只吃绝对 URL（相对路径直接报 Invalid URL），而录制面板里
+    存的是相对路径——换个环境域名就变了，写死完整地址反而不能搬家。
+    """
+    if url.lower().startswith(('http://', 'https://')):
+        return url
+    base = page.url or ''
+    if base.startswith(('http://', 'https://')):
+        parsed = urlparse(base)
+        return urljoin('%s://%s' % (parsed.scheme, parsed.netloc), url)
+    raise ReplayError('当前页面还没有地址，接口步骤无法补全相对路径：%s' % url)
+
+
+def _json_compare(actual, op, expect):
+    """JSON 字段的期望值比较。
+
+    eq / ne 按字符串比，但两边都能转成数字时按数字比：服务端有时候返回 42，
+    面板里填的是 "42"，字符串比较虽然也能过；而 42.0 和 "42" 按字符串就过不了，
+    按数字能过。数值比数值才是用户填期望值时脑子里想的那件事。
+    """
+    if op == 'exists':
+        return True
+    left = '' if actual is None else str(actual)
+    if op in ('eq', 'ne'):
+        same = left == expect
+        if not same:
+            try:
+                same = float(left) == float(expect)
+            except (TypeError, ValueError):
+                same = False
+        return same if op == 'eq' else not same
+    if op == 'contains':
+        return expect in left
+    try:
+        left_num, expect_num = float(left), float(expect)
+    except (TypeError, ValueError):
+        return False
+    return left_num > expect_num if op == 'gt' else left_num < expect_num
+
+
+def _check_response(check, status, text, data):
+    """执行一条校验，返回 (是否通过, 失败说明)。"""
+    kind = check.get('kind')
+    op = check.get('op')
+    want = check.get('value')
+    if kind == 'status':
+        ok = (status == want) if op == 'eq' else (status != want)
+        return ok, '状态码不符：期望 %s%s，实际 %s' % (
+            '不等于 ' if op == 'ne' else '', want, status)
+    if kind == 'json':
+        path = check.get('path') or ''
+        if data is None:
+            return False, '响应不是合法 JSON，无法校验 %s' % path
+        found, actual = read_json_path(data, path)
+        if not found:
+            return False, 'JSON 字段 %s 不存在（响应里没有这个键）' % path
+        if op == 'exists':
+            return True, ''
+        ok = _json_compare(actual, op or 'eq', want)
+        op_text = {'eq': '等于', 'ne': '不等于', 'contains': '包含',
+                   'gt': '大于', 'lt': '小于'}.get(op, op)
+        return ok, 'JSON 字段 %s 不符：期望%s %s，实际 %s' % (path, op_text, want, actual)
+    if kind == 'text':
+        ok = (str(want) in (text or '')) if op == 'contains' else (str(want) not in (text or ''))
+        return ok, ('响应文本不含「%s」' % want) if op == 'contains' else (
+            '响应文本不该含「%s」' % want)
+    return False, '不认识的校验类型：%s' % kind
+
+
+def _do_request(step, page, variables):
+    """发一次接口请求，按 checks 校验、按 captures 取值。
+
+    走 page.request：它和当前浏览器共享 cookie，录制时登录过，这里就不用再登一次。
+    代价是它只共享 cookie，不共享 Authorization 这类自定义头——那种必须写在步骤的
+    headers 里（面板会把录制时抓到的 Authorization 一并填进去）。
+
+    校验全跑完再一起报错，而不是第一个不过就抛：一个接口常常是三处一起看，
+    逐条报能让人一次改完，不用来回跑。
+    """
+    conf = step.get('request') or {}
+    method = (conf.get('method') or 'GET').upper()
+    url = _absolute_url(page, str(conf.get('url') or ''))
+    headers = dict(conf.get('headers') or {})
+    body_type = conf.get('body_type') or 'none'
+    body = conf.get('body') or ''
+    timeout = float(conf.get('timeout') or 15) * 1000
+
+    # Content-Type 只补默认值，不覆盖用户填的：有人会写 application/json;charset=UTF-8。
+    if body_type == 'json':
+        if not any(k.lower() == 'content-type' for k in headers):
+            headers['Content-Type'] = 'application/json'
+    elif body_type == 'form':
+        if not any(k.lower() == 'content-type' for k in headers):
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
+
+    kwargs = {'method': method, 'headers': headers, 'timeout': timeout,
+              'fail_on_status_code': False}
+    if body_type in ('json', 'form', 'text') and body:
+        # data 传字符串而不是 dict：dict 会被请求库重新序列化，用户写的键序和
+        # 空格全变，遇到对 body 做签名的接口就会失败。
+        kwargs['data'] = body
+    try:
+        resp = page.request.fetch(url, **kwargs)
+    except Exception as exc:      # noqa: BLE001 - 网络错误、URL 写错、页面已关，都收成一句
+        raise ReplayError('接口请求发不出去：%s' % str(exc)[:200]) from exc
+
+    status = int(resp.status)
+    try:
+        text = resp.text()
+    except Exception:             # 二进制响应 / 已释放
+        text = ''
+    data = None
+    if text.strip():
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+
+    failures = []
+    for check in (step.get('checks') or []):
+        ok, message = _check_response(check, status, text, data)
+        if not ok:
+            failures.append(message)
+    if failures:
+        raise ReplayError('；'.join(failures))
+
+    got = {}
+    for item in (step.get('captures') or []):
+        var = item.get('var') or ''
+        path = item.get('path') or ''
+        if data is None:
+            raise ReplayError('响应不是合法 JSON，取不到变量 %s（%s）' % (var, path))
+        found, value = read_json_path(data, path)
+        if not found:
+            raise ReplayError('响应里没有 %s，取不到变量 %s' % (path, var))
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value, ensure_ascii=False)
+        stored = '' if value is None else str(value)
+        got[var] = stored
+        if variables is not None:
+            variables[var] = stored
+
+    return None, {'request': {'method': method, 'url': url, 'status': status,
+                              'checks': len(step.get('checks') or []), 'vars': got}}
 
 
 def _compare_values(left, right, op, compare):
@@ -613,6 +763,9 @@ def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None, 
     kind = step['type']
     if kind == 'capture':
         return _do_capture(step, page, framework, variables)
+    if kind == 'request':
+        # 接口步骤不碰元素，也不需要 page 可见：登录态在 context 上，cookie 自动带。
+        return _do_request(step, page, variables)
     if kind == 'goto':
         url = step['url']
         # 同源同路径、只有 hash 不同时，goto 只是一次同文档跳转，页面**不会重新加载**：
@@ -711,6 +864,10 @@ def _step_label(step):
         if (conf.get('mode') or 'number') == 'text':
             return '提取变量：读整段文字存入 %s' % var
         return '提取变量：取第 %s 个数字存入 %s' % (conf.get('nth') or 1, var)
+    if kind == 'request':
+        conf = step.get('request') or {}
+        return '接口：%s %s' % (conf.get('method') or 'GET',
+                               (conf.get('url') or '')[:80])
     if kind == 'slider':
         selector = ((step.get('slider') or {}).get('selector') or '').strip()
         return '滑块验证（%s）' % (selector or '自动识别容器')
@@ -734,6 +891,7 @@ def _entry(step, chosen, ok, error=None, poll=None):
     captcha_detail = poll.get('captcha') if isinstance(poll, dict) else None
     file_detail = poll.get('file') if isinstance(poll, dict) else None
     capture_detail = poll.get('capture') if isinstance(poll, dict) else None
+    request_detail = poll.get('request') if isinstance(poll, dict) else None
     used = None
     if chosen:
         matches = chosen.get('count')
@@ -764,7 +922,8 @@ def _entry(step, chosen, ok, error=None, poll=None):
         # 轮询等待才有的明细：等了几秒、刷新了几轮。失败时靠它区分「设备没起来」和「定位写错了」。
         # 滑块的结果不能塞进 poll：前端把 poll 当「等了多久 / 刷新几次」渲染，
         # 塞进去就会显示成「轮询 undefineds」。单独一个字段。文件同理。
-        'poll': None if (slider_detail or captcha_detail or file_detail or capture_detail) else poll,
+        'poll': None if (slider_detail or captcha_detail or file_detail
+                         or capture_detail or request_detail) else poll,
         'slider': slider_detail,
         'captcha': captcha_detail,
         # 取值的落点：变量名 + 这次读到的值。前端据此显示「total = 67」，
@@ -773,6 +932,8 @@ def _entry(step, chosen, ok, error=None, poll=None):
         # upload / download 的落盘结果：文件名、体积、行数。前端拿它在步骤行里显示
         # 「导出成功 · 123KB · 18 行」，比只给一个绿色对勾有用得多。
         'file': file_detail,
+        # 接口步骤的结果：方法、地址、实际状态码、取到了哪些变量。
+        'request': request_detail,
     }
 
 

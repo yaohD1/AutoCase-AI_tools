@@ -473,6 +473,14 @@ batchDeleteTestcases(ids) {
     return api.post('/automation/recording/steps/goto',
       { url, after_no: afterNo }, { timeout: 60000 })
   },
+  // 接口请求步骤：纯数据插入，不真的发请求（发出去会改服务端数据），所以不用长超时。
+  addRecordingRequest(payload) {
+    return api.post('/automation/recording/steps/request', payload)
+  },
+  // 录制时旁听到的 xhr/fetch，面板「刚录到的请求」拉这一份。没有录制时后端返回空列表。
+  getRecordingApiLog() {
+    return api.get('/automation/recording/api-log', { silent: true })
+  },
   // 关闭浏览器步骤：只往步骤列表里加一条声明，录制中的浏览器不会被真的关掉。
   // 路径放在 /steps/ 下，和「关掉录制浏览器」的 /recording/close 区分开。
   addRecordingClose(afterNo = null) {

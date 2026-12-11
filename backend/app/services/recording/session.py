@@ -468,6 +468,9 @@ EDITABLE_FIELDS = {
     # 内容还是上一轮的，读早了会存到旧数值（实测踩过几次）。
     'capture': ('mode', 'nth', 'var', 'target_alias', 'wait'),
     'captcha': ('selector', 'input_selector', 'charset', 'length', 'attempts', 'timeout', 'model'),
+    # 接口步骤的三块都是纯数据：整块替换，前端弹窗总是提交完整对象。
+    # 校验和取值跟着请求一起改，避免出现「地址换了、校验还指着旧字段」的半新半旧状态。
+    'request': ('request', 'checks', 'captures'),
     # 导入：换文件（path 由前端传资产相对路径），换控件（target_alias）。
     # 下载：换校验条件，换触发按钮。
     'upload': ('file', 'target_alias'),
@@ -478,6 +481,20 @@ MAX_VALUE_LENGTH = 500
 # 新录入的点击默认带「执行前等待」（面板上那个闹钟）：先等元素可见再点。
 # 不补历史草稿——同一个录制重新生成时，不该凭空多出一堆等待。
 DEFAULT_SETTLE_SECONDS = 5
+
+# 录制时的接口旁听：面板里那排「刚录到的请求」。
+# 只留最近 50 条——够覆盖一次操作流程，再多也没人往下翻；响应体只截前 2KB，
+# 用途是「认得出是哪个请求」，不是把响应存下来。
+API_LOG_MAX = 50
+API_BODY_MAX = 2000
+API_BODY_SKIP_BYTES = 512 * 1024
+API_TEXT_TYPES = ('application/json', 'text/', '+json', 'application/xml',
+                  'application/javascript')
+# 这些头每台机器都不一样（Host / UA / Accept-Encoding），照抄进脚本只会让回放
+# 换个环境就失败。真正要带的是 Content-Type、Authorization、X-* 这类业务头。
+API_SKIP_HEADERS = ('host', 'content-length', 'connection', 'accept-encoding',
+                    'user-agent', 'accept', 'origin', 'referer', 'accept-language',
+                    'sec-fetch-mode', 'sec-fetch-site', 'sec-fetch-dest')
 
 
 def default_settle(kind):
@@ -694,6 +711,11 @@ class RecordingSession(object):
         # 页面内悬浮面板默认关闭，只保留操作点的即时徽标。
         self._hud_panel = hud_panel
         self._lock = threading.RLock()
+        # 录制时旁路记下的接口请求（最近 API_LOG_MAX 条），只给面板的请求池用。
+        # 独立一把锁：它由录制线程的事件回调写、由 Flask 线程读，和主锁混用会让
+        # 「取快照」和「记一条请求」互相等，录制窗口会卡。
+        self._api_log = []
+        self._api_lock = threading.Lock()
         self._ready = threading.Event()
         self._commands = queue.Queue()
         # Playwright 回调只入队，真正的同步调用在录制线程的循环里执行（在回调内调用会死锁）。
@@ -2154,6 +2176,21 @@ class RecordingSession(object):
                     else:
                         conf.pop('wait', None)
                 step['capture'] = conf
+            elif kind == 'request':
+                # 三块整块替换：前端弹窗永远提交完整对象，后端不猜「没传的字段该保留还是清空」。
+                try:
+                    conf, out_checks, out_captures = ir.check_request(
+                        changes.get('request', step.get('request')),
+                        changes.get('checks', step.get('checks')),
+                        changes.get('captures', step.get('captures')))
+                except ValueError as exc:
+                    raise RecordingError(str(exc))
+                # 变量名和「提取变量」步骤共用一个命名空间，重名会让后生成的断言取到另一个值。
+                self._assert_vars_free(step, out_captures)
+                step['request'] = conf
+                step['checks'] = out_checks
+                step['captures'] = out_captures
+                step['label'] = ir.request_label(step)
             elif kind == 'goto':
                 step['url'] = _check_nav_url(changes.get('url'))
             elif kind == 'sleep':
@@ -2898,6 +2935,52 @@ class RecordingSession(object):
         self._schedule_hud()
         return self.snapshot()
 
+    def _assert_vars_free(self, exclude, captures):
+        """接口提取的变量名不能和已有变量撞车。
+
+        「提取变量」步骤和接口的 captures 共用一个命名空间（生成端都写成同名变量）。
+        撞了之后后一个会静默盖掉前一个，断言比的到底是哪个值就说不清了，
+        而且要到回放通过之后才会发现。
+        """
+        wanted = {item['var'] for item in (captures or []) if item.get('var')}
+        if not wanted:
+            return
+        for other in self._steps:
+            if other is exclude:
+                continue
+            if other.get('type') == 'capture':
+                names = [(other.get('capture') or {}).get('var')]
+            elif other.get('type') == 'request':
+                names = [item.get('var') for item in (other.get('captures') or [])]
+            else:
+                names = []
+            for name in names:
+                if name and name in wanted:
+                    raise RecordingError('变量名 %s 已经用过了（第 %s 步），换一个'
+                                         % (name, other.get('no')))
+
+    def add_request_step(self, request, checks=None, captures=None, after_no=None):
+        """插入一步「调接口」。纯数据，录制中和停止后走同一条路。
+
+        不真的发一次：录制时发出去会改服务端数据（新建、修改、删除都可能是 POST），
+        而这一步是给人补的——填完点插入，列表里立刻多一行才对。
+        要验证它通不通，走「即时回放」那一步，那是明确的执行动作。
+        """
+        try:
+            conf, out_checks, out_captures = ir.check_request(request, checks, captures)
+        except ValueError as exc:
+            raise RecordingError(str(exc))
+        with self._lock:
+            after_no = self._after_no_for_manual(after_no)
+            self._assert_vars_free(None, out_captures)
+            step = ir.make_step('request', no=0, source='manual',
+                                page_index=self._page_index_near(after_no),
+                                request=conf, checks=out_checks, captures=out_captures)
+            self._insert_step(step, after_no)
+            self._renumber()
+        self._schedule_hud()
+        return self.snapshot()
+
     # 这两类步骤不给复制：close 是收尾，复制一条会让后面的步骤永远跑不到；
     # new_page 是「点击打开了新标签页」的内部记录，凭空多一条会把后续步骤绑到错的页上。
     COPY_BLOCKED = ('close', 'new_page')
@@ -3315,6 +3398,9 @@ class RecordingSession(object):
                     )
                 self._context.add_init_script(path=RECORDER_JS)
                 self._context.on('page', self._on_new_page)
+                # 接口旁听是纯观察：不拦请求、不改请求，只记一张卡给面板用。
+                # 挂 context 级而不是 page 级，多标签页里发的请求也能收到。
+                self._context.on('response', self._on_api_response)
                 page = self._context.new_page()
                 self._wire(page)
                 self._opened = True
@@ -5234,11 +5320,80 @@ class RecordingSession(object):
         except Exception:
             return False
 
+    # ---- 接口旁听 ----
+
+    def _on_api_response(self, response):
+        """把页面自己发出的一个 xhr / fetch 记成一张卡，给面板的请求池用。
+
+        只在 response 上挂：response.request 同时带着方法、地址、请求体和响应
+        状态，一个事件就能凑齐一张卡。失败的请求（连接断开、超时）没有 response
+        可拿，这里就不记——接口步骤要复现的是「能打通的那次」。
+
+        跑在录制线程的事件回调里，不能做重活：响应体只读前 2KB，声明体积超过
+        512KB 或不是文本类型就直接跳过。拖慢了的话，用户点一下要等半秒才知道
+        录上了，比没这个功能更难受。
+        """
+        try:
+            request = response.request
+            if request.resource_type not in ('xhr', 'fetch'):
+                return
+            url = request.url or ''
+            if not url.lower().startswith(('http://', 'https://')):
+                return
+            headers = response.headers or {}
+            ctype = str(headers.get('content-type') or '')
+            try:
+                size = int(headers.get('content-length') or 0)
+            except (TypeError, ValueError):
+                size = 0
+            preview = ''
+            if size <= API_BODY_SKIP_BYTES and any(t in ctype.lower() for t in API_TEXT_TYPES):
+                try:
+                    preview = (response.text() or '')[:API_BODY_MAX]
+                except Exception:      # noqa: BLE001 - 响应体已释放 / 页面正在关
+                    preview = ''
+            sent = request.post_data or ''
+            keep = {}
+            for name, value in (request.headers or {}).items():
+                if name.lower() in API_SKIP_HEADERS:
+                    continue
+                keep[name] = str(value)[:1000]
+            self._remember_api({
+                'method': (request.method or 'GET').upper(),
+                'url': url,
+                'status': int(response.status),
+                'headers': keep,
+                'body': sent[:API_BODY_MAX],
+                'content_type': ctype[:120],
+                'preview': preview,
+                'ts': time.time(),
+            })
+        except Exception:              # noqa: BLE001 - 旁听失败不能影响录制
+            return
+
+    def _remember_api(self, item):
+        """同一方法 + 地址 + 请求体只留最新一条，并把它提到最前面。
+
+        页面上的查询会反复发同一个请求（翻页、轮询、重渲染），不去重的话
+        50 条上限几秒就被同一张卡占满，用户根本翻不到想插的那一个。
+        """
+        key = (item['method'], item['url'], item['body'])
+        with self._api_lock:
+            self._api_log = [x for x in self._api_log
+                             if (x['method'], x['url'], x['body']) != key]
+            self._api_log.insert(0, item)
+            del self._api_log[API_LOG_MAX:]
+
+    def api_log(self):
+        """给面板的请求池。拷一份出去，读的人不该看见后续插入。"""
+        with self._api_lock:
+            return [dict(item, headers=dict(item.get('headers') or {}))
+                    for item in self._api_log]
+
     # ---- 页面与事件 ----
 
     def _on_new_page(self, page):
         self._inbox.put(lambda: self._handle_new_page(page))
-
     def _handle_new_page(self, page):
         # 停止后浏览器还开着，用户可能又开新标签页；那时不该再往列表里加步骤。
         if self._opened and id(page) not in self._wired and self.status == 'recording':

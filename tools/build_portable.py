@@ -21,6 +21,7 @@ site-packages 铺进去，整包可以任意挪动。
     python tools/build_portable.py --zip           # 额外压一个 zip
 """
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -81,8 +82,40 @@ def mb(num):
     return '%.0f MB' % (num / 1024 / 1024)
 
 
+def env_value(key):
+    """读仓库根 .env 里的一个键。没有就返回空串。
+
+    只认 `KEY=值` 这一种写法（注释行跳过）：.env 是本项目的格式，不引第三方解析器。
+    """
+    path = ROOT / '.env'
+    if not path.is_file():
+        return ''
+    for raw in path.read_text(encoding='utf-8', errors='replace').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        name, value = line.split('=', 1)
+        if name.strip() == key:
+            return value.strip().strip('"').strip("'")
+    return ''
+
+
 def find_opencode():
-    """找包里要带的那份 opencode.exe：优先 current，否则取版本号最大的一个。"""
+    """找包里要带的那份 opencode.exe。
+
+    顺序：.env 里钉住的 OPENCODE_BIN → scoop current → 版本号最大的一个。
+    **必须优先 .env**：开发环境钉在 1.18.31，是因为 1.18.32 起 planner 的 task 委派坏了
+    （planner 从不运行，生成以「completed without generating workspace files」失败）。
+    取 scoop current 会悄悄把坏版本带进包里，症状是生成任务书/脚本直接不产出文件。
+    """
+    pinned = env_value('OPENCODE_BIN')
+    if pinned and not pinned.lower().endswith('opencode'):       # 不是裸命令名
+        exe = Path(pinned)
+        if exe.is_file():
+            say('  opencode 用 .env 钉住的：%s' % exe)
+            return exe
+        say('  .env 里的 OPENCODE_BIN 不存在，退回 scoop：%s' % pinned)
+
     apps = Path(os.environ.get('AUTOCASE_OPENCODE_HOME')
                 or r'C:\Users\11031\scoop\apps\opencode')
     current = apps / 'current' / 'opencode.exe'
@@ -165,6 +198,52 @@ def copy_opencode():
     return target
 
 
+def browser_revisions():
+    """从 venv 里那份 playwright 的 browsers.json 读出 chromium 要哪两个目录。
+
+    为什么读文件而不是问 playwright：打包脚本本身跑在系统 Python 上（通常没装
+    playwright），而包内运行时铺的正是 .venv 的 site-packages，两边必须是同一版。
+    """
+    manifest = VENV_SP / 'playwright' / 'driver' / 'package' / 'browsers.json'
+    if not manifest.is_file():
+        raise SystemExit('找不到 %s，无法确定要带的浏览器版本' % manifest)
+    wanted = ('chromium', 'chromium-headless-shell')
+    revisions = {}
+    for item in json.loads(manifest.read_text(encoding='utf-8')).get('browsers', []):
+        name = item.get('name')
+        if name in wanted and item.get('installByDefault', True):
+            revisions[name] = str(item.get('revision'))
+    missing = [n for n in wanted if n not in revisions]
+    if missing:
+        raise SystemExit('browsers.json 里没有 %s' % '、'.join(missing))
+    return revisions
+
+
+def copy_browsers():
+    """把 Playwright 的 Chromium 一起带走。
+
+    代码里所有浏览器都走 `p.chromium.launch()`，执行文件默认从当前用户的
+    `%LOCALAPPDATA%\\ms-playwright` 找 —— 换台机器、换个用户就没了，录制/回放/调试
+    全部报 Executable doesn't exist。launcher.py 会把 PLAYWRIGHT_BROWSERS_PATH
+    指到包内，所以这里只要按 revision 把目录铺进去。
+
+    两个都要：headless 走的是 chromium_headless_shell，缺了它即时回放和验证会挂。
+    """
+    home = Path(os.environ.get('AUTOCASE_PLAYWRIGHT_HOME')
+                or Path(os.environ['LOCALAPPDATA']) / 'ms-playwright')
+    dest_root = OUT / 'runtime' / 'ms-playwright'
+    dest_root.mkdir(parents=True, exist_ok=True)
+    for name, revision in browser_revisions().items():
+        # 目录名里的连字符会换下划线：chromium-headless-shell → chromium_headless_shell-1223
+        folder = home / ('%s-%s' % (name.replace('-', '_'), revision))
+        if not folder.is_dir():
+            raise SystemExit('本机没有 %s，先跑一次 playwright install chromium' % folder)
+        dest = dest_root / folder.name
+        say('· 复制浏览器：%s' % folder.name)
+        shutil.copytree(folder, dest, ignore=shutil.ignore_patterns('*.pdb', 'INSTALLATION_COMPLETE'))
+    return dest_root
+
+
 def write_config():
     """配置文件按便携版重写：路径指回包内，别的调优项原样保留。"""
     say('· 写配置')
@@ -215,17 +294,23 @@ def write_readme():
 
 目录说明
 --------
-runtime\\python\\   随包带的 Python 与全部依赖，目标机器不需要装 Python
-backend\\          后端源码
-frontend\\dist\\    已构建的前端（由本机的 Flask 直接发出）
-opencode\\          生成脚本/任务书用的命令行
-storage\\           数据库与历史数据
+runtime\\python\\        随包带的 Python 与全部依赖，目标机器不需要装 Python
+runtime\\ms-playwright\\ 随包带的 Chromium（录制、回放、调试都用它），不要删
+backend\\               后端源码
+frontend\\dist\\         已构建的前端（由本机的 Flask 直接发出）
+opencode\\               生成脚本/任务书用的命令行（版本见 .env 里的 OPENCODE_BIN）
+storage\\                数据库与历史数据
 
 目标机器需要准备什么
 --------------------
-1. Chrome（录制和回放要用）。其它都不用装。
-2. 能访问被测系统的网络。工作区（被测项目所在的目录）自己准备，
-   打开界面后在「设置 / 录制」里重新选一次路径。
+1. Python、Chromium、opencode 都在包里，不用另装。
+2. 录音/回放被测系统：能访问被测系统的网络即可。
+3. **执行和调试 Robot 用例是例外**：用的是被测项目自己的环境，包替不了。
+   工作区里必须有 venv 或 .venv，里面装了 robotframework + robotframework-seleniumlibrary
+   + selenium；并且有 tools\\chromedriver.exe，其版本要和这台机器上装的 Chrome 主干版本
+   对得上（Chrome 136 → chromedriver 136）。两处不满足时，执行页会报「找不到 Python
+   环境」或「driver 找不到」。
+4. 生成脚本/任务书要能访问 opencode.models.json 里配置的模型端点（公网或内网）。
 
 工作区选不到？
 --------------
@@ -234,12 +319,14 @@ storage\\           数据库与历史数据
     AUTOMATION_WORKSPACE_ROOT=D:////你的//目录
 改了要重启（关掉控制台窗口再双击启动）。
 
-迁移后要检查的两处
+迁移后要检查的几处
 ------------------
 1. 工作区路径：数据库里存的是上一台机器上的绝对路径（比如 D:\\autoproject）。
    换机器后这些路径不存在，需要在界面上重新指定工作区，否则录制/生成会报找不到目录。
-2. 模型配置：opencode.models.json 里带明文 API Key，随包一起带过去了；
+2. 图片路径不用管：启动时会自动把 storage\\uploads 里同名文件的旧绝对路径改到当前位置。
+3. 模型配置：opencode.models.json 里带明文 API Key，随包一起带过去了；
    如果这份包要交给别人，先把 Key 换成对方自己的。
+4. 历史测试记录里的截图/日志是上一台机器跑出来的，可以正常查看，不用重跑。
 
 换端口 / 换监听地址
 -------------------
@@ -268,6 +355,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--fresh-storage', action='store_true',
                         help='不带历史数据，只留空库')
+    parser.add_argument('--with-browser', action='store_true',
+                        help='把 Playwright 的 Chromium 一起带走（目标机没有浏览器缓存时必带）')
     parser.add_argument('--zip', action='store_true', help='顺带压成 zip')
     args = parser.parse_args()
 
@@ -283,6 +372,8 @@ def main():
     copy_app()
     copy_storage(not args.fresh_storage)
     copy_opencode()
+    if args.with_browser:
+        copy_browsers()
     write_config()
     write_launcher_files()
     write_readme()
