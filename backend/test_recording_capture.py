@@ -304,6 +304,39 @@ class ValuesMatchInsertTest(_Base):
         self.assertEqual(step['target']['alias'], '共 915 条')
         self.assertIsNone(step['intent']['right_var'])
 
+    def test_compare_mode_survives_insert_and_edit(self):
+        """比较口径要原样落到 intent 上：回放、预演、生成脚本都只认这一个字段。
+
+        默认 auto 是老行为（能转数字按数字），显式选「按文本」时不能被吞掉——
+        0012 和 12 只有按文本才判不相等。
+        """
+        session = self.session_with_vars()
+        session.add_compare_steps({
+            'op': 'equal',
+            'left': {'var': 'total_product'},
+            'right': {'var': 'product_total'},
+        })
+        self.assertEqual('auto', session._steps[-1]['intent']['compare'])
+
+        session.add_compare_steps({
+            'op': 'equal', 'compare': 'text',
+            'left': {'var': 'total_product'},
+            'right': {'const': '0012'},
+        })
+        self.assertEqual('text', session._steps[-1]['intent']['compare'])
+
+    def test_unknown_compare_mode_is_rejected(self):
+        session = self.session_with_vars()
+        before = len(session._steps)
+        with self.assertRaises(RecordingError) as ctx:
+            session.add_compare_steps({
+                'op': 'equal', 'compare': 'fuzzy',
+                'left': {'var': 'total_product'},
+                'right': {'const': '0012'},
+            })
+        self.assertIn('自动 / 数字 / 文字', str(ctx.exception))
+        self.assertEqual(before, len(session._steps))
+
     def test_constant_side_needs_no_capture_step(self):
         """右边写常量时只多一条断言：常量不需要提取，也不该占一个变量名。"""
         session = self.session([self.recorded('共 915 条')])

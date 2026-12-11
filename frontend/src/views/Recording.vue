@@ -2405,6 +2405,17 @@
                 <el-radio-button label="not_equal">不相等</el-radio-button>
               </el-radio-group>
             </div>
+            <div class="slider-field">
+              <span class="poll-label">比法</span>
+              <el-select v-model="draft.matchCompare" size="small" style="width: 168px">
+                <el-option label="自动" value="auto" />
+                <el-option label="按文本" value="text" />
+                <el-option label="按数字" value="number" />
+              </el-select>
+            </div>
+            <div class="field-hint">
+              自动：两边都能当数字就按数字比，否则按文本全等。编号带前导零（0012 和 12）选「按文本」。
+            </div>
 
             <!-- 右值三种来源。默认「变量」：拿两个提取值互相比是最常见的用法；
                  元素那一路要先拾取；常量那一路是「拿一个固定值去比」，比如
@@ -3891,6 +3902,7 @@
         :step="apiStep.step"
         :after-no="apiStep.afterNo"
         :base-url="apiStep.baseUrl"
+        :used-vars="captureVars"
         @saved="onApiStepSaved"
       />
 
@@ -4779,9 +4791,22 @@ function elementSideOf(alias, pick) {
 }
 // 两值比较的左边只能引用已插入的提取变量步骤：手写一个变量名会得到永远取不到值的名字，
 // 而且要到回放（甚至生成之后）才暴露。
-const captureVars = computed(() => (steps.value || [])
-  .filter(s => s.type === 'capture' && s.capture && s.capture.var)
-  .map(s => s.capture.var))
+// 能被「两值比较」「导出条数」引用的变量：提取变量步骤，加上接口步骤里取的那些。
+// 两者在回放和生成脚本里本来就是同一个命名空间，这里漏掉接口那一路，
+// 用户就会遇到「接口明明取了变量，下拉里却选不到」。
+const captureVars = computed(() => {
+  const names = []
+  ;(steps.value || []).forEach(step => {
+    if (step.type === 'capture' && step.capture && step.capture.var) {
+      names.push(step.capture.var)
+    } else if (step.type === 'request') {
+      ;(step.captures || []).forEach(row => {
+        if (row && row.var) names.push(row.var)
+      })
+    }
+  })
+  return Array.from(new Set(names))
+})
 // 右值的变量列表去掉左值：拿一个变量跟它自己比永远成立，留着只会让人误选。
 const rightVarOptions = computed(
   () => captureVars.value.filter(name => name !== (draft.value?.matchLeft || '')))
@@ -9012,7 +9037,7 @@ function draftSignature(d) {
     // 提取变量的三样：改名、换取值方式、换取第几个，都算「改过」。
     d.captureMode, d.captureNth, d.captureVar,
     d.actionValue,
-    d.matchLeft, d.matchOp, d.matchRight, d.matchRightMode, d.matchRightConst,
+    d.matchLeft, d.matchOp, d.matchCompare, d.matchRight, d.matchRightMode, d.matchRightConst,
     d.matchLeftMode, d.matchLeftTarget, d.matchLeftPick, d.matchRightPick,
     d.allowWait, d.timeout, d.interval, d.reload,
     d.tableTarget, d.table, d.columns, d.rowScope, d.rowScopeRows, d.text
@@ -9165,6 +9190,9 @@ function openDraft(kind, afterNo = null, editNo = null) {
     matchLeftTarget: '',
     matchLeftPick: { mode: 'number', nth: 1 },
     matchOp: 'equal',
+    // 比较口径。默认「自动」和以前一致；纯数字编码（0012 vs 12）必须切「按文本」，
+    // 否则会被当成数字比，前导零和小数尾零都被吃掉，明明不一致却判相等。
+    matchCompare: 'auto',
     matchRight: '',
     matchRightMode: captureVars.value.length > 1 ? 'var' : 'element',
     matchRightPick: { mode: 'number', nth: 1 },
@@ -9308,6 +9336,7 @@ function openDraftForStep(step) {
       d.matchLeftTarget = (intent.left_element && intent.left_element.target) || ''
       d.matchLeftPick = pickRuleOf(intent.left_element)
       d.matchOp = intent.op || 'equal'
+      d.matchCompare = intent.compare || 'auto'
       d.matchRight = intent.right_var || ''
       // 常量用 != null 判：空串是合法的常量（比「这段文字是空的」），和「没有这个字段」要分开。
       d.matchRightConst = intent.right_const != null ? String(intent.right_const) : ''
@@ -9921,7 +9950,7 @@ function buildFormIntent(current) {
       intent.left_element = elementSideOf(current.matchLeftTarget, current.matchLeftPick)
     }
     intent.op = current.matchOp || 'equal'
-    intent.compare = 'auto'
+    intent.compare = current.matchCompare || 'auto'
     intent.right_var = null
     intent.right_const = null
     const rightMode = current.matchRightMode || 'var'

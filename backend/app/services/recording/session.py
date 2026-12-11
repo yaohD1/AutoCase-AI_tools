@@ -483,10 +483,12 @@ MAX_VALUE_LENGTH = 500
 DEFAULT_SETTLE_SECONDS = 5
 
 # 录制时的接口旁听：面板里那排「刚录到的请求」。
-# 只留最近 50 条——够覆盖一次操作流程，再多也没人往下翻；响应体只截前 2KB，
-# 用途是「认得出是哪个请求」，不是把响应存下来。
+# 只留最近 50 条——够覆盖一次操作流程，再多也没人往下翻。
+# 响应体存两份：preview 是列表里那点摘要（认得出是哪个请求），response_body 是
+# 给「看响应」弹窗用的全文，上限 256KB——够看清结构，又不至于把 50 条池子撑到几百兆。
 API_LOG_MAX = 50
 API_BODY_MAX = 2000
+API_VIEW_MAX = 256 * 1024
 API_BODY_SKIP_BYTES = 512 * 1024
 API_TEXT_TYPES = ('application/json', 'text/', '+json', 'application/xml',
                   'application/javascript')
@@ -715,6 +717,7 @@ class RecordingSession(object):
         # 独立一把锁：它由录制线程的事件回调写、由 Flask 线程读，和主锁混用会让
         # 「取快照」和「记一条请求」互相等，录制窗口会卡。
         self._api_log = []
+        self._api_seq = 0
         self._api_lock = threading.Lock()
         self._ready = threading.Event()
         self._commands = queue.Queue()
@@ -2704,8 +2707,22 @@ class RecordingSession(object):
         return {'var': var or None, 'target_alias': alias, 'mode': mode, 'nth': nth}
 
     def _var_names(self):
-        return [s['capture']['var'] for s in self._steps
-                if s.get('type') == 'capture' and (s.get('capture') or {}).get('var')]
+        """当前已经占用的变量名。
+
+        「提取变量」步骤和接口步骤的 captures 是同一个命名空间——生成脚本时都写成
+        同名变量，断言和输入引用的也是它。自动变量名（cmp_1）必须看见接口这一路，
+        否则会先给出一个必然冲突的名字，等用户点插入才报错。
+        """
+        names = []
+        for step in self._steps:
+            if step.get('type') == 'capture':
+                var = (step.get('capture') or {}).get('var')
+                if var:
+                    names.append(var)
+            elif step.get('type') == 'request':
+                names.extend(c.get('var') for c in (step.get('captures') or [])
+                             if c.get('var'))
+        return names
 
     def _next_var_name(self, used=None):
         """自动变量名：cmp_1、cmp_2……跳过已经占用的。
@@ -5329,9 +5346,9 @@ class RecordingSession(object):
         状态，一个事件就能凑齐一张卡。失败的请求（连接断开、超时）没有 response
         可拿，这里就不记——接口步骤要复现的是「能打通的那次」。
 
-        跑在录制线程的事件回调里，不能做重活：响应体只读前 2KB，声明体积超过
-        512KB 或不是文本类型就直接跳过。拖慢了的话，用户点一下要等半秒才知道
-        录上了，比没这个功能更难受。
+        跑在录制线程的事件回调里，不能做重活：声明体积超过 512KB 或不是文本类型
+        就直接跳过。拖慢了的话，用户点一下要等半秒才知道录上了，比没这个功能更难受。
+        读一次全文，切出两份：列表用的 2KB 摘要，和详情弹窗用的 256KB。
         """
         try:
             request = response.request
@@ -5346,12 +5363,12 @@ class RecordingSession(object):
                 size = int(headers.get('content-length') or 0)
             except (TypeError, ValueError):
                 size = 0
-            preview = ''
+            text = ''
             if size <= API_BODY_SKIP_BYTES and any(t in ctype.lower() for t in API_TEXT_TYPES):
                 try:
-                    preview = (response.text() or '')[:API_BODY_MAX]
+                    text = response.text() or ''
                 except Exception:      # noqa: BLE001 - 响应体已释放 / 页面正在关
-                    preview = ''
+                    text = ''
             sent = request.post_data or ''
             keep = {}
             for name, value in (request.headers or {}).items():
@@ -5365,7 +5382,9 @@ class RecordingSession(object):
                 'headers': keep,
                 'body': sent[:API_BODY_MAX],
                 'content_type': ctype[:120],
-                'preview': preview,
+                'preview': text[:API_BODY_MAX],
+                'response_body': text[:API_VIEW_MAX],
+                'response_truncated': len(text) > API_VIEW_MAX,
                 'ts': time.time(),
             })
         except Exception:              # noqa: BLE001 - 旁听失败不能影响录制
@@ -5376,19 +5395,39 @@ class RecordingSession(object):
 
         页面上的查询会反复发同一个请求（翻页、轮询、重渲染），不去重的话
         50 条上限几秒就被同一张卡占满，用户根本翻不到想插的那一个。
+
+        每条带一个自增 id：前端拿 id 回拉完整响应，比用列表下标稳——池子随时会插新条目。
         """
         key = (item['method'], item['url'], item['body'])
         with self._api_lock:
+            self._api_seq += 1
+            item = dict(item, id=self._api_seq)
             self._api_log = [x for x in self._api_log
                              if (x['method'], x['url'], x['body']) != key]
             self._api_log.insert(0, item)
             del self._api_log[API_LOG_MAX:]
 
     def api_log(self):
-        """给面板的请求池。拷一份出去，读的人不该看见后续插入。"""
+        """给面板的请求池。拷一份出去，读的人不该看见后续插入。
+
+        不带 response_body：50 条 × 256KB 一起塞给列表没有必要，详情走 api_item()，
+        点开哪条拉哪条。
+        """
         with self._api_lock:
-            return [dict(item, headers=dict(item.get('headers') or {}))
-                    for item in self._api_log]
+            rows = []
+            for item in self._api_log:
+                row = {k: v for k, v in item.items() if k != 'response_body'}
+                row['headers'] = dict(item.get('headers') or {})
+                rows.append(row)
+            return rows
+
+    def api_item(self, item_id):
+        """按 id 取一条，带完整响应体。找不到返回 None。"""
+        with self._api_lock:
+            for item in self._api_log:
+                if item.get('id') == item_id:
+                    return dict(item, headers=dict(item.get('headers') or {}))
+        return None
 
     # ---- 页面与事件 ----
 

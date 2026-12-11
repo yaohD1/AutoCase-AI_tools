@@ -1079,6 +1079,20 @@ def recording_api_log():
     return jsonify({'items': items}), 200
 
 
+@recording_bp.route('/automation/recording/api-log/<int:item_id>')
+def recording_api_item(item_id):
+    """一条请求的完整响应，给「看响应」弹窗用。
+
+    列表只带 2KB 摘要，全文按需取——50 条一起返回会白白传几百 KB，
+    而用户一次只看一条。
+    """
+    session = RecordingSession.current()
+    item = session.api_item(item_id) if session is not None else None
+    if item is None:
+        return jsonify({'error': '这条请求已经不在池子里了，刷新一下再试'}), 404
+    return jsonify({'item': item}), 200
+
+
 @recording_bp.route('/automation/recording/steps/request', methods=['POST'])
 def add_recording_request():
     """插入一步「接口请求」。

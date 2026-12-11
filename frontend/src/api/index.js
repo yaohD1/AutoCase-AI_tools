@@ -481,6 +481,10 @@ batchDeleteTestcases(ids) {
   getRecordingApiLog() {
     return api.get('/automation/recording/api-log', { silent: true })
   },
+  // 单条请求的完整响应，给「看响应」弹窗用。列表里只带 2KB 摘要，全文按需拉。
+  getRecordingApiItem(id) {
+    return api.get(`/automation/recording/api-log/${id}`, { silent: true })
+  },
   // 关闭浏览器步骤：只往步骤列表里加一条声明，录制中的浏览器不会被真的关掉。
   // 路径放在 /steps/ 下，和「关掉录制浏览器」的 /recording/close 区分开。
   addRecordingClose(afterNo = null) {
