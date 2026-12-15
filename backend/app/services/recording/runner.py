@@ -927,6 +927,11 @@ class RunHandle:
         self.lock = threading.Lock()
         # 调试执行时挂一个 rundebug.DebugRun：它持有状态文件和闸门命令。
         self.debug = debug
+        # 调试失败后 listener 会把进程停在闸门上保现场（浏览器还开着给人查）。
+        # 这时候数据库里的记录必须已经是 failed，不能一直显示「执行中」；
+        # 记下当时写进去的错误和时间，_persist 收尾时原样保留、不被 stopped 盖掉。
+        self.debug_failed = None
+        self.finished = False
 
     def attach(self, proc):
         with self.lock:
@@ -958,6 +963,56 @@ def progress(run_id):
     with _ACTIVE_LOCK:
         handle = _ACTIVE.get(run_id)
     return handle.snapshot() if handle else None
+
+
+def debug_pid(run_id):
+    """这次调试的 robot 进程号；跑完/注销后返回 0。
+
+    调试拼接靠它认人：被测浏览器是 robot 的子孙进程，只有从这里往下找才不会
+    错抓用户桌面上另外那个 Chrome。
+    """
+    with _ACTIVE_LOCK:
+        handle = _ACTIVE.get(run_id)
+    if handle is None:
+        return 0
+    with handle.lock:
+        proc = handle.proc
+    return int(proc.pid) if proc is not None and proc.poll() is None else 0
+
+
+def _watch_debug(app, run_id, handle):
+    """盯着调试状态文件：listener 写 failed 就把运行记录收成 failed。
+
+    调试失败时进程会被故意留在闸门上（浏览器开着给人看现场），`_execute` 还阻塞在
+    读 robot 输出上，不会走到落库那一步。不补这一手的话，界面「运行记录」里这条
+    会一直显示「执行中」，哪怕浏览器早就被关了、现场已经没了。
+    """
+    dbg = handle.debug
+    while not handle.finished:
+        try:
+            state = dbg.state() or {}
+        except Exception:  # noqa: BLE001 - 状态文件正在写/还没写好，下一轮再看
+            state = {}
+        if state.get('status') == 'failed':
+            error = state.get('error') or '调试执行失败'
+            try:
+                with app.app_context():
+                    run = db.session.get(TestRun, run_id)
+                    if run is not None and run.status == 'running':
+                        now = datetime.utcnow()
+                        duration = (int((now - run.started_at).total_seconds() * 1000)
+                                    if run.started_at else 0)
+                        run.status = 'failed'
+                        run.error = error
+                        run.finished_at = now
+                        run.duration_ms = max(0, duration)
+                        db.session.commit()
+                        handle.debug_failed = {'error': error, 'at': now,
+                                               'duration_ms': max(0, duration)}
+            except Exception:  # noqa: BLE001 - 线程里记日志，别让 sqlite 抖动打断调试
+                logger.warning('同步调试失败状态到运行记录失败', exc_info=True)
+            return
+        time.sleep(0.4)
 
 
 def debug_state(run_id):
@@ -1048,6 +1103,9 @@ def start(app, workspace, selection, framework=None, debug=None):
                               name='test-run-%s' % run.id, daemon=True)
     handle.thread = thread
     thread.start()
+    if debug is not None:
+        threading.Thread(target=_watch_debug, args=(app, run.id, handle),
+                         name='test-watch-%s' % run.id, daemon=True).start()
     return run
 
 
@@ -1113,10 +1171,13 @@ def _execute(app, run_id, handle, cases):
                 rows = _label(rows, selected, by_name=False)
             _persist(run, rows, started, handle, env)
         except RunnerError as exc:
-            run.status = 'stopped' if handle.stopped else 'error'
-            run.error = str(exc)
-            run.finished_at = datetime.utcnow()
-            run.duration_ms = int((time.time() - started) * 1000)
+            if handle.debug_failed:
+                _keep_debug_failed(run, handle.debug_failed)
+            else:
+                run.status = 'stopped' if handle.stopped else 'error'
+                run.error = str(exc)
+                run.finished_at = datetime.utcnow()
+                run.duration_ms = int((time.time() - started) * 1000)
             db.session.commit()
         except Exception as exc:  # noqa: BLE001 - 线程里不能把异常吞掉，要落到记录上
             db.session.rollback()
@@ -1125,6 +1186,7 @@ def _execute(app, run_id, handle, cases):
             run.finished_at = datetime.utcnow()
             db.session.commit()
         finally:
+            handle.finished = True
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(run_id, None)
             if handle.debug is not None:
@@ -1152,6 +1214,16 @@ def _trim_steps(rows):
     return dropped
 
 
+def _keep_debug_failed(run, pinned):
+    """沿用调试失败那一刻记下的结果（状态、错误原文、耗时）。"""
+    run.status = 'failed'
+    run.error = pinned.get('error') or run.error or '调试执行失败'
+    if pinned.get('at') is not None:
+        run.finished_at = pinned['at']
+    if pinned.get('duration_ms') is not None:
+        run.duration_ms = pinned['duration_ms']
+
+
 def _persist(run, rows, started, handle, env=None):
     # results_json 从「一个数组」扩成 {env, rows}：报告头部要展示「什么环境跑出来的」，
     # 但 test_runs 表已经是既有的，加列不会自动迁移，只能塞进这个 JSON 列。
@@ -1171,7 +1243,11 @@ def _persist(run, rows, started, handle, env=None):
     run.flaky = sum(1 for row in rows if row['status'] == 'passed' and row.get('retry'))
     run.duration_ms = int((time.time() - started) * 1000)
     run.finished_at = datetime.utcnow()
-    if handle.stopped:
+    if handle.debug_failed:
+        # 失败时已经落过一次库（那一刻执行其实就结束了，后面只是挂着浏览器看现场）。
+        # 收尾再按 rows / stopped 写会把 failed 覆盖成「没有执行到用例」或「已停止」。
+        _keep_debug_failed(run, handle.debug_failed)
+    elif handle.stopped:
         run.status = 'stopped'
     elif not rows:
         run.status = 'error'

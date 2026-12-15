@@ -46,8 +46,29 @@ WINEVENT_OUTOFCONTEXT = 0
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 MONITOR_DEFAULTTONEAREST = 2
 WM_QUIT = 0x0012
+TH32CS_SNAPPROCESS = 0x00000002
 
 _dpi_done = False
+
+if _IS_WIN:
+    _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    # 不声明 restype 会按 c_int 截断句柄，64 位下拿到的是一个无效值，
+    # 后面 Process32FirstW 直接失败，表现得像「进程表空的」。
+    _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+else:  # pragma: no cover
+    _kernel32 = None
+
+
+class _ProcessEntry32W(ctypes.Structure):
+    _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD),
+                ('th32ProcessID', wintypes.DWORD),
+                ('th32DefaultHeapID', ctypes.POINTER(ctypes.c_ulong)),
+                ('th32ModuleID', wintypes.DWORD), ('cntThreads', wintypes.DWORD),
+                ('th32ParentProcessID', wintypes.DWORD),
+                ('pcPriClassBase', wintypes.LONG), ('dwFlags', wintypes.DWORD),
+                ('szExeFile', ctypes.c_wchar * 260)]
 
 
 def available():
@@ -140,6 +161,7 @@ def move_visible(hwnd, left, top, width, height):
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
 SW_SHOW = 5
+SW_MAXIMIZE = 3
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
 SWP_NOMOVE = 0x0002
@@ -169,6 +191,17 @@ def show_window(hwnd, on=True):
         return False
     try:
         return bool(_user32.ShowWindow(hwnd, SW_SHOW if on else SW_HIDE))
+    except Exception:
+        return False
+
+
+def show_maximized(hwnd):
+    """把窗口放回最大化。退出调试拼接时用：被测项目的脚本本来就要求它最大化，
+    拼接过一次之后别把它丢在半屏上。"""
+    if not _IS_WIN or not hwnd:
+        return False
+    try:
+        return bool(_user32.ShowWindow(hwnd, SW_MAXIMIZE))
     except Exception:
         return False
 
@@ -320,6 +353,62 @@ def window_title(hwnd):
     return buf.value
 
 
+def process_table():
+    """一次快照拿全进程表：pid -> (父 pid, 可执行文件名)。
+
+    调试拼接要知道「被测浏览器是哪个窗口」，而这个浏览器是 robot 的子进程拉起来的，
+    窗口标题随被测系统变、类名又和桌面上别的 Chromium 一样。唯一稳的锚是进程树：
+    从 robot 的 pid 往下找 chrome.exe，再看这些 pid 名下的窗口。
+    """
+    if not _IS_WIN:
+        return {}
+    snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return {}
+    table = {}
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        more = _kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while more:
+            table[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID),
+                                               entry.szExeFile or '')
+            more = _kernel32.Process32NextW(snap, ctypes.byref(entry))
+    except Exception:
+        return {}
+    finally:
+        try:
+            _kernel32.CloseHandle(snap)
+        except Exception:
+            pass
+    return table
+
+
+def descendant_pids(root_pid, names=None):
+    """root 下面所有子孙进程的 pid；names 给了就只留这些可执行文件。"""
+    if not _IS_WIN or not root_pid:
+        return []
+    table = process_table()
+    if not table:
+        return []
+    children = {}
+    for pid, (ppid, _name) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    wanted = {name.lower() for name in names} if names else None
+    found, seen = [], set()
+    stack = [int(root_pid)]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child in seen:
+                continue
+            seen.add(child)
+            stack.append(child)
+            exe = (table.get(child) or (0, ''))[1].lower()
+            if wanted is None or exe in wanted:
+                found.append(child)
+    return found
+
+
 def kill_tree(pid):
     """连同子进程一起杀掉。Chromium 是多进程的，只杀根进程会留下渲染进程和窗口。"""
     if not _IS_WIN or not pid:
@@ -360,6 +449,40 @@ def all_windows(min_width=260, min_height=180):
         _user32.EnumWindows(_EnumWindowsProc(cb), 0)
     except Exception:
         return set()
+    return found
+
+
+def find_by_title(text, min_width=120, min_height=32):
+    """按标题子串找 Chromium 顶层窗口，返回 Z 序（最前）在前。
+
+    不能复用 `all_windows`：它按 260x180 过滤，那是录制面板的尺寸；调试浮窗
+    收起后只留一条 44px 的把手，用那套门槛永远找不到。这里只要求窗口可见、
+    标题匹配、尺寸看着像个真窗口（跳过 0 宽高的隐藏壳）。
+    """
+    if not _IS_WIN or not text:
+        return []
+    _ensure_dpi()
+    found = []
+
+    def cb(hwnd, _):
+        if not _user32.IsWindowVisible(hwnd):
+            return True
+        buf = ctypes.create_unicode_buffer(128)
+        _user32.GetClassNameW(hwnd, buf, 128)
+        if buf.value != 'Chrome_WidgetWin_1':
+            return True
+        if text not in window_title(hwnd):
+            return True
+        r = window_rect(hwnd)
+        if not r or r[2] < min_width or r[3] < min_height:
+            return True
+        found.append(hwnd)
+        return True
+
+    try:
+        _user32.EnumWindows(_EnumWindowsProc(cb), 0)
+    except Exception:
+        return []
     return found
 
 

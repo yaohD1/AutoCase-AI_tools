@@ -43,7 +43,7 @@
                所以 out-in 不会把跳转拖慢，只是保证两页不叠在一起。 -->
           <transition name="page" mode="out-in">
             <keep-alive>
-              <component :is="Component" :key="$route.fullPath" />
+              <component :is="Component" :key="pageKey" />
             </keep-alive>
           </transition>
         </router-view>
@@ -60,10 +60,13 @@ import { useTheme } from './composables/useTheme'
 
 const { isDark, toggle } = useTheme()
 
-// 录制编排面板（?panel=1）与嵌入外壳（?embed=1）都是全屏工作区：去掉顶部导航和页面留白。
+// 录制编排面板（?panel=1）、嵌入外壳（?embed=1）、调试栏（?dock=1）都是工具窗：
+// 去掉顶部导航和页面留白，把整块高度让给内容——调试栏只有 556 宽，顶栏那一条
+// 既占地方又没用。
 const route = useRoute()
 const router = useRouter()
-const panelMode = computed(() => route.query.panel === '1' || route.query.embed === '1')
+const panelMode = computed(() => route.query.panel === '1' || route.query.embed === '1'
+  || route.query.dock === '1')
 
 // 每次真实换页 +1，绑在导航线上当 key。
 // from.name 为空说明还是首次进入（START_LOCATION），那时不该扫线 ——
@@ -74,6 +77,12 @@ router.beforeEach((to, from) => {
   if (!from.name || to.path === from.path) return
   navTick.value += 1
 })
+
+// 组件 key：同一个页面只是 query 变了（「重新开始」换 run）不该整页重建。
+// 整页重建会走进场动画——在 --app 无壳窗口里偶发停在 opacity:0，看着就是一片白，
+// 而调试页本来就按 runId 重新拉数据，重建纯属多余。别的页面仍按 fullPath 换 key，
+// 录制面板这类靠 query 切形态的页面行为不变。
+const pageKey = computed(() => (route.name === 'RunDebug' ? route.path : route.fullPath))
 
 // 录制/生成记录是「一屏看完」的工作页：收掉 body 的 8px 默认边距和多余的页面留白，避免 16px 溢出滚出滚动条。
 const workspaceMode = computed(() => !panelMode.value && route.path.startsWith('/recording'))

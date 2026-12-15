@@ -509,6 +509,13 @@ class DebugRun:
             # 关键字体内部的执行位置。null = 当前停在顶层步骤边界，没有更深的行。
             # 结构见 RfDebugListener._frame_of：path / lineno / kw / kw_start / kw_end / file。
             'frame': raw.get('frame'),
+            # 停在某一步内部（点过「进入」）：进度仍算顶层那一步，界面上只换坐标说明。
+            'inside': bool(raw.get('inside')),
+            # 当前这一帧有没有正文、能不能再往下进。库关键字（Sleep / Click）没有正文，
+            # 置灰「进入」按钮，而不是让人点一下之后什么都没发生。
+            'can_into': bool(raw.get('can_into')),
+            # 焦点所在帧 id。前端只需要知道「进没进去」，0 就是没进。
+            'focus': int(raw.get('focus') or 0),
             # 失败画面。老的分析结果里没有 shot 字段，靠这一项兜底：
             # 用户重新分析之前也能在面板上看到当时页面长什么样。
             'shot': _latest_shot(self.dir),
@@ -546,7 +553,11 @@ class DebugRun:
     # ---------- 写控制 ----------
 
     def control(self, action):
-        mapping = {'continue': 'run', 'resume': 'run', 'pause': 'pause', 'step': 'step'}
+        # into / out 是「进入这一步」和「跳出」，只在暂停中有意义：
+        # into 让 listener 把焦点钉在当前帧，下一步停在它的子关键字前；
+        # out 焦点回父帧，父层的下一个子关键字前停（逐层退，不一下跑回顶层）。
+        mapping = {'continue': 'run', 'resume': 'run', 'pause': 'pause', 'step': 'step',
+                   'into': 'into', 'out': 'out'}
         if action not in mapping:
             raise DebugError('不认识的调试命令：%s' % action)
         self.mode = mapping[action]

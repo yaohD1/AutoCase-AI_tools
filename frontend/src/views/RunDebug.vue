@@ -1,7 +1,36 @@
 <template>
-  <div class="rd-page">
+  <!-- 外壳必须稳定：直接让 rail / page 当根节点、用 v-if 切换的话，路由的进场动画
+       不会重播，页面会停在 opacity:0（看起来是一片空白）。 -->
+  <div class="rd-shell">
+  <!-- 收起态：只留一条 44px 竖轨贴在屏幕右缘。窗口本身没变窄（后端只把它推出去），
+       留在屏上的是窗口最左边这一条，所以内容必须画在左侧、宽度正好 56。 -->
+  <div v-if="railMode" class="rd-rail">
+    <span class="rd-rail-dot" :class="state.status" :title="statusText"></span>
+    <span class="rd-rail-count" :title="`第 ${state.current || 0} 步，共 ${state.total || 0} 步`">
+      <b>{{ state.current || 0 }}</b><i>/{{ state.total || 0 }}</i>
+    </span>
+    <button type="button" class="rd-rail-btn" :disabled="!canPlay"
+            :title="state.status === 'running' ? '暂停' : '继续'" @click="togglePlay">
+      <span v-if="state.status === 'running'" class="rd-ico-pause"><i></i><i></i></span>
+      <span v-else class="rd-ico-play"></span>
+    </button>
+    <button type="button" class="rd-rail-btn" title="走一步" :disabled="!canStep" @click="stepOnce">
+      <span class="rd-ico-step"><i></i><b></b></span>
+    </button>
+    <button type="button" class="rd-rail-btn" title="停止（会关掉浏览器）"
+            :disabled="!canStop" @click="stopRun">
+      <span class="rd-ico-stop"></span>
+    </button>
+    <span v-if="state.status === 'failed'" class="rd-rail-flag" title="这一步失败，点开看原因">!</span>
+    <button type="button" class="rd-rail-open" title="展开调试栏（看代码 / 步骤 / 失败原因）"
+            @click="toggleDock">‹</button>
+  </div>
+
+  <!-- 调试栏是独立工具窗：App 去掉了顶栏，这里也不用给那 56px 让位。 -->
+  <div v-else class="rd-page" :class="{ 'is-tool': isDockWindow }">
     <header class="rd-head">
-      <button type="button" class="rd-back" title="返回执行页" @click="leave">←</button>
+      <!-- 调试栏是独立窗口，没有「上一页」可回；留个返回箭头只会让人误以为能退。 -->
+      <button v-if="!isDockWindow" type="button" class="rd-back" title="返回执行页" @click="leave">←</button>
       <div class="rd-title">
         <h1>调试执行</h1>
         <span class="rd-sub">{{ state.test || '（未命名用例）' }}</span>
@@ -15,8 +44,17 @@
         ⚠ {{ state.drift.length }} 步行号对不上
       </span>
       <div class="rd-actions">
+        <!-- 被测浏览器独占一块屏，调试页再全屏就互相盖住。拼接 = 浏览器缩到左边 62%，
+             本页开在独立的调试栏窗口里贴右边，两块铺满工作区。脚本里的
+             Maximize Browser Window 会把浏览器撑回去，所以开完之后还要一直守着接缝。 -->
+        <el-button v-if="!isDockWindow" size="small" :disabled="!runId" :loading="dockOpening"
+                   title="被测浏览器摆左、这个调试页摆右：边看页面边单步"
+                   @click="openDock">拼接</el-button>
+        <el-button v-else size="small" @click="toggleDock">收起</el-button>
+        <el-button v-if="isDockWindow" size="small" text @click="closeDock">退出拼接</el-button>
         <el-button size="small" :loading="restarting" @click="restart()">重新开始</el-button>
-        <el-button size="small" text @click="leave">退出</el-button>
+        <!-- 调试栏窗口里「退出拼接」本身就是离开，再摆一个「退出」只是让人分心。 -->
+        <el-button v-if="!isDockWindow" size="small" text @click="leave">退出</el-button>
       </div>
     </header>
 
@@ -35,6 +73,27 @@
             <span class="rd-warn-text">{{ item.text }}</span>
           </li>
         </ul>
+      </div>
+    </div>
+
+    <!-- 暂停条：单步停住时最容易被误会的地方——登录（Suite Setup）不占步骤号，
+         跑完才轮到第 1 步，界面却只有「已暂停」三个字，看起来像自己抽风停了。
+         这里把「为什么停、停在哪、下一步点哪个」一次说清。 -->
+    <div v-if="state.status === 'paused'" class="rd-pause">
+      <span class="rd-pause-dot"></span>
+      <div class="rd-pause-body">
+        <div class="rd-pause-title">{{ pauseTitle }}</div>
+        <!-- 进到关键字内部时，唯一的坐标来源：第几步 › 哪一层关键字。 -->
+        <div v-if="insideTrail" class="rd-pause-trail" :title="insideTrail">{{ insideTrail }}</div>
+        <div class="rd-pause-text">{{ pauseHint }}</div>
+      </div>
+      <div class="rd-pause-acts">
+        <el-button size="small" @click="stepOnce">走一步</el-button>
+        <el-button size="small" :disabled="!state.can_into" :title="intoHint"
+                   @click="stepInto">进入</el-button>
+        <el-button size="small" :disabled="!(state.focus > 0)" title="回到上一层关键字"
+                   @click="stepOut">跳出</el-button>
+        <el-button size="small" type="primary" @click="togglePlay">继续</el-button>
       </div>
     </div>
 
@@ -266,15 +325,21 @@
              跳过去再跳回来会让人丢掉「现在在流程的哪一步」。
              人工写的用例正文常在 Resource 里，所以这里要按 frame.file 单独加载：
              拿用例文件去切资源文件的行号，会切出一段完全无关的代码。 -->
-        <section v-if="frame" class="rd-kw">
+        <section v-if="kwOpen" class="rd-kw">
           <div class="rd-kw-head">
             <span class="rd-kw-badge">关键字内</span>
-            <span class="rd-kw-file" :title="frameFile || '用例文件'">{{ frameFileName }}</span>
-            <span class="rd-kw-path" :title="framePath">{{ framePath }}</span>
-            <span class="rd-kw-pos">{{ frame && frame.lineno ? `第 ${frame.lineno} 行` : '行号未定位' }}</span>
+            <template v-if="frame">
+              <span class="rd-kw-file" :title="frameFile || '用例文件'">{{ frameFileName }}</span>
+              <span class="rd-kw-path" :title="framePath">{{ framePath }}</span>
+              <span class="rd-kw-pos">{{ frame.lineno ? `第 ${frame.lineno} 行` : '行号未定位' }}</span>
+            </template>
+            <span v-else class="rd-kw-path">这一步没有可展示的正文</span>
           </div>
           <div ref="kwEl" class="rd-kw-body">
-            <div v-if="frameLoading" class="rd-kw-tip">正在读 {{ frameFileName }}…</div>
+            <!-- 停住时即使没有 frame 也不能整块收起来：这块一消失，用户就不知道
+                 自己停在哪了。宁可留一行说明，也不要让版面跳动。 -->
+            <div v-if="!frame" class="rd-kw-tip">{{ kwEmptyText }}</div>
+            <div v-else-if="frameLoading" class="rd-kw-tip">正在读 {{ frameFileName }}…</div>
             <div v-else-if="frameError" class="rd-kw-tip is-err">{{ frameError }}</div>
             <div v-for="line in frameLines" :key="line.no"
                  :class="['rd-line', { current: frame && frame.lineno === line.no }]"
@@ -288,6 +353,7 @@
       </section>
     </div>
   </div>
+  </div>
 </template>
 
 <script setup>
@@ -295,6 +361,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import api from '../api'
+import { dockUrl, openDockWindow } from '../utils/debugDock'
 
 const route = useRoute()
 const router = useRouter()
@@ -302,7 +369,9 @@ const router = useRouter()
 const EMPTY = { status: 'starting', steps: [], index: 0, total: 0, current: null,
                 error: null, drift: [], browser: null, file: '', test: '', mode: 'pause',
                 breaks: [], frame: null, shot: '', analysis: null,
-                stage: null, warnings: [] }
+                stage: null, warnings: [],
+                // 「进入某一步内部」：inside 只影响文案和按钮，进度仍按顶层步号走。
+                inside: false, can_into: false, focus: 0 }
 const state = ref({ ...EMPTY })
 const codeLines = ref([])
 const codeError = ref('')
@@ -342,6 +411,205 @@ const breakCount = computed(() => breaks.value.size)
 
 const runId = computed(() => route.query.run || '')
 const workspace = computed(() => route.query.workspace || '')
+
+// ---------- 调试拼接 ----------
+// 被测浏览器是 robot 的子孙进程拉起的，本页是另一个顶层窗口。Win32 里没有「把 A 嵌进
+// B 的客户区」的安全做法（跨进程 SetParent 会丢焦点、缩放和 DPI 全乱），所以拼接就是
+// 两块窗口摆齐：浏览器 62%、调试页 38%，看起来是一整块。
+//
+// 真正的难点不是第一次摆位，而是脚本自己会把浏览器撑满——被测项目的登录前置里就有
+// Maximize Browser Window。所以摆位是幂等的，refresh 之后按节流反复调，被撑大就按回去。
+const isDockWindow = computed(() => route.query.dock === '1')
+const dockOpening = ref(false)
+const dockWin = ref(null)
+const dockRatio = 0.62
+// 只有「正在跑」才收成 56px 竖轨，把宽度全还给被测页面。启动中、暂停、失败、跑完都
+// 展开——停住却只剩一条轨，用户根本不知道脚本卡在哪、为什么停。
+const dockCollapsed = ref(false)
+const railMode = computed(() => isDockWindow.value && dockCollapsed.value)
+// 只有主动开过拼接才守护；否则每次打开调试页都去动别人的窗口，很讨厌。
+let dockArmed = false
+let dockTick = 0
+
+function dockPayload() {
+  return { run: runId.value, workspace: workspace.value, caseId: route.query.case }
+}
+
+// 由后端用 `--app` 起窗口：普通弹窗自带标签栏和地址栏，拼接缝上会横着一条浏览器
+// 外壳。后端起不来（没有 Edge、非 Windows）时退回弹窗，功能还是能用，只是不好看。
+async function openDock() {
+  if (!runId.value) return
+  const url = dockUrl(router, dockPayload())
+  // 主动点「拼接」是想看调试栏，不是想再收成一条；自动带出的那个窗口才默认收起。
+  dockCollapsed.value = false
+  dockOpening.value = true
+  try {
+    const { data } = await api.openDockPanel(runId.value, url)
+    if (data && data.found) {
+      dockArmed = true
+      pumpDock(0)
+      return
+    }
+    const win = openDockWindow(url)
+    if (!win) {
+      ElMessage.warning('调试栏窗口被浏览器拦住了：允许本站弹窗后再点一次')
+      return
+    }
+    dockWin.value = win
+    win.focus()
+    dockArmed = true
+    pumpDock(0)
+  } catch (error) {
+    ElMessage.warning(errorText(error))
+  } finally {
+    dockOpening.value = false
+  }
+}
+
+// 浏览器是 suite setup 里才拉起来的：点「拼接」时它可能还没出现，也可能正在最大化。
+// 找不到就退让重试 12 秒，之后交给轮询里的守护继续等——它一出现就会被摆进来。
+function pumpDock(tries) {
+  dockOpening.value = tries === 0
+  api.debugDock(runId.value, dockRatio, dockCollapsed.value).then(({ data }) => {
+    dockOpening.value = false
+    if (data && data.supported === false) {
+      ElMessage.info('当前系统不支持窗口摆位，拼接用不了；可以在副屏上手动排一下')
+      dockArmed = false
+      return
+    }
+    if (data && data.found && data.panel) return
+    if (tries < 24) setTimeout(() => pumpDock(tries + 1), 500)
+  }).catch(() => {
+    dockOpening.value = false
+    // 开窗那几秒后端会撞上「窗口还没出来 / 还没登记」，一次失败就放弃的话，
+    // 窗口留在边缘位置不再被摆回来。和「没找到」一样继续退让重试。
+    if (tries < 24) setTimeout(() => pumpDock(tries + 1), 500)
+  })
+}
+
+// 轮询 300ms 一次，摆位 1.5 秒一次就够：被 Maximize 撑大后最多 1.5 秒按回去，
+// 又不至于每秒都去碰 SetWindowPos。
+// 只有「正在跑」才收起——那时用户要看被测页面。任何停下来的状态（暂停、失败、断点、
+// 跑完）都自动展开：停住却只剩一条竖轨，用户根本不知道脚本卡在哪、为什么停。
+watch(() => state.value.status, (status) => {
+  if (!dockArmed || !isDockWindow.value) return
+  setDockCollapsed(status === 'running')
+})
+
+function guardDock() {
+  // 只有调试栏窗口能决定收不收：主窗口的 dockCollapsed 是按开窗那一刻算的，
+  // 之后没人更新它，拿它去守护就等于每 1.5 秒把窗口按回收起状态——而调试栏页面
+  // 自己已经展开了，结果是窗口只露出最左一条、看着整片白（重新开始后就是这一出）。
+  if (!dockArmed || !runId.value || !isDockWindow.value) return
+  if (++dockTick % 5) return
+  // 必须带上当前收起状态：不然守护每 1.5 秒把窗口按回展开，用户刚收起来又自己弹开。
+  api.debugDock(runId.value, dockRatio, dockCollapsed.value).catch(() => {})
+}
+
+// 后端按 `AutoCase 调试栏 <run 前 8 位>` 找这个窗口，标题必须定死；用应用默认标题
+// 的话，桌面上任何一个标签页都可能被当成调试栏摆走。用例名只作后缀，不影响前缀匹配，
+// 但能让人在任务栏上认出这是哪条用例。
+// 调试栏窗口偶尔会开成一片空白：进程在、URL 对、数据也正常，按一下 Ctrl+R 立刻恢复
+// ——卡住的是首屏那一次渲染（路由进场动画把页面留在 opacity:0 是这个仓库的老毛病）。
+// 这里兜一次：渲染完还没内容就自己重新加载，每个窗口只救一次，避免真出错时无限刷新。
+function healBlankDock() {
+  if (!isDockWindow.value) return
+  setTimeout(() => {
+    const shell = document.querySelector('.rd-page, .rd-rail')
+    const box = shell ? shell.getBoundingClientRect() : null
+    const opacity = shell ? Number(getComputedStyle(shell).opacity) : 0
+    if (box && box.width > 10 && box.height > 10 && opacity > 0.05) return
+    if (sessionStorage.getItem('ac-dock-heal')) return
+    sessionStorage.setItem('ac-dock-heal', '1')
+    window.location.reload()
+  }, 900)
+}
+
+// 在 setup 里就排好，不等 onMounted：挂载流程里任何一步抛错，兜底都还得在。
+healBlankDock()
+
+function syncDockTitle() {
+  if (!isDockWindow.value) return
+  const key = runId.value.slice(0, 8)
+  const name = state.value.test
+  document.title = name ? `AutoCase 调试栏 ${key} · ${name}` : `AutoCase 调试栏 ${key}`
+}
+
+// 收起 / 展开：后端移窗口（窗口宽度不变，只把左边界推出屏 / 推回来），页面这边换布局。
+// 先切本地状态再发请求：窗口位移动画有延迟，等接口回来才换布局会先看到半截空白。
+async function setDockCollapsed(next) {
+  if (dockCollapsed.value === next) return
+  dockCollapsed.value = next
+  try {
+    await api.debugDock(runId.value, dockRatio, next)
+  } catch (error) {
+    // 失败不回滚：回滚会让「页面按收起排版、窗口其实已经展开」——整页只剩一条竖轨，
+    // 看起来就是白屏。摆位是幂等的，下一轮 guardDock 会带着同一个意图重发，自己会好。
+  }
+}
+
+function toggleDock() {
+  setDockCollapsed(!dockCollapsed.value)
+}
+
+// 「重新开始」建的是一个新的 run：旧的调试栏窗口对着旧 run，已经没用了。
+// 主界面要关旧窗、开一个新窗；正在调试栏窗口里点的，窗口不换，把标题和后端登记
+// 换绑到新 run 上再重新摆位。两种情况都要保证停住时有工具栏可点。
+async function reattachDock(oldId, newId) {
+  if (isDockWindow.value) {
+    // 标题要在路由换完之后再改：syncDockTitle 读的是 runId 这个 computed。
+    syncDockTitle()
+    if (oldId && oldId !== newId) {
+      await api.rebindDockPanel(newId, oldId).catch(() => {})
+    }
+    dockCollapsed.value = state.value.status === 'running'
+    pumpDock(0)
+    return
+  }
+  if (oldId && oldId !== newId) {
+    api.closeDockPanel(oldId).catch(() => {})
+    api.undockDebug(oldId).catch(() => {})
+  }
+  if (dockWin.value && !dockWin.value.closed) {
+    dockWin.value.close()
+    dockWin.value = null
+  }
+  const url = dockUrl(router, {
+    run: newId, workspace: workspace.value, caseId: route.query.case,
+  })
+  dockOpening.value = true
+  try {
+    const { data } = await api.openDockPanel(newId, url)
+    if (data && data.found) {
+      dockArmed = true
+      dockCollapsed.value = state.value.status === 'running'
+      pumpDock(0)
+      return
+    }
+    const win = openDockWindow(url)
+    if (win) {
+      dockWin.value = win
+      win.focus()
+      dockArmed = true
+      dockCollapsed.value = state.value.status === 'running'
+      pumpDock(0)
+    }
+  } catch (error) {
+    // 工具栏起不来不该挡住调试本身：主界面照样能单步。
+  } finally {
+    dockOpening.value = false
+  }
+}
+
+function closeDock() {
+  const id = runId.value
+  dockArmed = false
+  api.closeDockPanel(id).catch(() => {})
+  api.undockDebug(id).catch(() => {})
+  // --app 窗口不是 window.open 开的，close 可能被拒；上面那条终止进程才是主路径，
+  // 这里只是收一下同源弹窗。
+  window.close()
+}
 
 const finished = computed(() => ['done', 'stopped'].includes(state.value.status))
 const canPlay = computed(() => ['running', 'paused', 'failed', 'breakpoint'].includes(state.value.status))
@@ -460,6 +728,13 @@ const statusText = computed(() => {
   const status = state.value.status
   if (status === 'failed') return STAGE_TEXT[state.value.stage] || `第 ${state.value.current || '?'} 步失败`
   if (status === 'breakpoint') return `断点 · 第 ${state.value.current || '?'} 步`
+  // 「已暂停」在单步和手动暂停下是同一个词，但用户的理解完全不同：
+  // 步骤还没开始（pending）说明是单步闸门停的，标出来省得以为脚本抽风。
+  if (status === 'paused') {
+    if (state.value.inside) return '已暂停 · 内部'
+    const step = currentStep.value
+    return step && step.status === 'running' ? '已暂停' : '已暂停 · 单步'
+  }
   return STATUS_TEXT[status] || status
 })
 
@@ -470,10 +745,60 @@ const currentStep = computed(() => {
   return (state.value.steps || []).find(item => item.no === no) || null
 })
 
+// 「为什么停在这」：步骤还是 pending，说明停在它执行之前（单步或断点）；
+// 已经是 running，说明这一步执行到一半被手动暂停了。两种提示不能混。
+const pauseTitle = computed(() => {
+  const no = state.value.current || '?'
+  if (state.value.inside) return `已进入 · 第 ${no} 步内部`
+  const step = currentStep.value
+  if (step && step.status === 'running') return `已暂停 · 第 ${no} 步执行到一半`
+  return `单步模式 · 停在第 ${no} 步之前`
+})
+
+// 内部停顿时的层级路径。frame.path 已经是「顶层关键字 › ... › 当前帧」，
+// 前面补上第几步，用户才知道自己从整条用例的哪个位置钻进来的。
+const insideTrail = computed(() => {
+  if (!state.value.inside) return ''
+  const path = (frame.value?.path || []).join(' › ')
+  if (!path) return `第 ${state.value.current || '?'} 步内部`
+  return `第 ${state.value.current || '?'} 步 · ${path}`
+})
+
+// 「进入」为什么是灰的：说实话，别让人以为按钮坏了。
+const intoHint = computed(() => {
+  if (!['paused', 'breakpoint'].includes(state.value.status)) return '先停住才能进入某一步'
+  if (!state.value.can_into) return '这一步没有正文（库关键字），进不去'
+  if (state.value.inside) return '再进一层，停在它内部的下一个关键字前'
+  return '进到这一步内部，停在它里面第一个关键字前'
+})
+const pauseHint = computed(() => {
+  if (state.value.inside) {
+    return '已经进到这一步内部：每次停在一个子关键字之前。点「跳出」回上一层，'
+      + '点「继续」不再进内部、直接跑到断点或结束。'
+  }
+  if (currentStep.value && currentStep.value.status === 'running') {
+    return '点「继续」跑完这一步再停；点「走一步」等它结束后停在下一步。'
+  }
+  // 登录写在 Suite Setup 里，不占步骤号：它跑完才轮到第 1 步，
+  // 所以「刚登录完就停了」是单步模式的正常表现，不是脚本出问题。
+  return '调试按单步启动，每一步执行前都会停一次。登录属于套件前置，不占步骤号，'
+    + '所以它跑完才停在这里。点「继续」连续执行到下一个断点或结束。'
+})
+
 // 关键字体内部的执行位置。后端给的是「哪一行 + 这个关键字在哪个文件的第几行到第几行」。
 // 人工写的用例关键字普遍定义在页面对象层的 .resource 里，所以正文不能只从
 // codeLines（用例文件）里切——文件不对，行号就指到别处去了。
 const frame = computed(() => state.value.frame || null)
+// 下半栏在「停住」时永远留着：一块会自己消失的面板比没有面板更糟——用户正想
+// 看这一步里面是什么，它却没了。没有 frame 就退化成一行说明，版面不跳。
+const STOPPED_STATUS = ['paused', 'breakpoint', 'failed']
+const kwOpen = computed(() => !!frame.value || STOPPED_STATUS.includes(state.value.status))
+const kwEmptyText = computed(() => {
+  const step = currentStep.value
+  const name = step ? `「${step.name}」` : ''
+  return `第 ${state.value.current || '?'} 步${name}没有可展示的正文：`
+    + '它是库关键字（Sleep / Click Element 之类），实现不在项目脚本里。'
+})
 const framePath = computed(() => (frame.value?.path || []).join(' › '))
 // 按文件缓存资源文件正文：一次调试里同一个文件会被反复进入，每次重拉纯属浪费。
 const frameCode = ref({})
@@ -606,6 +931,8 @@ async function refresh() {
   try {
     const { data } = await api.getDebugRun(runId.value)
     apply(data)
+    guardDock()
+    syncDockTitle()
     return data
   } catch (error) {
     // 轮询期间的网络抖动不该打断调试，下一轮再试。
@@ -824,6 +1151,27 @@ async function stepOnce() {
   }
 }
 
+// 进入 / 跳出：焦点由 listener 按「当前帧 id」算，前端只发命令，不猜层级。
+async function stepInto() {
+  try {
+    const { data } = await api.controlDebugRun(runId.value, 'into')
+    apply(data)
+    startPoll()
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
+async function stepOut() {
+  try {
+    const { data } = await api.controlDebugRun(runId.value, 'out')
+    apply(data)
+    startPoll()
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  }
+}
+
 async function stopRun() {
   try {
     await api.controlDebugRun(runId.value, 'stop')
@@ -839,6 +1187,7 @@ async function restart(options = {}) {
   // 起不来的话（比如改了用例标题、旧 id 找不到了）要把编辑态还回去：
   // 内容已经写盘了，草稿还在 draft 里，让人能接着改比退回只读更合理。
   const wasEditing = editing.value
+  const oldRunId = runId.value
   editing.value = false
   try {
     // 断点是这次调试里的「意图」，不该因为重开一轮就丢掉——但源码改过之后
@@ -856,13 +1205,15 @@ async function restart(options = {}) {
     } else if (breaks.value.size) {
       breaks.value = new Set()
     }
-    router.replace({ path: '/testrun/debug', query: {
+    await router.replace({ path: '/testrun/debug', query: {
       ...route.query, run: data.run_id,
     } })
     startPoll()
     // 新一轮会把关键字索引和行号重新算一遍，缓存里的资源文件正文可能已经变了。
     frameCode.value = {}
     await loadCode()
+    // 新 run 是新的窗口标题、新的窗口登记：不重建的话调试工具栏就没了。
+    await reattachDock(oldRunId, data.run_id)
   } catch (error) {
     editing.value = wasEditing
     ElMessage.error(errorText(error))
@@ -882,6 +1233,15 @@ function leave() {
   }
   // 退出就是放弃这次调试：留着子进程会让下一次执行报「已经有一次在跑」。
   api.controlDebugRun(runId.value, 'stop').catch(() => {})
+  if (dockArmed) {
+    api.closeDockPanel(runId.value).catch(() => {})
+    api.undockDebug(runId.value).catch(() => {})
+  }
+  if (isDockWindow.value) {
+    window.close()
+    return
+  }
+  if (dockWin.value && !dockWin.value.closed) dockWin.value.close()
   router.push('/recording/runs')
 }
 
@@ -922,13 +1282,27 @@ onMounted(async () => {
     router.replace('/recording/runs')
     return
   }
+  syncDockTitle()
   const data = await refresh()
   if (data) await loadCode()
   startPoll()
+  // 窄屏的步骤条是横向滚动的：首屏就把当前步滚进可视区，否则停在第 5 步时
+  // 打开看到的还是前两步，得自己往右拖。
+  nextTick(() => scrollToCurrent())
+  if (isDockWindow.value) {
+    dockArmed = true
+    // 刷新时如果脚本正在跑，先按运行态收起；其余状态默认展开。
+    dockCollapsed.value = state.value.status === 'running'
+    pumpDock(0)
+  }
 })
 
 onBeforeUnmount(() => {
   stopPoll()
+  // 调试栏只是一个展示窗口：关掉它不该把还在跑的调试一起掐死，主界面那边还要继续
+  // 单步。真正结束调试的入口是主窗口的「退出」，或者调试栏上的「退出拼接」（它会先
+  // 恢复浏览器、再关窗口）。
+  if (isDockWindow.value) return
   api.controlDebugRun(runId.value, 'stop').catch(() => {})
 })
 </script>
@@ -972,7 +1346,7 @@ onBeforeUnmount(() => {
 .rd-back:hover { border-color: var(--line-ctl-hover); color: var(--accent); }
 
 .rd-title { display: flex; align-items: baseline; gap: 9px; margin-right: 4px; min-width: 0; }
-.rd-title h1 { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
+.rd-title h1 { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); white-space: nowrap; }
 .rd-sub { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .rd-badge { font-size: 11.5px; padding: 2px 8px; border-radius: 6px; background: var(--bg-sunken); color: var(--muted); flex: none; }
@@ -1011,6 +1385,37 @@ onBeforeUnmount(() => {
 }
 .rd-warn-file { margin-right: 5px; color: var(--warn); font-family: var(--mono, ui-monospace, monospace); }
 .rd-warn-text { font-family: var(--mono, ui-monospace, monospace); }
+
+/* 内部层级：一行等宽小字，超长省略；悬停看完整路径，不要在这里换行把暂停条撑高。 */
+.rd-pause-trail {
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--accent-ink);
+}
+
+/* 暂停条：中性色，不能跟失败横幅抢眼——它只是「等你点一下」，不是出事了。 */
+.rd-pause {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: none;
+  padding: 9px 16px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--line-soft);
+}
+.rd-pause-dot {
+  width: 7px; height: 7px; margin-top: 5px; flex: none;
+  border-radius: 50%; background: var(--accent);
+}
+.rd-pause-body { min-width: 0; }
+.rd-pause-title { font-size: 13px; font-weight: 600; color: var(--accent-ink); }
+.rd-pause-text { margin-top: 2px; font-size: 12px; color: var(--muted); line-height: 1.55; }
+.rd-pause-acts { margin-left: auto; flex: none; display: flex; gap: 6px; }
 
 .rd-fail {
   display: flex;
@@ -1421,4 +1826,108 @@ onBeforeUnmount(() => {
 .rd-src { color: var(--ink-2); }
 
 .rd-code-error { padding: 16px; font-size: 12.5px; color: var(--muted); }
+
+/* 不生成盒子：路由进场动画作用在这个外壳上，有了盒子就会把 opacity:0 连带压给
+   两个 fixed 子元素；display:contents 让动画落空，页面直接可见。 */
+.rd-shell { display: contents; }
+
+.rd-page.is-tool { top: 0; }
+
+/* 拼接时右栏只有 556~730 宽（屏宽的 38%），照 1400 宽设计的排版到这里要收。
+   步骤列表还是留在左边竖着——横过来的写法步骤一多就看不出先后顺序，也认不出哪一步
+   是当前步。只把宽度从 300 收到 152（再窄名字就只剩两三个字），代码区拿回 404。 */
+@media (max-width: 980px) {
+  .rd-side { width: 152px; }
+
+  /* 三个控制键挤到 152 里要小一号，否则计数会被顶出去。 */
+  .rd-ctrl { gap: 4px; padding: 7px 6px; }
+  .rd-btn { width: 26px; height: 26px; }
+  .rd-count { font-size: 11px; }
+
+  .rd-step { gap: 5px; padding: 4px 6px; font-size: 12px; }
+  .rd-dot { width: 10px; font-size: 10px; }
+  .rd-no { width: 16px; }
+  .rd-ms { display: none; }
+
+  .rd-head { gap: 8px; padding: 0 10px; }
+  .rd-sub { display: none; }
+}
+
+@media (max-width: 760px) {
+  .rd-side { width: 142px; }
+  .rd-head { height: 44px; gap: 6px; padding: 0 8px; }
+  .rd-title h1 { font-size: 13.5px; }
+  .rd-actions { gap: 4px; }
+}
+
+/* ---------- 收起态：右缘一条 44px 竖轨 ----------
+   窗口本身仍是完整宽度，只是左边界被推到屏幕外，屏上留下的是窗口最左边这一条。
+   所以这里 width 必须和 debug_dock.HANDLE 一致，否则会露出半个按钮或者一条空白。 */
+.rd-rail {
+  position: fixed;
+  top: 0; left: 0; bottom: 0;
+  width: 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 0;
+  background: var(--bg-card);
+  border-right: 1px solid var(--line-soft);
+  color: var(--ink);
+  font-family: var(--sans);
+}
+
+.rd-rail-dot {
+  width: 6px; height: 6px; flex: none;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.rd-rail-dot.running { background: var(--accent); }
+.rd-rail-dot.paused,
+.rd-rail-dot.breakpoint { background: var(--warn); }
+.rd-rail-dot.failed { background: var(--danger); }
+.rd-rail-dot.done { background: var(--ok); }
+.rd-rail-dot.stopped { background: var(--muted); }
+
+.rd-rail-count {
+  flex: none;
+  display: flex; align-items: baseline; gap: 1px;
+  font-family: var(--mono); font-size: 10.5px; line-height: 1;
+  font-variant-numeric: tabular-nums; color: var(--ink-2);
+}
+.rd-rail-count b { font-weight: 600; }
+.rd-rail-count i { font-style: normal; font-size: 9px; color: var(--faint); }
+
+.rd-rail-btn {
+  width: 30px; height: 28px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line-ctl);
+  border-radius: 8px;
+  background: var(--bg-card);
+  cursor: pointer;
+}
+.rd-rail-btn:hover:not(:disabled) { border-color: var(--accent); }
+.rd-rail-btn:disabled { opacity: .38; cursor: default; }
+
+.rd-rail-flag {
+  width: 15px; height: 15px; flex: none;
+  border-radius: 50%;
+  background: var(--danger); color: #fff;
+  font-size: 10.5px; font-weight: 700; line-height: 15px; text-align: center;
+}
+
+/* 展开把手钉在底部：竖轨很窄，它得是「往上翻回一整页」的意思，不能和上面三个按钮抢眼。 */
+.rd-rail-open {
+  margin-top: auto;
+  width: 30px; height: 24px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: var(--bg-sunken);
+  color: var(--muted);
+  font-size: 14px; line-height: 1;
+  cursor: pointer;
+}
+.rd-rail-open:hover { border-color: var(--accent); color: var(--accent); }
 </style>

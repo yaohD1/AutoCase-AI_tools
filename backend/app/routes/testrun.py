@@ -13,6 +13,7 @@ from werkzeug.utils import secure_filename
 
 from app.models import db
 from app.models.test_run import TestRun
+from app.services import debug_dock, debug_panel
 from app.services.recording import debug_analysis, diagnose, report_html, runner
 
 testrun_bp = Blueprint('testrun', __name__)
@@ -127,6 +128,71 @@ def control_debug_run(run_id):
         return jsonify(runner.debug_control(run_id, action))
     except runner.RunnerError as exc:
         return jsonify({'error': str(exc)}), 400
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/dock', methods=['POST'])
+def debug_dock_window(run_id):
+    """调试拼接：被测浏览器摆左 62%，调试栏贴右。
+
+    可以反复调：脚本里的 `Maximize Browser Window` 会把窗口撑满、把拼接冲掉，
+    前端在轮询里每秒调一次，偏离了就摆回来；已经摆正时这里不做任何 Win32 调用，
+    不会跟用户手动拖窗口打架。失败回 200 + found=false，不在调试页弹红字。
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(debug_dock.dock(run_id, body.get('ratio'),
+                                     bool(body.get('collapsed')))), 200
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('调试拼接摆位失败')
+        return jsonify({'supported': False, 'found': False, 'panel': False,
+                        'error': '窗口操作失败：%s' % exc}), 200
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/panel', methods=['POST'])
+def open_debug_panel(run_id):
+    """开调试栏窗口（--app 无壳浏览器），拼接的右半边。
+
+    由后端开而不是前端 window.open：普通弹窗自带标签栏和地址栏，拼起来中间会横着
+    一条浏览器外壳；后端开还能在调试结束时把进程和临时 profile 一起收掉。
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(debug_panel.open_window(run_id, body.get('url'))), 200
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('打开调试栏窗口失败')
+        return jsonify({'supported': False, 'found': False,
+                        'error': '窗口启动失败：%s' % exc}), 200
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/panel/close', methods=['POST'])
+def close_debug_panel(run_id):
+    try:
+        return jsonify(debug_panel.close(run_id)), 200
+    except Exception:  # noqa: BLE001 - 收尾失败不该挡住退出
+        logger.exception('关闭调试栏窗口失败')
+        return jsonify({'found': False}), 200
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/panel/rebind', methods=['POST'])
+def rebind_debug_panel(run_id):
+    """调试栏窗口原地换绑到新一轮调试（在调试栏里点「重新开始」时用）。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(debug_panel.rebind(body.get('from'), run_id)), 200
+    except Exception:  # noqa: BLE001
+        logger.exception('换绑调试栏窗口失败')
+        return jsonify({'found': False}), 200
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/undock', methods=['POST'])
+def debug_undock_window(run_id):
+    """退出拼接：被测浏览器放回最大化（它本来就是最大化的）。"""
+    try:
+        return jsonify(debug_dock.undock(run_id)), 200
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('退出调试拼接失败')
+        return jsonify({'supported': False, 'found': False,
+                        'error': '窗口操作失败：%s' % exc}), 200
 
 
 @testrun_bp.route('/automation/testrun/debug/<run_id>/breaks', methods=['POST'])

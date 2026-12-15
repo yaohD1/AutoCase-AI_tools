@@ -268,6 +268,27 @@ batchDeleteTestcases(ids) {
   controlDebugRun(id, action) {
     return api.post(`/automation/testrun/debug/${id}/control`, { action }, { timeout: 30000 })
   },
+
+  // 调试拼接：被测浏览器摆左、调试栏贴右。轮询里反复调，脚本的 Maximize 撑大后自动按回。
+  debugDock(id, ratio, collapsed) {
+    return api.post(`/automation/testrun/debug/${id}/dock`,
+                    { ratio, collapsed: collapsed ? 1 : 0 }, { timeout: 15000 })
+  },
+  // 调试栏窗口：后端用 --app 起无壳浏览器，没有标签栏和地址栏。
+  openDockPanel(id, url) {
+    return api.post(`/automation/testrun/debug/${id}/panel`, { url }, { timeout: 30000 })
+  },
+  closeDockPanel(id) {
+    return api.post(`/automation/testrun/debug/${id}/panel/close`, {}, { timeout: 15000 })
+  },
+  // 重新开始时调试栏窗口不换，只把后端登记从旧 run 挪到新 run 名下。
+  rebindDockPanel(id, fromId) {
+    return api.post(`/automation/testrun/debug/${id}/panel/rebind`,
+                    { from: fromId }, { timeout: 15000 })
+  },
+  undockDebug(id) {
+    return api.post(`/automation/testrun/debug/${id}/undock`, {}, { timeout: 15000 })
+  },
   // 断点整体替换：每次增删都发完整列表，避免增量在连点时丢事件
   setDebugBreaks(id, steps) {
     return api.post(`/automation/testrun/debug/${id}/breaks`, { steps })

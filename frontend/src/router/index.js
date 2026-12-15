@@ -77,8 +77,8 @@ const routes = [
     name: 'RunDebug',
     component: RunDebug
   },
-  // 未知路径回首页。没有这一条时，地址打错只留下一条顶栏和空白内容区，
-  // 看起来像整站挂了；改成跳首页，至少还能继续用。
+  // 调试浮窗：同一个调试记录的紧凑遥控页，由调试页 window.open 出来。
+  // 带 panel=1 复用全屏工作区的样式（去掉顶栏和页面留白）。
   {
     path: '/:pathMatch(.*)*',
     redirect: '/'

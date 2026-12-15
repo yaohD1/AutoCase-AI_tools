@@ -144,3 +144,12 @@ backend/.test-times.json
 
 # 便携包产物（469MB，按需重建）
 dist_portable/
+
+# 调试链路的本地验证脚本：路径写死在本机工作区（D:/autoproject/...），
+# 别的机器跑不了，只在本地留着自己复验用。
+tools/live_*.py
+tools/shot_*.py
+
+# 调试拼接的验证截图（tools/shot_dock.py 渲染，本项目 5 张 1.3MB）：
+# 只是开发时对照用，不跟代码走。真要进 README 就 git add -f screenshots/xxx.png。
+screenshots/dock-*.png

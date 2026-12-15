@@ -35,6 +35,18 @@ CONTROL_FILE = 'control.json'
 POLL_SECONDS = 0.06
 # 单步之间不应该有可见的停顿：用户点「单步」就是要「走一步然后停」。
 MAX_WAIT_SECONDS = 3600
+# 这些报错说明浏览器窗口已经没了（用户手关、崩溃、休眠断开）：现场什么都不剩，
+# 再在闸门上等「继续」只会让 robot 进程和运行记录一起僵在「执行中」。
+BROWSER_GONE_MARKS = (
+    'invalid session id',
+    'session deleted as the browser has closed',
+    'no such window',
+    'browser has closed',
+    'not connected to devtools',
+    'chrome not reachable',
+    'target page, context or browser has been closed',
+    'disconnected: not connected',
+)
 
 
 def _atomic_write(path, data):
@@ -103,9 +115,14 @@ class RfDebugListener:
         # `*** Keywords ***` 的正文：名字 → {lineno, end, calls}。父进程 prepare 时写好，
         # 这里只读一次（一次调试里源码不会变，变了就是 drift，另有一套提示）。
         self.keywords = self._load_keywords()
-        # 当前调用栈，每层一个 {name, type, body, cursor, line}。depth 只用来判断顶层，
-        # 栈用来给「进到关键字里第几行」定位。
+        # 当前调用栈，每层一个 {name, type, body, cursor, line, id, kw_parent}。
+        # depth 只用来判断顶层，栈用来给「进到关键字里第几行」定位。
         self.stack = []
+        # 「进入某一步内部」的焦点：停在哪一帧的内部，0 = 只看顶层。
+        # 用帧 id 而不是名字：同一个关键字在循环/多处调用里名字一样，id 才是「这一次」。
+        self.focus = 0
+        self._frame_seq = 0
+        self._frame_parent = {}   # 帧 id -> 最近的「关键字」祖先 id（已穿过 FOR/IF）
         self.state['status'] = 'running'
 
     # ---------- 文件协议 ----------
@@ -178,8 +195,42 @@ class RfDebugListener:
 
     # ---------- 闸门 ----------
 
-    def _gate(self, force_pause=False):
-        """返回 False 表示该收摊了。force_pause 用于失败后强制停住。"""
+    def _apply_control(self, mode, frame=None):
+        """把一条控制命令落到焦点和放行状态上。纯状态，不读文件，方便单测。
+
+        焦点用帧 id：同一个关键字可能在循环里跑很多次，名字相同，只有 id 能区分
+        「这一次」。`into` 钉在当前帧上，`out` 退回它的父帧，`run` 直接清空。
+        """
+        if mode == 'into':
+            # 下钻一层：焦点落在当前这一帧上，它的第一个子关键字前就会停。
+            self.focus = (frame or {}).get('id') or 0
+            self.auto = False
+        elif mode == 'out':
+            # 退一层：焦点回到父关键字，父层的下一个子关键字前停。
+            self.focus = self._frame_parent.get(self.focus, 0)
+            self.auto = False
+        elif mode == 'run':
+            # 继续 = 不再需要内部停顿了：清掉焦点，全速跑到断点/失败/结束。
+            self.focus = 0
+            self.auto = True
+        else:
+            self.auto = False
+        return mode in ('run', 'step', 'into', 'out')
+
+    def _browser_gone(self, message):
+        """失败原因是不是「浏览器已经没了」。"""
+        low = (message or '').lower()
+        return any(mark in low for mark in BROWSER_GONE_MARKS)
+
+    def _gate(self, force_pause=False, paused_frame=None, frame=None):
+        """返回 False 表示该收摊了。force_pause 用于失败后强制停住。
+
+        `paused_frame` 是「正在等你的这一步」的正文。不传的话，单步停在第一步前
+        时下半栏是空的——那正是用户最想看的时刻：这一步到底要干什么。
+
+        `frame` 是正在被放行的那一帧：「进入」要拿它的 id 当焦点，才能停在它的
+        子关键字前；失败后的 force_pause 没有帧可进，传 None 即可。
+        """
         if force_pause:
             self.auto = False
         deadline = time.monotonic() + MAX_WAIT_SECONDS
@@ -196,8 +247,10 @@ class RfDebugListener:
             rev = int(ctrl.get('rev') or 0)
             if rev > self.seen_rev:
                 self.seen_rev = rev
-                self.auto = (mode == 'run')
-                if mode in ('run', 'step'):
+                if self._apply_control(mode, frame):
+                    # 记下「刚刚消费了什么、焦点落在哪」：排查「点了进入却没进去」时，
+                    # 状态文件里能看到这一笔，不用去猜是命令没到还是匹配失败。
+                    self._save(focus=self.focus)
                     return True
             if self.auto:
                 return True
@@ -209,7 +262,15 @@ class RfDebugListener:
                 # 失败和断点是两种需要人处理的状态，前者提示「浏览器还开着」，
                 # 后者提示「断在这里，点继续」。统一改写成 paused 会把这个区别抹掉。
                 if self.state.get('status') not in ('failed', 'breakpoint'):
-                    self._save(status='paused', current=self.index + 1)
+                    # 只改 status/current/frame：inside / focus / can_into 由调用方
+                    # 在进闸门前写好（内部暂停要先置 inside=True）。这里再写一遍
+                    # 「不是内部」会把刚进去的状态擦掉，界面上永远看不到「已进入」。
+                    fields = {'status': 'paused', 'current': self.index + 1}
+                    # 只在有正文时覆盖：库关键字（Sleep / Click Element）没有正文，
+                    # 传 None 会把上一次的位置抹掉，那比不更新更糟。
+                    if paused_frame:
+                        fields['frame'] = paused_frame
+                    self._save(**fields)
             time.sleep(POLL_SECONDS)
 
     # ---------- Robot 回调 ----------
@@ -220,6 +281,8 @@ class RfDebugListener:
         self.index = 0
         self.depth = 0
         self.stack = []
+        self.focus = 0
+        self._frame_parent.clear()
         self.stage = None
         self._save(test=name, frame=None, stage=None)
 
@@ -228,12 +291,22 @@ class RfDebugListener:
         kind = attrs.get('type')
         # 每一层都入栈（包括 FOR / IF），靠 type 判断要不要更新界面：
         # 栈必须和 depth 严格对应，否则退回父层时找不到自己的位置。
-        frame = {'name': name, 'type': kind, 'body': None, 'cursor': 0, 'line': None}
+        self._frame_seq += 1
+        # 最近的「关键字」祖先，跳过 FOR / IF 这种控制结构：进入之后要停在 focus
+        # 的直接子关键字前，中间隔着循环体也不能漏掉。
+        kw_parent = 0
+        for item in reversed(self.stack):
+            if (item.get('type') or '').lower() == 'keyword' or item.get('body'):
+                kw_parent = item.get('id') or 0
+                break
+        frame = {'name': name, 'type': kind, 'body': None, 'cursor': 0, 'line': None,
+                 'id': self._frame_seq, 'kw_parent': kw_parent}
         # 前置/后置也是用户关键字（`打开浏览器及登录北京网管页面` 就是），正文一样要查：
         # 登录挂了是最常见的失败，这时更需要看到它跑到资源文件的哪一行。
         if kind in ('Keyword', 'Setup', 'Teardown'):
             frame['body'] = self.keywords.get(_norm(name))
         self.stack.append(frame)
+        self._frame_parent[frame['id']] = kw_parent
 
         # 前置/后置不是「一步」：它们不在用例正文里，占掉序号会让后面的步骤全部错位。
         # 但要记下「现在跑的是前置」，否则它失败时没有任何地方能承接这条信息。
@@ -248,7 +321,23 @@ class RfDebugListener:
         if self.depth != 1:
             if kind == 'Keyword':
                 self._locate(frame)
-                self._save(frame=self._frame_of(frame))
+                frame_now = self._frame_of(frame)
+                self._save(frame=frame_now)
+                # 「进入」之后停在这里：focus 的直接子关键字——**包括库关键字**。
+                # 一开始只停用户关键字，实测直接失效：大量用户关键字内部第一层就是
+                # `Input Text` / `Click Element`，被过滤掉之后「进入」一步都没停。
+                # 停在库关键字上是完全可用的：界面显示「在 X.resource 第 N 行调用
+                # Input Text」并高亮那行，只是不能再往里进（can_into=False）。
+
+                if (self.focus and frame['kw_parent'] == self.focus and not self.auto):
+                    self.auto = False
+                    self._save(status='paused', inside=True, focus=self.focus,
+                               can_into=bool(frame.get('body')), frame=frame_now)
+                    wait_from = time.monotonic()
+                    if not self._gate(paused_frame=frame_now, frame=frame):
+                        return
+                    self.waited_ms += (time.monotonic() - wait_from) * 1000
+                    self._save(status='running', inside=False, can_into=False)
             return
         if kind != 'Keyword':
             return
@@ -260,14 +349,20 @@ class RfDebugListener:
         # 先把它的正文挂上，停在「等下一步」时下半栏才不是空的：用户想看的正是
         # 「这一步要干什么」，而不是等它内部再调一个关键字时才闪一下。
         frame_now = self._frame_of(frame, self_owner=True)
+        # 能不能「进入」这一步：顶层往往就是资源文件里的用户关键字，有正文才进得去。
+        # 现在这一步还没执行，立刻上报：界面停在它前面时，「进入」按钮要能点亮。
+        can_into = bool(frame.get('body'))
+        self._save(inside=False, focus=0, can_into=can_into)
         # 断点：这一步在执行前要先停一下。把它当成一次「强制暂停」处理——
         # 不能只是把 auto 设成 False 就完事，那样用户点过一次「继续」之后
         # auto 又变 True，下一轮跑到同一个断点（循环里很常见）就悄悄溜过去了。
         if step_no in self._breaks():
             self.auto = False
-            self._save(status='breakpoint', current=step_no, frame=frame_now)
+            self._save(status='breakpoint', current=step_no, frame=frame_now,
+                       inside=False, can_into=can_into)
         wait_from = time.monotonic()
-        if not self._gate():
+        # 暂停时也要看得到「这一步的实现」：把 frame_now 交给闸门，它写 paused 时带上。
+        if not self._gate(paused_frame=frame_now, frame=frame):
             return
         # robot 的关键字计时在 listener 回调之前就开始了，所以在闸门里等用户点
         # 「单步」的那几秒会被算进这一步的耗时。不扣掉的话，一个瞬间完成的
@@ -277,7 +372,8 @@ class RfDebugListener:
         # 源码被改过或脚本里有循环，行号高亮会漂——这种情况必须让用户看见，
         # 而不是给一个看起来精确、实际错位的行号。
         self._mark(status='running', actual=name)
-        self._save(status='running', current=step_no, error=None, frame=frame_now)
+        self._save(status='running', current=step_no, error=None, frame=frame_now,
+                   inside=False, can_into=False)
 
     def _owner_line(self):
         """栈里最近的、有确定行号的一层。全都没有就返回 None。"""
@@ -400,9 +496,13 @@ class RfDebugListener:
                 message = self.last_error or '这一步执行失败'
                 # 失败**保留** frame：出错的那一行正是用户最想看到的东西。
                 self._save(status='failed', error=message, current=self.index,
-                           browser='open')
+                           browser='open', inside=False, can_into=False)
                 self.last_error = ''
                 self.step_failed = True
+                # 浏览器已经关了/崩了：没有现场可保，挂着只会让进程永远不收尾，
+                # 运行记录也一直停在「执行中」。放它正常走完，由收尾把结果落成 failed。
+                if self._browser_gone(message):
+                    return
                 # 失败即停，且**不往下走**：用例没结束，teardown 不会跑，
                 # 浏览器窗口留在失败现场。
                 if not self._gate(force_pause=True):
@@ -424,7 +524,10 @@ class RfDebugListener:
         self.result = 'FAIL'
         self.last_error = ''
         self._save(status='failed', error=self.suite_error, current=self.index,
-                   browser='open', stage=stage)
+                   browser='open', stage=stage, inside=False, can_into=False)
+        # 前置/后置失败也一样：浏览器都没了，保现场没有意义，直接放行收尾。
+        if self._browser_gone(self.suite_error):
+            return
         if not self._gate(force_pause=True):
             return
         self._save(status='running', error=None, stage=None)

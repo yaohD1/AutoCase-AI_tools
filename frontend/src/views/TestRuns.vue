@@ -661,6 +661,7 @@ import { ElMessage } from 'element-plus'
 import { Download, Refresh, Search } from '@element-plus/icons-vue'
 import api from '../api'
 import CodeView from '../components/CodeView.vue'
+import { dockUrl } from '../utils/debugDock'
 
 const STORAGE_KEY = 'autocase.recording.config'
 const POLL_MS = 1500
@@ -1728,15 +1729,20 @@ async function execute() {
 // 所以不占用 activeRun——它自己那套状态在 RunDebug 页里维护。
 async function debugExecute() {
   if (selected.size !== 1 || debugging.value) return
+  const caseId = [...selected][0]
   debugging.value = true
   try {
-    const caseId = [...selected][0]
     const { data } = await api.startDebugRun({
       workspace: workspace.value,
       framework: framework.value,
       cases: [caseId],
       mode: 'pause',
     })
+    // 调试栏由后端用 --app 起（无壳窗口），不受弹窗拦截，也不用抢用户手势。
+    // 失败不拦路：主界面照样跳过去，调试还能在整页里单步。
+    api.openDockPanel(data.run_id, dockUrl(router, {
+      run: data.run_id, workspace: workspace.value, caseId,
+    })).catch(() => {})
     router.push({
       path: '/testrun/debug',
       query: { run: data.run_id, workspace: workspace.value, case: caseId },

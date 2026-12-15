@@ -11,15 +11,22 @@
 本来就是每秒轮询的，分析进度顺着同一条通道走，不用再开一个轮询。
 """
 import json
+import logging
 import re
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
+from app.services.recording import debug_context
+
+logger = logging.getLogger(__name__)
+
 # 脚本片段上限：给多了提示词会涨到几万字符，模型反而抓不住重点。
+# 出错关键字的正文给到 200 行：之前 120 行截断后，模型看不到关键字的后半段，
+# 也看不到文件头部的 Settings 导入（那是单独摘出来给的，见 debug_context.file_facts）。
 MAX_CONTEXT_LINES = 60
-MAX_KEYWORD_LINES = 120
+MAX_KEYWORD_LINES = 200
 MAX_STEPS = 14
 # 一次 20～60 秒（带截图更慢），HTTP 请求扛不住，所以异步 + 轮询。
 ASK_TIMEOUT = 180
@@ -50,6 +57,19 @@ SYSTEM_PROMPT = (
     '材料：框架与环境、用例与文件、失败步骤与耗时、失败关键字链、错误原文、\n'
     '出错行上下文、该关键字的全文、最近几步及其状态；可能附一张失败截图。\n'
     '`keyword_file` 出现时，出错行和关键字全文都来自那个文件（资源文件），不是用例文件。\n'
+    '另外还会给：file_imports（出错文件的 Library / Resource / Variables 导入，带行号）、\n'
+    'library_imports（这些 Library 在**运行时**能不能加载：每条 {name, line, ok, error}，\n'
+    'error 就是 Robot 的真实导入报错，例如 ModuleNotFoundError；缺席表示没探测，不等于可用）、\n'
+    'file_settings / file_variables（该文件 Settings 段、Variables 段原文）、\n'
+    'defined_keywords（该文件自己定义的关键字名与行号）、\n'
+    'keyword_lookup（按报错/出错行里的关键字名在整个工作区检索的结果：每个 term 的\n'
+    'found_in_project、defined_as_user_keyword（定义在哪个文件哪一行）、\n'
+    'defined_in_libraries（哪个库的 libspec 导出过，探测过会带 import_ok / import_error）、\n'
+    'library_unavailable（该库在运行时加载不了，它导出的关键字全都不可用）、\n'
+    'used_in（哪些文件调用过）、\n'
+    'imported_by_failing_file / library_imported_by_failing_file（出错文件有没有导入它）；\n'
+    '没找到精确命中时给 similar_keywords 近似候选）。这些事实来自出错的那份文件\n'
+    '（有 keyword_file 就是它，否则是 file），不是猜的。\n'
     '「错在哪一行」由界面直接用材料里的 `keyword_file` / `line` 显示，你不要重复完整路径。\n'
     '\n'
     '读者是写这条用例的测试工程师，界面就在失败现场旁边。多写一个字都是噪音。\n'
@@ -67,9 +87,25 @@ SYSTEM_PROMPT = (
     '   · `element click intercepted`：元素看得见，但点击位置被别的东西盖住（动画、遮罩、菜单）。\n'
     '   · `is not currently interactable` / `not user-editable`：元素在，但当时不能输入。\n'
     '   · `Timeout` / `timed out`：等的东西一直没出现，先查前置条件（上一步没成功、页面没跳转）。\n'
-    '5. 只依据材料。材料里没有页面 DOM 时，不要编造 XPath/CSS；判定为定位失效就写\n'
+    '   · `ModuleNotFoundError` / `Importing test library ... failed`：是环境缺库，不是脚本逻辑，\n'
+    '     也不是定位问题——这个库导出的关键字全部不可用。\n'
+    '5. 判断「关键字找不到」必须按这个顺序看，不要跳步：\n'
+    '   ① 先看 library_imports：出错文件导入的库里有 ok=false 的（error 多半是\n'
+    '      ModuleNotFoundError）→ 就是它。这个库导出的**所有**关键字都不可用，\n'
+    '      改法是让运行时能找到库（装进项目 venv、把库放到 venv 能搜到的位置、\n'
+    '      或 Library 用绝对路径指过去），修完再跑。此时 libspec 命中只说明文档里写过，\n'
+    '      不能当「库里有」的证据，更不要说「版本/路径不一致」。\n'
+    '   ② 所有库都 ok=true，才轮到「版本不一致」：libspec 有、也导入了、库也能加载，\n'
+    '      但关键字仍报不存在 → 运行时那份库和 libspec 不是同一版本或不是同一份文件。\n'
+    '   ③ defined_in_libraries 有但 library_imported_by_failing_file 为 false → 是忘写 Library 导入。\n'
+    '   ④ 关键字定义在别的资源文件但当前文件没导入 → 补 Resource 导入。\n'
+    '   ⑤ 以上都不是、检索也查不到精确命中 → 才说框架里没有，并优先引用 similar_keywords\n'
+    '      里最接近的现成写法。\n'
+    '   不要凭印象断言某个库/关键字「不存在」，以 library_imports 和 keyword_lookup 为准；\n'
+    '   同一份材料重复分析时结论必须一致，不要换一种猜法。\n'
+    '6. 只依据材料。材料里没有页面 DOM 时，不要编造 XPath/CSS；判定为定位失效就写\n'
     '   「重新录制这一步的定位」。\n'
-    '6. 只输出 JSON，不要输出 JSON 以外的任何内容。\n'
+    '7. 只输出 JSON，不要输出 JSON 以外的任何内容。\n'
     '\n'
     '字段（按这个顺序理解，长度是硬上限）：\n'
     '  error_meaning: 第 1 段「报错翻译」。把 error 原文翻成一句人话，不超过 80 字。\n'
@@ -247,6 +283,9 @@ def _packet(folder, state):
     source_file = frame_file if (frame_file and frame_file != file) else file
     source = _read_script(workspace, source_file)
     lines = source.splitlines() if source else []
+    facts = debug_context.file_facts(lines) if lines else {}
+    line_text = (lines[lineno - 1].strip()
+                 if lines and lineno and 0 < lineno <= len(lines) else '')
 
     current = state.get('current')
     steps = []
@@ -279,9 +318,19 @@ def _packet(folder, state):
         # 说清楚「下面这段代码来自哪个文件」：和 file（用例文件）不是一份东西。
         packet['keyword_file'] = source_file
 
+    # 出错文件的整体事实：导入段、变量段、本文件定义了哪些关键字。
+    # 之前只给上下文片段，模型会把明明存在的 Library 导入说成「文件开头只有 Variables」。
+    if facts.get('imports'):
+        packet['file_imports'] = facts['imports']
+    if facts.get('settings'):
+        packet['file_settings'] = facts['settings']
+    if facts.get('variables'):
+        packet['file_variables'] = facts['variables']
+    if facts.get('defined_keywords'):
+        packet['defined_keywords'] = facts['defined_keywords']
+
     if lines and lineno:
-        packet['line'] = {'no': lineno,
-                          'text': lines[lineno - 1].strip() if 0 < lineno <= len(lines) else ''}
+        packet['line'] = {'no': lineno, 'text': line_text}
         packet['context'] = _excerpt(lines, lineno - MAX_CONTEXT_LINES // 2,
                                      lineno + MAX_CONTEXT_LINES // 2, lineno)
         start = _int(frame.get('kw_start'))
@@ -289,6 +338,30 @@ def _packet(folder, state):
         if start and end and end >= start:
             packet['keyword'] = _excerpt(lines, start, end, lineno,
                                          title=frame.get('kw') or '')
+    # 库到底装没装：把文件里每条 Library 丢给项目自己的 Python 试加载一次。
+    # libspec 只是 libdoc 导出的文档，带着它不等于这个环境装了库——上次就是漏了这一步，
+    # 模型只能从「libspec 有 + 文件里写了 Library」推成「版本/路径不一致」，而真相是
+    # ModuleNotFoundError：库根本没装，它导出的关键字全都不可用。
+    libs = []
+    if workspace and facts.get('imports'):
+        try:
+            libs = debug_context.library_imports(workspace, facts.get('imports') or [])
+        except Exception:  # noqa: BLE001
+            logger.warning('库导入探测失败，分析继续', exc_info=True)
+    if libs:
+        packet['library_imports'] = libs
+
+    # 关键字的定义/调用检索：出错行和报错里提到的关键字名在整个工作区查一遍。
+    # 取不到只是缺一份材料，绝不能因此让整个分析失败。
+    terms = debug_context.lookup_terms(error, line_text)
+    if workspace and terms:
+        try:
+            lookup = debug_context.keyword_lookup(
+                workspace, source_file, facts.get('imports') or [], terms, lib_status=libs)
+            if lookup:
+                packet['keyword_lookup'] = lookup
+        except Exception:  # noqa: BLE001
+            logger.warning('关键字检索失败，分析继续', exc_info=True)
     packet['steps'] = steps
     if not error and 'line' not in packet:
         raise AnalyzeError('这次失败没有留下错误信息，无从分析')

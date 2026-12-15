@@ -190,6 +190,29 @@ class FileProtocolTest(unittest.TestCase):
         self.assertEqual(control['mode'], 'run')
         self.assertEqual(control['rev'], 3)
 
+    def test_into_and_out_are_forwarded(self):
+        # 「进入 / 跳出」只改 mode：焦点由 listener 那边按当前帧算，父进程不该猜帧 id。
+        dbg = self._dbg().prepare(mode='pause')
+        dbg.control('into')
+        control = json.loads((dbg.dir / 'control.json').read_text(encoding='utf-8'))
+        self.assertEqual(control['mode'], 'into')
+        self.assertEqual(control['rev'], 2)
+        dbg.control('out')
+        control = json.loads((dbg.dir / 'control.json').read_text(encoding='utf-8'))
+        self.assertEqual(control['mode'], 'out')
+        self.assertEqual(control['rev'], 3)
+
+    def test_state_reports_inside_and_can_into(self):
+        # 前端据此点亮「进入」、把徽标换成「已暂停·内部」；缺了这两个字段按钮永远是灰的。
+        dbg = self._dbg().prepare(mode='pause')
+        raw = json.loads((dbg.dir / 'state.json').read_text(encoding='utf-8'))
+        raw.update({'inside': True, 'can_into': True, 'focus': 12})
+        (dbg.dir / 'state.json').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        state = dbg.state()
+        self.assertTrue(state['inside'])
+        self.assertTrue(state['can_into'])
+        self.assertEqual(12, state['focus'])
+
     def test_unknown_action_rejected(self):
         dbg = self._dbg().prepare(mode='pause')
         with self.assertRaises(rundebug.DebugError):
@@ -531,6 +554,25 @@ class ListenerFrameTest(unittest.TestCase):
         frame = self._frame()
         self.assertEqual(frame['lineno'], 8, '父层是库关键字时沿用父层那一行')
         self.assertEqual(frame['path'][-1], 'Assert Table Row')
+
+    def test_paused_before_step_still_carries_its_body(self):
+        """单步停在第一步之前时，下半栏也要有内容。
+
+        闸门是在 `start_keyword` 里、正文还没上报之前停的。不带上的话这块会整片
+        消失——而那一刻恰恰是用户最想看的：「这一步要干什么」。
+        """
+        self.module.MAX_WAIT_SECONDS = 0.15
+        (self.dir / 'control.json').write_text(json.dumps({
+            'mode': 'pause', 'rev': 9, 'stop': False, 'breaks': [],
+        }), encoding='utf-8')
+        self.listener.start_keyword('查询终端导入日志', {'type': 'Keyword'})
+        state = json.loads((self.dir / 'state.json').read_text(encoding='utf-8'))
+        self.assertEqual(state['status'], 'paused')
+        frame = state['frame']
+        self.assertIsNotNone(frame, '暂停时不能把 frame 清成空')
+        self.assertEqual(frame['kw'], '查询终端导入日志')
+        self.assertIsNone(frame['lineno'], '用例文件的行号不能拿来高亮资源文件')
+        self.assertEqual((frame['kw_start'], frame['kw_end']), (6, 11))
 
     def test_successful_step_clears_frame(self):
         """一步成功结束要清掉 frame：留着会让界面停在上一行，看着像还没跑完。"""
@@ -1023,10 +1065,13 @@ class LiveKeywordFrameTest(unittest.TestCase):
                 break
             time.sleep(0.03)
         self.assertTrue(seen, '一次内层 frame 都没上报：listener 没收到关键字体内部的事件')
-        # `Sleep` 在关键字体第 11 行，执行到它时下半栏必须指到这一行。
-        self.assertIn(11, {item['lineno'] for item in seen}, seen)
+        # 暂停那一刻下半栏就得有内容：这一步自己的正文（`两步走`），行号留空——
+        # 用例文件的行号拿去高亮资源文件会指到无关的一行。
         self.assertEqual('两步走', seen[0]['kw'])
-        self.assertIn('Sleep', seen[0]['path'])
+        self.assertIsNone(seen[0]['lineno'])
+        # 继续之后要能跟到关键字内部：`Sleep` 在关键字体第 11 行。
+        self.assertIn(11, {item['lineno'] for item in seen}, seen)
+        self.assertIn('Sleep', max(seen, key=lambda item: len(item['path']))['path'])
         self.assertIsNotNone(self.proc.wait(20), '用例跑完进程应该正常退出')
 
 

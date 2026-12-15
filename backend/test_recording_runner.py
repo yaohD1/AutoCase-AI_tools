@@ -441,6 +441,63 @@ class PersistBudgetTest(unittest.TestCase):
         self.assertEqual(len(data['results'][0]['steps']), 8)
         self.assertNotIn('steps_trimmed', data['env'])
 
+    def test_debug_failure_pins_the_record(self):
+        # 调试失败时 listener 会挂着浏览器保现场，记录在那一刻就该是 failed；
+        # 之后无论进程是继续放行还是被停止，收尾都不能把它覆盖成 stopped / 没有结果。
+        with self.app.app_context():
+            run = TestRun(workspace='/ws', framework='robot-selenium', status='running',
+                          started_at=datetime.utcnow())
+            db.session.add(run)
+            db.session.commit()
+            handle = runner.RunHandle(run.id)
+            at = datetime(2026, 12, 14, 9, 0, 0)
+            handle.debug_failed = {'error': 'browser has closed', 'at': at,
+                                   'duration_ms': 1234}
+            runner._persist(run, [], 0, handle)
+            self.assertEqual('failed', run.status)
+            self.assertEqual('browser has closed', run.error)
+            self.assertEqual(1234, run.duration_ms)
+            self.assertEqual(at, run.finished_at)
+            # 浏览器被关之后用户再点停止，结论仍然是失败，不是「已停止」
+            handle.stopped = True
+            runner._persist(run, [], 0, handle)
+            self.assertEqual('failed', run.status)
+
+
+class DebugWatchTest(unittest.TestCase):
+    """watcher 在 listener 写 failed 时立刻把数据库记录收成 failed。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_app()
+        cls.app.config['TESTING'] = True
+
+    def setUp(self):
+        with self.app.app_context():
+            reset_database()
+
+    def test_failed_state_marks_the_run_failed(self):
+        import threading
+        with self.app.app_context():
+            run = TestRun(workspace='/ws', framework='robot-selenium', status='running',
+                          started_at=datetime.utcnow())
+            db.session.add(run)
+            db.session.commit()
+            rid = run.id
+        handle = runner.RunHandle(rid)
+        handle.debug = mock.Mock()
+        handle.debug.state.return_value = {'status': 'failed', 'error': 'boom'}
+        worker = threading.Thread(target=runner._watch_debug, args=(self.app, rid, handle))
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        with self.app.app_context():
+            got = db.session.get(TestRun, rid)
+            self.assertEqual('failed', got.status)
+            self.assertEqual('boom', got.error)
+            self.assertIsNotNone(got.finished_at)
+        self.assertEqual('boom', handle.debug_failed['error'])
+
 
 class JsonlCollectTest(unittest.TestCase):
     """自带 reporter 的 JSONL 解析。"""

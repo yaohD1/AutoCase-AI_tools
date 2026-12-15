@@ -34,9 +34,14 @@
          再突然跳出来，比不做还难看。ac-booted 只写一次，所以「每次会话一遍」。
          系统开了「减少动态效果」的人直接不给幕布：一块静止的黑板等一秒多更难受。 */
       var calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      /* 面板 / 嵌入 / 调试栏是「工具窗」，不是打开给人看的页面：这里演 3 秒幕布，
+         用户看到的就是一块什么都不做的黑板；而且挂载被拖到 3 秒后，后端按标题找
+         调试栏窗口时它还不在，拼接就只能等下一次轮询。这些窗口一律不演。 */
+      var plain = new URLSearchParams(window.location.search)
+      var tool = plain.get('panel') === '1' || plain.get('embed') === '1' || plain.get('dock') === '1'
       var booted = false
       try { booted = sessionStorage.getItem('ac-booted') === '1' } catch (e) { booted = false }
-      if (!booted && !calm) {
+      if (!booted && !calm && !tool) {
         document.documentElement.dataset.boot = '1'
         try { sessionStorage.setItem('ac-booted', '1') } catch (e) { /* 无痕模式每次都会演，可以接受 */ }
         // 兜底：脚本挂了 / 接口卡住时别留一块盖住整个站的黑板
