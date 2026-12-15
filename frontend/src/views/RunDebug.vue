@@ -207,8 +207,15 @@
     </section>
 
     <div class="rd-body">
-      <aside class="rd-side">
+      <aside class="rd-side" :class="{ 'is-wide': sideExpanded }">
         <div class="rd-ctrl">
+          <!-- 步骤轨默认只留序号；想对照关键字名时点开，宽度从 40 撑到 180。
+               偏好存在 localStorage，换一轮调试不用重新点。 -->
+          <button type="button" class="rd-side-toggle"
+                  :title="sideExpanded ? '收起关键字名' : '展开显示关键字名'"
+                  :aria-label="sideExpanded ? '收起关键字名' : '展开显示关键字名'"
+                  :aria-expanded="sideExpanded"
+                  @click="toggleSide">{{ sideExpanded ? '«' : '»' }}</button>
           <button type="button" class="rd-btn" :disabled="!canPlay"
                   :title="state.status === 'running' ? '暂停' : '继续'"
                   @click="togglePlay">
@@ -224,12 +231,14 @@
           <span class="rd-count">{{ doneCount }} / {{ state.total || 0 }}</span>
         </div>
 
+        <!-- 收起时只留状态点 + 序号：拼接时右栏本来就窄，152px 的名字列挤掉的都是
+             代码宽度。展开后（.is-wide）显示名字与耗时；完整名字/行号始终在 title 里。 -->
         <ol ref="listEl" class="rd-list">
           <li v-for="item in state.steps" :key="item.no"
               :class="['rd-step', item.status, { current: isCurrent(item),
                                                  'has-break': breaks.has(item.no) }]"
               :data-no="item.no"
-              :title="`第 ${item.lineno} 行 · ${item.text || ''}\n点击在这里下断点 / 取消断点`"
+              :title="`第 ${item.no} 步 · 第 ${item.lineno} 行${item.ms != null ? ' · ' + msText(item.ms) : ''}\n${item.name || ''}\n点击在这里下断点 / 取消断点`"
               @click="toggleBreak(item.no)">
             <span class="rd-dot">
               <template v-if="item.status === 'ok'">✓</template>
@@ -241,7 +250,7 @@
             <span class="rd-name">{{ item.name }}</span>
             <span v-if="item.ms != null" class="rd-ms">{{ msText(item.ms) }}</span>
           </li>
-          <li v-if="!state.steps || !state.steps.length" class="rd-step is-empty">暂无步骤</li>
+          <li v-if="!state.steps || !state.steps.length" class="rd-step is-empty">—</li>
         </ol>
       </aside>
 
@@ -304,17 +313,17 @@
                     @keydown.esc.prevent="cancelEdit"></textarea>
         </div>
         <div v-else ref="codeEl" class="rd-code-body">
-          <div v-for="line in codeLines" :key="line.no"
+          <div v-for="line in codeViewLines" :key="line.no"
                :class="['rd-line', lineClass(line)]" :data-line="line.no">
-            <!-- 断点槽：只对「能执行的行」可点。Settings、注释、空行没有对应步骤，
-                 点了也没意义，所以不渲染可点状态。 -->
+            <!-- 行号列兼作断点槽：只对「能执行的行」可点，悬停/已断点显红点；
+                 单独一列 14px 的断点槽在拼接宽度下太贵，省给正文。 -->
             <span v-if="stepByLine[line.no]"
-                  :class="['rd-gutter', { on: breaks.has(stepByLine[line.no].no) }]"
+                  :class="['rd-ln', 'is-bp', { on: breaks.has(stepByLine[line.no].no) }]"
                   :title="breaks.has(stepByLine[line.no].no)
-                    ? '取消断点' : `在第 ${stepByLine[line.no].no} 步下断点`"
-                  @click.stop="toggleBreak(stepByLine[line.no].no)"></span>
-            <span v-else class="rd-gutter is-blank"></span>
-            <span class="rd-ln">{{ line.no }}</span>
+                    ? `取消第 ${stepByLine[line.no].no} 步断点`
+                    : `在第 ${stepByLine[line.no].no} 步下断点`"
+                  @click.stop="toggleBreak(stepByLine[line.no].no)">{{ line.no }}</span>
+            <span v-else class="rd-ln">{{ line.no }}</span>
             <span class="rd-src">{{ line.text }}</span>
           </div>
           <div v-if="codeError" class="rd-code-error">{{ codeError }}</div>
@@ -341,10 +350,9 @@
             <div v-if="!frame" class="rd-kw-tip">{{ kwEmptyText }}</div>
             <div v-else-if="frameLoading" class="rd-kw-tip">正在读 {{ frameFileName }}…</div>
             <div v-else-if="frameError" class="rd-kw-tip is-err">{{ frameError }}</div>
-            <div v-for="line in frameLines" :key="line.no"
+            <div v-for="line in frameViewLines" :key="line.no"
                  :class="['rd-line', { current: frame && frame.lineno === line.no }]"
                  :data-kw-line="line.no">
-              <span class="rd-gutter is-blank"></span>
               <span class="rd-ln">{{ line.no }}</span>
               <span class="rd-src">{{ line.text }}</span>
             </div>
@@ -377,6 +385,23 @@ const codeLines = ref([])
 const codeError = ref('')
 const restarting = ref(false)
 const listEl = ref(null)
+// 左侧步骤栏：默认 40px 序号轨，点箭头展开显示关键字名（180px）。
+// 偏好存 localStorage，同一个浏览器里下次调试沿用；读不到（隐私模式）就退回收起。
+const SIDE_STORE_KEY = 'ac-debug-side-expanded'
+function readSideExpanded() {
+  try {
+    return localStorage.getItem(SIDE_STORE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+const sideExpanded = ref(readSideExpanded())
+function toggleSide() {
+  sideExpanded.value = !sideExpanded.value
+  try {
+    localStorage.setItem(SIDE_STORE_KEY, sideExpanded.value ? '1' : '0')
+  } catch { /* 存不了也不影响本次 */ }
+}
 const codeEl = ref(null)
 const kwEl = ref(null)
 
@@ -827,6 +852,38 @@ const frameLines = computed(() => {
   // kw_end 是闭区间的行号，slice 的结束下标正好等于它。
   return lines.slice(info.kw_start - 1, info.kw_end)
 })
+
+// ---------- 只读展示：去公共缩进 ----------
+// 换行由 .rd-line 的 white-space: pre-wrap 负责，这里只处理前导空白。
+// 上栏按「当前步所在行」的缩进为基准：整份文件的最小缩进通常是 0，按全文件去
+// 等于没去；按当前步去公共空白，既保留相对层级，又能把嵌套块整体往左挪。
+// 下半栏关键字切片取切片内非空行的最小缩进。只影响展示，原文 codeLines / draft 不动。
+function leadingWidth(text) {
+  return (String(text || '').match(/^[ \t]*/) || [''])[0].length
+}
+function dedentDisplay(lines, base) {
+  if (!lines.length) return lines
+  let cut = base
+  if (cut == null) {
+    cut = Infinity
+    for (const line of lines) {
+      if (!line.text || !line.text.trim()) continue
+      cut = Math.min(cut, leadingWidth(line.text))
+    }
+    if (!isFinite(cut)) cut = 0
+  }
+  if (cut <= 0) return lines
+  return lines.map(line => ({
+    no: line.no,
+    text: line.text ? line.text.slice(Math.min(cut, leadingWidth(line.text))) : line.text,
+  }))
+}
+const codeViewLines = computed(() => {
+  const step = currentStep.value
+  const focusLine = step ? codeLines.value.find(line => line.no === step.lineno) : null
+  return dedentDisplay(codeLines.value, focusLine ? leadingWidth(focusLine.text) : null)
+})
+const frameViewLines = computed(() => dedentDisplay(frameLines.value))
 
 function baseName(path) {
   return String(path || '').split(/[\\/]/).pop()
@@ -1533,11 +1590,14 @@ onBeforeUnmount(() => {
 
 .rd-body { flex: 1; display: flex; min-height: 0; }
 
+/* 拼接时右栏只有 556~730 宽，步骤列只留状态点 + 序号，把宽度让给代码。
+   顶部的播放/单步/停止在 40px 里横排放不下，改成纵向一列；计数放按钮下面。 */
 .rd-side {
-  width: 300px;
+  width: 40px;
   flex: none;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   border-right: 1px solid var(--line-soft);
   background: var(--bg-card);
   min-height: 0;
@@ -1545,47 +1605,80 @@ onBeforeUnmount(() => {
 
 .rd-ctrl {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex: none;
-  padding: 8px 10px;
+  padding: 7px 0 6px;
   border-bottom: 1px solid var(--line-soft);
 }
 
 .rd-btn {
-  width: 30px;
-  height: 28px;
+  width: 28px;
+  height: 22px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 1px solid var(--line-ctl);
-  border-radius: 8px;
+  border-radius: 6px;
   background: var(--bg-card);
   cursor: pointer;
 }
 .rd-btn:hover:not(:disabled) { border-color: var(--line-ctl-hover); }
 .rd-btn:disabled { opacity: .4; cursor: default; }
 
-.rd-ico-play { width: 0; height: 0; border-left: 8px solid var(--ink-2); border-top: 5px solid transparent; border-bottom: 5px solid transparent; margin-left: 2px; }
-.rd-ico-pause { display: flex; gap: 3px; }
-.rd-ico-pause i { width: 2.5px; height: 10px; background: var(--accent); }
-.rd-ico-step { display: flex; align-items: center; }
-.rd-ico-step i { width: 0; height: 0; border-left: 6px solid var(--ink-2); border-top: 5px solid transparent; border-bottom: 5px solid transparent; }
-.rd-ico-step b { width: 2px; height: 10px; background: var(--ink-2); margin-left: 1px; }
-.rd-ico-stop { width: 8px; height: 8px; background: var(--ink-2); border-radius: 1.5px; }
+/* 展开/收起步骤名：收起时排在三键下面一列的最上面；展开后和按钮同一行。
+   用 « / » 而不是纯图标，窄轨里一眼知道是横向撑开。 */
+.rd-side-toggle {
+  width: 28px;
+  height: 20px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--line-ctl);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--ink-2);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.rd-side-toggle:hover { border-color: var(--accent); color: var(--accent); }
 
-.rd-count { margin-left: auto; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rd-ico-play { width: 0; height: 0; border-left: 7px solid var(--ink-2); border-top: 4.5px solid transparent; border-bottom: 4.5px solid transparent; margin-left: 2px; }
+.rd-ico-pause { display: flex; gap: 3px; }
+.rd-ico-pause i { width: 2.5px; height: 9px; background: var(--accent); }
+.rd-ico-step { display: flex; align-items: center; }
+.rd-ico-step i { width: 0; height: 0; border-left: 5px solid var(--ink-2); border-top: 4.5px solid transparent; border-bottom: 4.5px solid transparent; }
+.rd-ico-step b { width: 2px; height: 9px; background: var(--ink-2); margin-left: 1px; }
+.rd-ico-stop { width: 7px; height: 7px; background: var(--ink-2); border-radius: 1.5px; }
+
+.rd-count {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 
 .rd-list { flex: 1; margin: 0; padding: 4px 0 12px; list-style: none; overflow: auto; }
 
 .rd-step {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 4px 10px;
-  font-size: 12.5px;
+  justify-content: center;
+  gap: 2px;
+  width: 34px;
+  height: 20px;
+  margin: 0 auto 1px;
+  padding: 0;
+  font-size: 11px;
   color: var(--ink-2);
   border-left: 2px solid transparent;
+  border-radius: 4px;
   cursor: pointer;
 }
 .rd-step:hover { background: var(--bg-sunken); }
@@ -1597,12 +1690,54 @@ onBeforeUnmount(() => {
 .rd-step.is-empty:hover { background: transparent; }
 /* 断点那个红点要盖过「当前步 ▶」，否则停在断点上时看不出是断点让他停的。 */
 .rd-step.has-break .rd-dot { color: var(--danger); }
-.rd-step.has-break .rd-name { font-weight: 500; }
+.rd-step.has-break .rd-no { color: var(--danger); }
 
-.rd-dot { width: 12px; flex: none; text-align: center; font-size: 11px; }
-.rd-no { width: 22px; flex: none; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
-.rd-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rd-ms { flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rd-dot { width: 10px; flex: none; text-align: center; font-size: 10px; line-height: 1; }
+.rd-no { flex: none; min-width: 8px; text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* 关键字名与耗时只在展开态显示；收起态不占宽度（display:none 而不是视觉隐藏）。 */
+.rd-name {
+  display: none;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rd-ms {
+  display: none;
+  flex: none;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 展开态：把关键字名列撑开。224px 能放下常见长度（约 15 个汉字）的关键字名，
+   优先保证名字看得全；耗时挪进 title，不占这一列。比老排版 300px 窄，也仍然
+   明显小于「152px 名字列 + 95px 双槽」那套开销；代价是代码区让出 184px。 */
+.rd-side.is-wide { width: 224px; }
+.rd-side.is-wide .rd-ctrl {
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  padding: 7px 6px;
+}
+.rd-side.is-wide .rd-btn { width: 26px; height: 24px; }
+.rd-side.is-wide .rd-side-toggle { width: 24px; height: 24px; font-size: 15px; }
+.rd-side.is-wide .rd-count { margin-left: auto; }
+.rd-side.is-wide .rd-step {
+  width: auto;
+  height: 22px;
+  margin: 0 4px 1px;
+  padding: 0 6px;
+  justify-content: flex-start;
+  gap: 5px;
+  font-size: 12px;
+}
+.rd-side.is-wide .rd-dot { width: 12px; font-size: 11px; }
+.rd-side.is-wide .rd-no { min-width: 16px; text-align: right; }
+.rd-side.is-wide .rd-name { display: block; }
+/* 耗时让位给名字：宽态下不显示，仍可通过 title 看到。 */
+.rd-side.is-wide .rd-ms { display: none; }
 
 .rd-code { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 
@@ -1669,29 +1804,32 @@ onBeforeUnmount(() => {
 .rd-edit-ln .rd-ln.is-bad {
   background: var(--danger-soft); color: var(--danger); font-weight: 700; opacity: 1;
 }
-/* 左边留 37px：只读态每行有 3px 左边框 + 断点槽 8+14 + gap 12，不补上这几px，
-   切过去文字会横向挪一下。 */
+/* 左边留 11px：只读态每行有 3px 左边框 + 8px 左内距，再往右就是 36px 行号列。
+   不补上这 11px，切过去文字会横向挪一下。 */
 .rd-edit-ln {
   flex: none;
-  width: 46px;
-  margin-left: 37px;
+  width: 36px;
+  margin-left: 11px;
+  padding-right: 7px;
+  box-sizing: border-box;
   overflow: hidden;
   text-align: right;
   font-family: var(--mono, ui-monospace, "Cascadia Code", Consolas, monospace);
-  font-size: 12.5px;
+  font-size: 11.5px;
   line-height: 20px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   background: var(--bg-page);
   user-select: none;
 }
-.rd-edit-ln .rd-ln { display: block; }
+.rd-edit-ln .rd-ln { display: block; width: auto; padding-right: 0; }
 .rd-edit-ln-pad { display: block; height: 40px; }
 .rd-edit-box {
   flex: 1;
   min-width: 0;
-  /* 上内距必须是 0：只读态每行自己的 padding 已经去掉了，首行位置由容器那 6px 决定。 */
-  padding: 0 14px 40px 12px;
+  /* 上内距必须是 0：只读态每行自己的 padding 已经去掉了，首行位置由容器那 6px 决定。
+     左内距也去掉：行号列右边就是正文起点（只读态在 3+8+36=47px，行号列自己占了 11+36）。 */
+  padding: 0 14px 40px 0;
   border: 0;
   outline: none;
   resize: none;
@@ -1771,16 +1909,19 @@ onBeforeUnmount(() => {
 
 .rd-line {
   display: flex;
-  gap: 12px;
+  gap: 0;
   /* 行高固定成 20px、去掉上下 1px 内距：编辑态是 textarea，它只能是 line-height
      的整数倍。以前是 1.55（19.4px）+ 上下各 1px = 21.4px/行，两个状态每行差
-     1.4px，滚到 200 行就错位十几行——「一进编辑就跳一下」就是这么来的。 */
-  padding: 0 14px 0 0;
+     1.4px，滚到 200 行就错位十几行——「一进编辑就跳一下」就是这么来的。
+     左内距 8px + 行号列 36px：正文从 47px 开始（原先后端在 95px，省 48px 给正文）。 */
+  padding: 0 14px 0 8px;
   font-family: var(--mono, ui-monospace, "Cascadia Code", Consolas, monospace);
   font-size: 12.5px;
   line-height: 20px;
   border-left: 3px solid transparent;
-  white-space: pre;
+  /* 拼接窗口下长行被右缘截断、还要横向滚；改成软换行，续行自动对齐正文起点。 */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .rd-line.done { border-left-color: rgba(29, 158, 117, .45); }
 .rd-line.bad { border-left-color: var(--danger); background: var(--danger-soft); }
@@ -1791,39 +1932,42 @@ onBeforeUnmount(() => {
 .rd-line.bad.current { border-left-color: var(--danger); }
 .rd-line.current .rd-src { color: var(--ink); }
 
-/* 断点槽。只对能执行的行可点：Settings 段、注释、空行点了也没意义。 */
-.rd-gutter {
-  width: 14px;
-  flex: none;
-  margin-left: 8px;
-  position: relative;
-  cursor: pointer;
-}
-.rd-gutter.is-blank { cursor: default; }
-.rd-gutter::before {
-  content: '';
-  position: absolute;
-  left: 3px;
-  top: 50%;
-  width: 8px;
-  height: 8px;
-  margin-top: -4px;
-  border-radius: 50%;
-  background: transparent;
-}
-.rd-gutter:not(.is-blank):hover::before { background: rgba(226, 75, 74, .38); }
-.rd-gutter.on::before { background: var(--danger); }
-
+/* 行号列兼作断点槽：只对能执行的行可点（Settings、注释、空行不可点）。
+   悬停/已断点在行号左侧显红点，不再单独占 14px 一列。 */
 .rd-ln {
-  width: 46px;
+  width: 36px;
   flex: none;
+  box-sizing: border-box;
+  padding-right: 7px;
+  position: relative;
   text-align: right;
+  font-size: 11.5px;
   color: var(--muted);
   opacity: .65;
   font-variant-numeric: tabular-nums;
   user-select: none;
 }
-.rd-src { color: var(--ink-2); }
+.rd-ln.is-bp { cursor: pointer; }
+.rd-ln.is-bp::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: transparent;
+}
+.rd-ln.is-bp:hover::before { background: rgba(226, 75, 74, .38); }
+.rd-ln.is-bp:hover { color: var(--danger); opacity: 1; }
+.rd-ln.is-bp.on::before { background: var(--danger); }
+.rd-ln.is-bp.on { color: var(--danger); opacity: 1; }
+.rd-src {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-2);
+}
 
 .rd-code-error { padding: 16px; font-size: 12.5px; color: var(--muted); }
 
@@ -1833,31 +1977,22 @@ onBeforeUnmount(() => {
 
 .rd-page.is-tool { top: 0; }
 
-/* 拼接时右栏只有 556~730 宽（屏宽的 38%），照 1400 宽设计的排版到这里要收。
-   步骤列表还是留在左边竖着——横过来的写法步骤一多就看不出先后顺序，也认不出哪一步
-   是当前步。只把宽度从 300 收到 152（再窄名字就只剩两三个字），代码区拿回 404。 */
+/* 拼接时右栏只有 556~730 宽（屏宽的 38%）。左侧步骤列固定 40px 序号轨（见上），
+   这里只收顶部标题栏；步骤列/行号槽不再随断点变宽，避免媒体查询把窄轨又撑开。 */
 @media (max-width: 980px) {
-  .rd-side { width: 152px; }
-
-  /* 三个控制键挤到 152 里要小一号，否则计数会被顶出去。 */
-  .rd-ctrl { gap: 4px; padding: 7px 6px; }
-  .rd-btn { width: 26px; height: 26px; }
-  .rd-count { font-size: 11px; }
-
-  .rd-step { gap: 5px; padding: 4px 6px; font-size: 12px; }
-  .rd-dot { width: 10px; font-size: 10px; }
-  .rd-no { width: 16px; }
-  .rd-ms { display: none; }
-
   .rd-head { gap: 8px; padding: 0 10px; }
   .rd-sub { display: none; }
 }
 
 @media (max-width: 760px) {
-  .rd-side { width: 142px; }
+  .rd-side.is-wide { width: 152px; }
   .rd-head { height: 44px; gap: 6px; padding: 0 8px; }
   .rd-title h1 { font-size: 13.5px; }
   .rd-actions { gap: 4px; }
+}
+
+@media (max-width: 420px) {
+  .rd-code-body { padding-bottom: 24px; }
 }
 
 /* ---------- 收起态：右缘一条 44px 竖轨 ----------
