@@ -607,6 +607,11 @@ batchDeleteTestcases(ids) {
     if (python) params.python = python
     return api.get('/automation/recording/detect', { params })
   },
+  // 下载与本机 Chrome 同版本的 chromedriver 到机器级共享缓存（不动项目 tools/）。
+  downloadRecordingDriver(chromeVersion) {
+    return api.post('/automation/recording/driver/download',
+      { chrome_version: chromeVersion || '' }, { timeout: 180000 })
+  },
   // 项目画像：录制开始时后端会在后台学一份，这里只读它学到的东西。
   getRecordingMemory(workspacePath, framework) {
     const params = { workspace_path: workspacePath }

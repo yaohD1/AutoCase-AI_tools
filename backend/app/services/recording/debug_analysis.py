@@ -55,7 +55,11 @@ SYSTEM_PROMPT = (
     '按固定顺序回答四件事：这个报错是什么意思、错在哪一行、为什么错、怎么改。\n'
     '\n'
     '材料：框架与环境、用例与文件、失败步骤与耗时、失败关键字链、错误原文、\n'
-    '出错行上下文、该关键字的全文、最近几步及其状态；可能附一张失败截图。\n'
+    '出错行上下文、该关键字的全文、最近几步及其状态、可能的失败瞬间定位探测 probe；\n'
+    '可能附一张失败截图。\n'
+    '`probe` 是失败瞬间在当前页面重查原定位的结果：ok / locator / source / count /\n'
+    'matches[{visible, enabled, covered, covered_by, text, role, name, tag}] / page{url,title}，\n'
+    'ok=false 时看 error。它是页面侧事实（没有 DOM），优先于截图里的猜测。\n'
     '`keyword_file` 出现时，出错行和关键字全文都来自那个文件（资源文件），不是用例文件。\n'
     '另外还会给：file_imports（出错文件的 Library / Resource / Variables 导入，带行号）、\n'
     'library_imports（这些 Library 在**运行时**能不能加载：每条 {name, line, ok, error}，\n'
@@ -77,6 +81,10 @@ SYSTEM_PROMPT = (
     '硬规则：\n'
     '1. 有截图就先看截图。画面能看到的（遮住按钮的弹窗/菜单/遮罩、加载中、空白页、\n'
     '   弹窗没关、跳到别的页）以画面为准，别只凭报错猜。画面里没有异常再按报错判断。\n'
+    '   若带 probe（失败瞬间重查原定位的结果），元素在不在/命中几个/可见/禁用/被遮挡\n'
+    '   以 probe 为准，不要只凭截图判断：count=0 是原定位没匹配到元素；count>1 是定位不唯一；\n'
+    '   count=1 时看 matches[0] 的 visible（false=不可见）、covered（true=被遮挡，covered_by 是谁）、\n'
+    '   enabled（false=不可用）。只有 probe 缺失或 ok=false 时才退回截图与文字材料推断。\n'
     '2. 全用大白话。不要出现 actionability、隐式等待、DOM 残留、句柄、重渲染这类术语；\n'
     '   非用不可时用一句人话带过（「元素找到了，但当时不能输入」）。\n'
     '3. 不解释框架原理，不列举「可能的原因」，不写「建议进一步排查」。报错原文和代码行\n'
@@ -149,8 +157,13 @@ def start(app, run_id, model=None):
 
     pick = (model or '').strip() or _model(state.get('workspace') or '',
                                           state.get('file') or '')
-    if not pick:
+    # 浏览器/驱动层的环境错误不调模型，没有可用模型也能给结论。
+    from app.services.recording import chromedriver
+    env_short = chromedriver.is_driver_error(state.get('error') or '')
+    if not pick and not env_short:
         raise AnalyzeError('没有可用的模型，先到「设置 → 模型服务」里选一个')
+    if env_short and not pick:
+        pick = ''
 
     with _LOCK:
         if run_id in _ACTIVE:
@@ -172,6 +185,9 @@ def start(app, run_id, model=None):
         'cause': '',
         'evidence': [],
         'fixes': [],
+        'tag': '',
+        'tag_kind': '',
+        'probe': _probe_summary(_read_probe(folder)),
         'line': state.get('frame', {}).get('lineno'),
         # 第 2 段「错在哪一行」不交给模型：文件、行号、那行代码都是确定信息，
         # 让模型复述一遍只会多一个出错的机会。
@@ -215,14 +231,28 @@ def _work(app, run_id, model):
             state = _read_state(folder)
             if not state:
                 raise AnalyzeError('这次调试执行不存在或已被清理')
-            packet = _packet(folder, state)
-            reply, vision = _ask(packet, model, shots)
-            item = _normalize(reply, state.get('error') or '')
-            item['location'] = _location(state)
+            # 浏览器/驱动层面的环境失败不交给模型：问一遍只会得到「改脚本」，
+            # 这是旧驱动配新 Chrome 的命令被拒，与这一行脚本无关。
+            from app.services.recording import chromedriver
+            if chromedriver.is_driver_error(state.get('error') or ''):
+                item = _env_reply(state.get('error') or '', folder_of(run_id))
+                item['location'] = _location(state)
+            else:
+                packet = _packet(folder, state)
+                reply, vision = _ask(packet, model, shots)
+                item = _normalize(reply, state.get('error') or '')
+                item['location'] = _location(state)
+                # 标签和探测摘要都由服务端算好：不交给模型自由发挥，前端也不重算。
+                item['tag'], item['tag_kind'] = _tag_of(packet.get('probe'), item.get('category'))
+                item['probe'] = _probe_summary(packet.get('probe'))
+                item['_vision'] = vision
     except Exception as exc:  # noqa: BLE001 - 线程里的异常必须落盘，否则界面永远转圈
         data = _read(folder / 'analysis.json') or {}
         data.update({'status': 'failed',
                      'error': '分析失败：%s' % str(exc)[:300],
+                     'tag': '',
+                     'tag_kind': '',
+                     'probe': _probe_summary(_read_probe(folder)),
                      'shot': _shot_rel(folder, shots),
                      'finished_at': _now(),
                      'elapsed': round(time.monotonic() - started, 1)})
@@ -231,15 +261,50 @@ def _work(app, run_id, model):
         data = dict(item)
         data.update({'status': 'done', 'model': model, 'error': None,
                      # 这次分析到底看没看画面：前端据此标注，避免把「只看文字」
-                     # 的结论当成「看过截图」的结论。
+                     # 的结论当成「看过截图」的结论。环境短路不需要模型，也没看图。
                      'shot': _shot_rel(folder, shots),
-                     'vision': vision,
+                     'vision': item.pop('_vision', False),
                      'finished_at': _now(),
                      'elapsed': round(time.monotonic() - started, 1)})
         _write(folder, data)
     finally:
         with _LOCK:
             _ACTIVE.discard(run_id)
+
+
+def _env_reply(error, folder=None):
+    """浏览器/驱动层的失败：不调模型，直接给固定结论。
+
+    这一类（如旧驱动配新 Chrome 时 Maximize Browser Window 报 Runtime.evaluate）
+    不是脚本或定位写错了，让模型去改脚本只会越改越乱。
+    """
+    text = str(error or '')
+    if 'Runtime.evaluate' in text or 'JavaScript code failed' in text:
+        meaning = 'Chrome 拒绝了驱动发来的这条命令，通常出现在最大化/操作窗口这类步骤上。'
+        cause = ('这是浏览器与 chromedriver 版本不匹配引起的环境问题：本机 Chrome 已升级，'
+                 '项目里带的驱动主版本落后，收到这条命令就会被 Chrome 拒绝。脚本本身没有写错，'
+                 '失败位置也不是定位问题。')
+        advice = '下载与本机 Chrome 同版本的驱动（检测面板的「下载匹配驱动」）'
+    elif 'only supports Chrome version' in text:
+        meaning = 'chromedriver 与当前 Chrome 版本不匹配，浏览器会话起不来。'
+        cause = '项目自带驱动的版本只支持旧版 Chrome，本机 Chrome 已升级，两者主版本不一致。'
+        advice = '下载与本机 Chrome 同版本的驱动'
+    elif 'session not created' in text:
+        meaning = '浏览器会话创建失败，驱动与 Chrome 不兼容或驱动启动失败。'
+        cause = 'chromedriver 未能拉起 Chrome（常见于版本不匹配、驱动损坏或被占用）。'
+        advice = '重新下载匹配版本驱动后重试'
+    else:
+        meaning = '浏览器或驱动层面出错，不是脚本逻辑问题。'
+        cause = '报错来自 Chrome/chromedriver 的环境命令，与脚本写法无关。'
+        advice = '检查 Chrome 与 chromedriver 版本并重试'
+    return {
+        'category': '环境不可达', 'verdict': 'env', 'confidence': 'high',
+        'error_meaning': meaning, 'detail': meaning,
+        'cause': cause, 'reason': cause,
+        'evidence': [], 'fixes': [{'label': '换匹配版本的驱动', 'advice': advice}],
+        'tag': '环境不可达', 'tag_kind': 'env',
+        'probe': _probe_summary(_read_probe(folder)) if folder else None,
+    }
 
 
 def _ask(packet, model, images):
@@ -365,6 +430,9 @@ def _packet(folder, state):
     packet['steps'] = steps
     if not error and 'line' not in packet:
         raise AnalyzeError('这次失败没有留下错误信息，无从分析')
+    probe = _read_probe(folder)
+    if probe:
+        packet['probe'] = probe
     return packet
 
 
@@ -493,6 +561,72 @@ def _shot_rel(folder, images):
         return Path(images[-1]).relative_to(folder.parent).as_posix()
     except ValueError:
         return ''
+
+
+# ---------------------------------------------------------------- 失败瞬间探测与诊断标签
+
+def _read_probe(folder):
+    """读 listener 在失败瞬间写的 probe.json。没探测过/正在替换时返回 None。"""
+    try:
+        with open(Path(folder) / 'probe.json', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# 诊断标签固定枚举：由服务端按「探测事实优先，模型分类兜底」确定性映射，
+# 不让模型自由措辞。前端按 tag_kind 上色，同一类问题永远同一个标签。
+_CATEGORY_TAG = {
+    '定位失效': ('定位失效', 'locator'),
+    '元素状态': ('元素状态', 'element'),
+    '等待时序': ('等待超时', 'timing'),
+    '环境不可达': ('环境不可达', 'env'),
+    '前置条件缺失': ('前置条件缺失', 'setup'),
+    '断言过期': ('断言不符', 'assert'),
+    '脚本实现错误': ('脚本实现错误', 'script'),
+    '测试数据问题': ('测试数据问题', 'data'),
+    '其它': ('其它', 'other'),
+}
+
+
+def _tag_of(probe, category):
+    """定诊断标签：(tag, tag_kind)。
+
+    探测事实优先：count 0/1/N 直接定性；count=1 再看不可见/遮挡/不可用。
+    探测不可用或元素状态正常时，退回模型 category 的固定映射。
+    """
+    if isinstance(probe, dict) and probe.get('ok'):
+        count = probe.get('count')
+        if count == 0:
+            return '定位未找到', 'locator'
+        if isinstance(count, int) and count > 1:
+            return '定位不唯一', 'locator'
+        if count == 1:
+            match = (probe.get('matches') or [{}])[0]
+            if isinstance(match, dict):
+                if match.get('visible') is False:
+                    return '元素不可见', 'locator'
+                if match.get('covered') is True:
+                    return '元素被遮挡', 'locator'
+                if match.get('enabled') is False:
+                    return '元素不可用', 'locator'
+    return _CATEGORY_TAG.get((category or '').strip(), ('', ''))
+
+
+def _probe_summary(probe):
+    """放进 analysis.json 的探测摘要（也作为响应给前端）。"""
+    if not isinstance(probe, dict):
+        return None
+    return {
+        'ok': bool(probe.get('ok')),
+        'error': str(probe.get('error') or ''),
+        'locator': str(probe.get('locator') or ''),
+        'source': str(probe.get('source') or ''),
+        'count': probe.get('count'),
+        'matches': probe.get('matches') or [],
+        'page': probe.get('page') or {},
+    }
 
 
 # ---------------------------------------------------------------- 模型

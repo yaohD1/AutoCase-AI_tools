@@ -1398,6 +1398,358 @@ class AnalysisBrevityTest(unittest.TestCase):
         self.assertLessEqual(len(debug_analysis._clip(text, 30)), 30)
 
 
+class FinalizeStateTest(unittest.TestCase):
+    """进程被杀/超时退出时由父进程补 state.json 终态，不能让它永远停在 running。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-fin-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'case.robot').write_text(ROBOT_CASE, encoding='utf-8')
+        self.dbg = rundebug.DebugRun('t-fin', self.dir,
+                                     {'file': 'case.robot', 'title': '调试目标用例'},
+                                     self.dir / 'run').prepare(mode='run')
+
+    def _raw(self):
+        return json.loads((self.dbg.dir / 'state.json').read_text(encoding='utf-8'))
+
+    def test_stop_and_timeout_finalize_active_state(self):
+        raw = self._raw()
+        raw.update({'status': 'running', 'index': 1})
+        raw['steps'][1]['status'] = 'running'
+        (self.dbg.dir / 'state.json').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        self.assertTrue(rundebug.finalize_state(self.dbg.dir, 'timeout', '执行超时', mark_current_failed=True))
+        got = self._raw()
+        self.assertEqual(got['status'], 'timeout')
+        self.assertEqual(got['error'], '执行超时')
+        self.assertEqual(got['browser'], 'closed')
+        self.assertEqual(got['steps'][1]['status'], 'failed')
+        self.assertEqual(got['steps'][1]['error'], '执行超时')
+
+    def test_terminal_state_is_not_overwritten(self):
+        raw = self._raw()
+        raw['status'] = 'done'
+        (self.dbg.dir / 'state.json').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        self.assertFalse(rundebug.finalize_state(self.dbg.dir, 'timeout', '迟到的超时'))
+        self.assertEqual(self._raw()['status'], 'done')
+
+    def test_phase_reads_raw_status_only(self):
+        self.assertEqual('starting', self.dbg.phase())
+        raw = self._raw()
+        raw['status'] = 'paused'
+        (self.dbg.dir / 'state.json').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        self.assertEqual('paused', self.dbg.phase())
+
+    def test_missing_state_file_returns_false(self):
+        shutil.rmtree(self.dbg.dir, ignore_errors=True)
+        self.assertFalse(rundebug.finalize_state(self.dbg.dir, 'stopped'))
+
+
+class FailureProbeTest(unittest.TestCase):
+    """失败瞬间探测：原定位提取、策略解析、probe.json 落盘。
+
+    不真起 robot/Selenium：直接喂 listener 回调与假 driver，验证探测只读、可降级。
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-probe-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.state = {
+            'status': 'running', 'index': 0, 'total': 1, 'current': None,
+            'steps': [{'no': 1, 'name': 'Click Element', 'lineno': 3,
+                       'text': 'Click Element    xpath://button[@id="save"]',
+                       'status': 'pending', 'ms': None, 'error': None}],
+            'error': None, 'file': 'case.robot', 'workspace': str(self.dir),
+        }
+        (self.dir / 'state.json').write_text(json.dumps(self.state, ensure_ascii=False), encoding='utf-8')
+        (self.dir / 'case.robot').write_text(
+            '*** Test Cases ***\n目标\n    Click Element    xpath://button[@id="save"]\n',
+            encoding='utf-8')
+        (self.dir / 'control.json').write_text(
+            json.dumps({'mode': 'run', 'rev': 5, 'stop': False, 'breaks': []}), encoding='utf-8')
+        os.environ['AUTOCASE_DEBUG_DIR'] = str(self.dir)
+        self.addCleanup(os.environ.pop, 'AUTOCASE_DEBUG_DIR', None)
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_probe_test', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.listener = self.module.RfDebugListener()
+
+    def _probe(self):
+        return json.loads((self.dir / 'probe.json').read_text(encoding='utf-8'))
+
+    def test_locator_from_error_keeps_inner_quotes(self):
+        msg = "Element with locator 'xpath://button[text()='登录']' not found."
+        self.assertEqual(self.module._locator_from_error(msg),
+                         "xpath://button[text()='登录']")
+
+    def test_parse_locator_prefix_and_implicit_strategy(self):
+        parse = self.module._parse_locator
+        self.assertEqual(parse('xpath://a'), ('xpath', '//a'))
+        self.assertEqual(parse('xpath=//a'), ('xpath', '//a'))
+        self.assertEqual(parse('//a'), ('xpath', '//a'))
+        self.assertEqual(parse('css:.a'), ('css', '.a'))
+        self.assertEqual(parse('.a'), ('css', '.a'))
+        self.assertEqual(parse('partial link:登录')[0], 'partial link')
+        self.assertIsNone(parse('dom:x')[0])
+
+    def test_probe_uses_error_locator_and_records_matches(self):
+        calls = []
+        result = {
+            'count': 1,
+            'matches': [{'tag': 'button', 'text': '保存', 'role': '', 'name': '保存',
+                         'visible': True, 'enabled': True, 'covered': False, 'covered_by': ''}],
+            'page': {'url': 'http://a/', 'title': 'A'},
+        }
+
+        class _Driver(object):
+            def execute_script(self, script, *args):
+                calls.append(args)
+                return result
+
+        self.listener._driver = lambda: _Driver()
+        self.listener._probe("Element with locator 'xpath://button[@id=\"save\"]' not found.")
+        data = self._probe()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['source'], 'error')
+        self.assertEqual(data['count'], 1)
+        self.assertEqual(data['matches'][0]['text'], '保存')
+        self.assertEqual(data['page']['url'], 'http://a/')
+        self.assertEqual(calls[0][0], 'xpath')
+        self.assertEqual(calls[0][1], '//button[@id="save"]')
+
+    def test_probe_falls_back_to_source_step_when_error_lacks_locator(self):
+        self.listener._driver = lambda: type('D', (), {
+            'execute_script': lambda self, script, *args: {'count': 0, 'matches': [], 'page': {}}})()
+        self.listener._probe('stale element reference: element is not attached')
+        data = self._probe()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['source'], 'source')
+        self.assertEqual(data['locator'], 'xpath://button[@id="save"]')
+        self.assertEqual(data['file'], 'case.robot')
+        self.assertEqual(data['line'], 3)
+        self.assertEqual(data['count'], 0)
+
+    def test_probe_without_driver_marks_not_ok(self):
+        self.listener._driver = lambda: None
+        self.listener._probe("Element with locator 'xpath://x' not found.")
+        data = self._probe()
+        self.assertFalse(data['ok'])
+        self.assertIn('驱动', data['error'])
+
+    def test_probe_refuses_when_browser_gone(self):
+        self.listener._probe('session deleted as the browser has closed')
+        data = self._probe()
+        self.assertFalse(data['ok'])
+        self.assertIn('浏览器', data['error'])
+
+    def test_failed_step_triggers_probe_before_gate(self):
+        probed = []
+        self.listener._probe = lambda message, include_step=True: probed.append((message, include_step))
+        self.listener._gate = lambda **kwargs: False
+        self.listener.start_keyword('Click Element', {'type': 'Keyword'})
+        self.listener.end_keyword('Click Element', {'type': 'Keyword', 'status': 'FAIL'})
+        self.assertEqual(len(probed), 1)
+        self.assertTrue(probed[0][1], '普通步骤失败要允许从顶层步骤行找定位')
+
+    def test_setup_failure_probe_does_not_use_step_row(self):
+        probed = []
+        self.listener._probe = lambda message, include_step=True: probed.append((message, include_step))
+        self.listener._gate = lambda **kwargs: False
+        self.listener.start_keyword('打开页面', {'type': 'Setup'})
+        self.listener.end_keyword('打开页面', {'type': 'Setup', 'status': 'FAIL'})
+        self.assertEqual(len(probed), 1)
+        self.assertFalse(probed[0][1], '前置没占步骤号，不能拿第一步文本去解析')
+
+    def _reload_listener(self):
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_probe_test2', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.module = module
+        return module.RfDebugListener()
+
+    def test_inner_keyword_failure_falls_back_to_deepest_call_line(self):
+        (self.dir / 'case.robot').write_text(
+            '*** Test Cases ***\n目标\n    查询日志\n\n*** Keywords ***\n查询日志\n'
+            '    Click Element    xpath://button[@id="save"]\n', encoding='utf-8')
+        (self.dir / 'keywords.json').write_text(
+            json.dumps(rundebug.parse_robot_keywords(self.dir / 'case.robot', root=self.dir),
+                       ensure_ascii=False), encoding='utf-8')
+        state = dict(self.state)
+        state['steps'] = [{'no': 1, 'name': '查询日志', 'lineno': 3, 'text': '查询日志',
+                           'status': 'pending', 'ms': None, 'error': None}]
+        (self.dir / 'state.json').write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+        listener = self._reload_listener()
+        listener._driver = lambda: type('D', (), {
+            'execute_script': lambda self, script, *args: {
+                'count': 1, 'matches': [{'visible': True}], 'page': {}}})()
+        listener.start_keyword('查询日志', {'type': 'Keyword'})
+        listener.start_keyword('Click Element', {'type': 'Keyword'})
+        listener._gate = lambda **kwargs: False
+        listener.end_keyword('Click Element', {'type': 'Keyword', 'status': 'FAIL'})
+        listener.end_keyword('查询日志', {'type': 'Keyword', 'status': 'FAIL'})
+        data = self._probe()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['source'], 'source')
+        self.assertEqual(data['locator'], 'xpath://button[@id="save"]')
+        self.assertEqual(data['line'], 7)
+
+    def test_best_failed_call_prefers_deepest_then_latest(self):
+        self.listener._failed_calls = [(2, 1, 'a', 7, 'Click Element'),
+                                       (1, 2, 'a', 3, '查询日志')]
+        self.assertEqual(self.listener._best_failed_call()[:2], (2, 1))
+        self.listener._failed_calls.append((2, 3, 'a', 8, 'Click Element'))
+        self.assertEqual(self.listener._best_failed_call()[:2], (2, 3))
+        self.listener._failed_calls = []
+        self.assertIsNone(self.listener._best_failed_call())
+
+
+class DebugTagTest(unittest.TestCase):
+    """诊断标签：探测事实优先、模型分类兜底；探测包随 packet / state 传递。"""
+
+    def test_tag_from_probe_facts(self):
+        tag = debug_analysis._tag_of
+        self.assertEqual(tag({'ok': True, 'count': 0}, '其它'), ('定位未找到', 'locator'))
+        self.assertEqual(tag({'ok': True, 'count': 2}, ''), ('定位不唯一', 'locator'))
+        self.assertEqual(tag({'ok': True, 'count': 1, 'matches': [{'visible': False}]}, ''),
+                         ('元素不可见', 'locator'))
+        self.assertEqual(tag({'ok': True, 'count': 1, 'matches': [{'visible': True, 'covered': True}]}, ''),
+                         ('元素被遮挡', 'locator'))
+        self.assertEqual(tag({'ok': True, 'count': 1,
+                              'matches': [{'visible': True, 'covered': False, 'enabled': False}]}, ''),
+                         ('元素不可用', 'locator'))
+
+    def test_tag_falls_back_to_category_when_probe_absent_or_failed(self):
+        tag = debug_analysis._tag_of
+        self.assertEqual(tag(None, '等待时序'), ('等待超时', 'timing'))
+        self.assertEqual(tag({'ok': False, 'error': 'x'}, '断言过期'), ('断言不符', 'assert'))
+        self.assertEqual(tag({'ok': True, 'count': 1,
+                              'matches': [{'visible': True, 'covered': False, 'enabled': True}]},
+                             '环境不可达'), ('环境不可达', 'env'))
+        self.assertEqual(tag(None, ''), ('', ''))
+
+    def test_probe_summary_is_compact(self):
+        summary = debug_analysis._probe_summary({
+            'ok': True, 'locator': 'xpath://x', 'source': 'error', 'count': 1,
+            'matches': [{'tag': 'button'}], 'page': {'url': 'http://a/'},
+            'file': 'case.robot', 'line': 3, 'at': 'now', 'error': '',
+        })
+        self.assertEqual(summary['count'], 1)
+        self.assertNotIn('file', summary)
+        self.assertIsNone(debug_analysis._probe_summary(None))
+
+    def test_packet_and_debug_state_include_probe(self):
+        d = Path(tempfile.mkdtemp(prefix='rd-probe-packet-'))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / 'case.robot').write_text(ANALYZE_CASE, encoding='utf-8')
+        dbg = rundebug.DebugRun('t-probe', d, {'file': 'case.robot', 'title': '分析目标'},
+                                d / 'run').prepare(mode='pause')
+        state = json.loads((dbg.dir / 'state.json').read_text(encoding='utf-8'))
+        state.update({'status': 'failed', 'error': "Element with locator 'xpath://x' not found."})
+        (dbg.dir / 'state.json').write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+        probe = {'ok': True, 'locator': 'xpath://x', 'count': 0, 'matches': [], 'page': {}}
+        (dbg.dir / 'probe.json').write_text(json.dumps(probe, ensure_ascii=False), encoding='utf-8')
+        self.assertEqual(dbg.state()['probe']['count'], 0)
+        packet = debug_analysis._packet(dbg.dir, state)
+        self.assertEqual(packet['probe']['locator'], 'xpath://x')
+
+
+class DebugScrollTest(unittest.TestCase):
+    """调试执行滚动：钩住 SeleniumLibrary 的元素查找，命中元素后滚进视口。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-scroll-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        os.environ['AUTOCASE_DEBUG_DIR'] = str(self.dir)
+        self.addCleanup(os.environ.pop, 'AUTOCASE_DEBUG_DIR', None)
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_scroll_test',
+            Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.listener = self.module.RfDebugListener()
+
+    def _library(self, result):
+        calls = []
+
+        class Driver(object):
+            def execute_script(self, script, *args):
+                calls.append((script, args))
+                return True
+
+        class Finder(object):
+            def __init__(self):
+                self.seen = []
+
+            def find(self, *args, **kwargs):
+                self.seen.append((args, kwargs))
+                return result
+
+        finder = Finder()
+        lib = type('Lib', (), {'_element_finder': finder, 'driver': Driver()})()
+        return lib, finder, calls
+
+    def test_hook_scrolls_found_element_and_keeps_return(self):
+        element = object()
+        lib, finder, calls = self._library(element)
+        self.listener._selenium_library = lambda: lib
+        self.listener._hook_scroll()
+        returned = finder.find('xpath://button', tag='button')
+        self.assertIs(returned, element)
+        self.assertEqual(finder.seen, [(('xpath://button',), {'tag': 'button'})])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], self.module.SCROLL_JS)
+        self.assertEqual(calls[0][1], (element,))
+
+    def test_hook_scrolls_only_first_when_list(self):
+        first, second = object(), object()
+        lib, finder, calls = self._library([first, second])
+        self.listener._selenium_library = lambda: lib
+        self.listener._hook_scroll()
+        finder.find('xpath://li')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], (first,))
+
+    def test_hook_installs_once(self):
+        lib, finder, calls = self._library(object())
+        self.listener._selenium_library = lambda: lib
+        self.listener._hook_scroll()
+        first = finder.find
+        self.listener._scroll_hooked = False
+        self.listener._hook_scroll()
+        self.assertIs(finder.find, first)
+        finder.find('xpath://a')
+        self.assertEqual(len(calls), 1)
+
+    def test_scroll_error_does_not_break_find(self):
+        element = object()
+        lib, finder, _ = self._library(element)
+
+        class BadDriver(object):
+            def execute_script(self, *args):
+                raise RuntimeError('stale element')
+
+        lib.driver = BadDriver()
+        self.listener._selenium_library = lambda: lib
+        self.listener._hook_scroll()
+        self.assertIs(finder.find('xpath://a'), element)
+
+    def test_hook_noop_without_library_or_finder(self):
+        self.listener._selenium_library = lambda: None
+        self.listener._hook_scroll()
+        self.assertFalse(self.listener._scroll_hooked)
+        self.listener._selenium_library = lambda: object()
+        self.listener._hook_scroll()
+        self.assertFalse(self.listener._scroll_hooked)
+
+    def test_start_keyword_installs_hook(self):
+        called = []
+        self.listener._hook_scroll = lambda: called.append(1)
+        self.listener._gate = lambda **kwargs: False
+        self.listener.start_keyword('Log', {'type': 'Keyword'})
+        self.assertEqual(called, [1])
+
+
 if __name__ == '__main__':
     unittest.main()
 

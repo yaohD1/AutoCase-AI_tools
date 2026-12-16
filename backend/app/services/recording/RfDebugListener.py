@@ -27,10 +27,14 @@ Robot 3.1.2 的 listener v2 **拿不到行号**（attrs 里只有 kwname/libname
 """
 import json
 import os
+import re
 import time
 
 STATE_FILE = 'state.json'
 CONTROL_FILE = 'control.json'
+PROBE_FILE = 'probe.json'
+# 探测结果只给最近几个命中：N 很大时全给会把 probe.json / 提示词撑爆。
+PROBE_MAX_MATCHES = 5
 # 60ms 足够跟上人手点击，又不至于把 CPU 烧起来（一次调试通常几十步）。
 POLL_SECONDS = 0.06
 # 单步之间不应该有可见的停顿：用户点「单步」就是要「走一步然后停」。
@@ -47,6 +51,206 @@ BROWSER_GONE_MARKS = (
     'target page, context or browser has been closed',
     'disconnected: not connected',
 )
+
+# 调试执行时把当前操作的元素滚进视口。SeleniumLibrary 的元素类关键字都会经过
+# `_element_finder.find()`，在那一层拿到的是已经解析过变量/多行/封装的真实结果。
+# 只在元素没有完整落在视口内时滚，避免每步都来回抖动；只做副作用，不改返回值，
+# 任何异常都在 Python 侧吞掉，不能影响用例本身。
+SCROLL_JS = r"""
+var el = arguments[0];
+if (!el) { return false; }
+var r = el.getBoundingClientRect();
+if (!r || (!r.width && !r.height)) { return false; }
+var doc = el.ownerDocument || document;
+var win = (doc && doc.defaultView) || window;
+if (r.top >= 0 && r.left >= 0 && r.bottom <= win.innerHeight && r.right <= win.innerWidth) {
+  return false;
+}
+try {
+  el.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+} catch (e) {
+  try { el.scrollIntoView(); } catch (e2) { return false; }
+}
+return true;
+"""
+
+# 失败瞬间探测原定位：在页面内按定位策略重新数元素，并给出每个命中的状态。
+# 只读页面、不改页面；元素统计不经过 Selenium find_elements，避免撞上隐式等待
+# （定位没命中时 find_elements 会白等 10 秒）。
+PROBE_JS = r"""
+var strategy = arguments[0];
+var value = arguments[1];
+var maxMatches = arguments[2];
+var nodes = [];
+try {
+  if (strategy === 'xpath') {
+    var snap = document.evaluate(value, document, null,
+      XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    for (var i = 0; i < snap.snapshotLength; i++) {
+      nodes.push(snap.snapshotItem(i));
+    }
+  } else if (strategy === 'css') {
+    nodes = Array.prototype.slice.call(document.querySelectorAll(value));
+  } else if (strategy === 'id') {
+    var byId = document.getElementById(value);
+    if (byId) nodes.push(byId);
+  } else if (strategy === 'name') {
+    nodes = Array.prototype.slice.call(document.getElementsByName(value));
+  } else if (strategy === 'class') {
+    nodes = Array.prototype.slice.call(document.getElementsByClassName(value));
+  } else if (strategy === 'tag') {
+    nodes = Array.prototype.slice.call(document.getElementsByTagName(value));
+  } else if (strategy === 'link' || strategy === 'partial link') {
+    var links = document.getElementsByTagName('a');
+    var needle = String(value || '').replace(/^\s+|\s+$/g, '');
+    for (var k = 0; k < links.length; k++) {
+      var anchor = (links[k].innerText || links[k].textContent || '').replace(/^\s+|\s+$/g, '');
+      if (strategy === 'link' ? anchor === needle : anchor.indexOf(needle) !== -1) {
+        nodes.push(links[k]);
+      }
+    }
+  } else {
+    return {error: 'unsupported strategy: ' + strategy};
+  }
+} catch (e) {
+  return {error: String(e)};
+}
+function _acDetail(el) {
+  var rect = el.getBoundingClientRect();
+  var style = window.getComputedStyle(el);
+  var visible = (rect.width > 0 || rect.height > 0)
+    && style.visibility !== 'hidden' && style.display !== 'none';
+  var covered = null;
+  var coveredBy = '';
+  if (visible) {
+    var cx = rect.left + rect.width / 2;
+    var cy = rect.top + rect.height / 2;
+    if (cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight) {
+      var top = document.elementFromPoint(cx, cy);
+      covered = !(top === el || el.contains(top));
+      if (covered && top) {
+        coveredBy = String(top.tagName || '').toLowerCase() + (top.id ? '#' + top.id : '');
+      }
+    }
+  }
+  var raw = el.innerText || el.textContent || '';
+  var text = String(raw).replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '').slice(0, 160);
+  var name = el.getAttribute('aria-label') || el.getAttribute('title')
+    || el.getAttribute('name') || '';
+  return {
+    tag: String(el.tagName || '').toLowerCase(),
+    id: String(el.id || ''),
+    text: text,
+    role: String(el.getAttribute('role') || ''),
+    name: String(name || ''),
+    visible: !!visible,
+    enabled: !el.disabled,
+    covered: covered,
+    covered_by: coveredBy
+  };
+}
+var matches = [];
+for (var m = 0; m < nodes.length && m < maxMatches; m++) {
+  matches.push(_acDetail(nodes[m]));
+}
+return {count: nodes.length, matches: matches,
+        page: {url: location.href, title: document.title}};
+"""
+
+_LOCATOR_PREFIX = re.compile(
+    r'^(xpath|css|id|name|class|tag|link|partial[ _]?link|dom|sizzle|jquery)\s*[:=]\s*(.*)$',
+    re.I | re.S)
+_ASSIGN_RE = re.compile(r'^[$@&]\{[^}]*\}=?$')
+_CELL_RE = re.compile(r'\t| {2,}')
+
+# SeleniumLibrary 里「第一个参数就是 locator」的关键字。只有这些才从源码行取
+# 第一个参数；其它关键字（Go To / Sleep 等）的第一个参数不是定位，不能瞎探。
+SELENIUM_LOCATOR_KEYWORDS = {
+    'click element', 'click link', 'click button', 'click image',
+    'double click element', 'mouse over', 'focus',
+    'input text', 'input password', 'clear element text', 'press keys',
+    'select checkbox', 'unselect checkbox',
+    'select from list by value', 'select from list by label', 'select from list by index',
+    'unselect from list by value', 'unselect from list by label', 'unselect from list by index',
+    'element should be visible', 'element should not be visible',
+    'element should contain', 'element should not contain',
+    'element text should be', 'element text should not be',
+    'element should be enabled', 'element should be disabled',
+    'element attribute value should be', 'element should be focused',
+    'wait until element is visible', 'wait until element is not visible',
+    'wait until element contains', 'wait until element does not contain',
+    'wait until page contains element', 'wait until page does not contain element',
+    'wait until element is enabled', 'wait until element is not enabled',
+    'page should contain element', 'page should not contain element',
+    'get text', 'get value', 'get element attribute', 'scroll element into view',
+    'drag and drop',
+}
+
+
+def _locator_from_error(message):
+    """从 SeleniumLibrary 报错原文里取 locator（运行时解析后的真实值，最准）。
+
+    报错形如 `Element with locator 'xpath://...' not found.`。定位文本自身常带
+    单引号（如 `//button[text()='登录']`），所以不能简单地按引号切：先匹配
+    「'...' + not found/not visible/...」这一完整结尾，再退到普通引号匹配。
+    """
+    text = str(message or '')
+    if not text:
+        return ''
+    tail = (r'\s+(?:not\s+(?:found|visible|enabled|clickable|interactable)'
+            r'|is\s+not\s+visible|was\s+not\s+found)')
+    patterns = (
+        re.compile(r"locator\s+'(.*?)'" + tail, re.I | re.S),
+        re.compile(r'locator\s+"(.*?)"' + tail, re.I | re.S),
+        re.compile(r"locator\s+'([^']+)'", re.I | re.S),
+        re.compile(r'locator\s+"([^"]+)"', re.I | re.S),
+    )
+    for pattern in patterns:
+        found = pattern.search(text)
+        if found:
+            locator = found.group(1).strip()
+            if locator:
+                return locator
+    return ''
+
+
+def _parse_locator(text):
+    """把 SeleniumLibrary 的 locator 拆成 (strategy, value)。
+
+    支持前缀 `xpath:` / `css:` / ...（也接受历史写法 `xpath=`）；没有前缀时
+    按 SeleniumLibrary 的约定：`//` 或 `(/` 开头算 xpath，其余算 css。
+    dom/sizzle/jquery 依赖插件，这里不探，返回 (None, 原因)。
+    """
+    raw = str(text or '').strip()
+    if not raw:
+        return None, '定位为空'
+    found = _LOCATOR_PREFIX.match(raw)
+    if found:
+        name = re.sub(r'[\s_]+', ' ', found.group(1).lower()).strip()
+        value = found.group(2)
+        if name in ('dom', 'sizzle', 'jquery'):
+            return None, '不支持的定位策略 %s' % name
+        return name, value
+    if raw.startswith(('//', '(/', '(//')):
+        return 'xpath', raw
+    return 'css', raw
+
+
+def _read_source_text(path):
+    """读脚本源码：只用来解析失败调用行的第一个参数，失败就返回空串。"""
+    try:
+        with open(path, 'rb') as fh:
+            raw = fh.read()
+    except OSError:
+        return ''
+    if raw.startswith(b'\xef\xbb\xbf'):
+        return raw.decode('utf-8-sig', errors='replace')
+    for encoding in ('utf-8', 'gbk'):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('utf-8', errors='replace')
 
 
 def _atomic_write(path, data):
@@ -118,11 +322,16 @@ class RfDebugListener:
         # 当前调用栈，每层一个 {name, type, body, cursor, line, id, kw_parent}。
         # depth 只用来判断顶层，栈用来给「进到关键字里第几行」定位。
         self.stack = []
+        # 本步内失败过的调用 (depth, seq, 相对文件, 行号, 关键字名)：
+        # 失败会沿栈逐层冒泡，这里给源码兜底解析 locator 取「最深且最近」的那次。
+        self._failed_calls = []
+        self._fail_seq = 0
         # 「进入某一步内部」的焦点：停在哪一帧的内部，0 = 只看顶层。
         # 用帧 id 而不是名字：同一个关键字在循环/多处调用里名字一样，id 才是「这一次」。
         self.focus = 0
         self._frame_seq = 0
         self._frame_parent = {}   # 帧 id -> 最近的「关键字」祖先 id（已穿过 FOR/IF）
+        self._scroll_hooked = False  # SeleniumLibrary 的滚动包装只挂一次
         self.state['status'] = 'running'
 
     # ---------- 文件协议 ----------
@@ -192,6 +401,195 @@ class RfDebugListener:
             except (TypeError, ValueError):
                 continue
         return breaks
+
+    # ---------- 页面交互：失败探测 + 执行滚动 ----------
+
+    def _selenium_library(self):
+        """取当前 SeleniumLibrary 实例；没有 robot 上下文/没装库时返回 None。"""
+        try:
+            from robot.libraries.BuiltIn import BuiltIn
+            return BuiltIn().get_library_instance('SeleniumLibrary')
+        except Exception:  # noqa: BLE001 - 没有 robot 上下文/没装库时只是没有探测
+            return None
+
+    def _driver_of(self, library):
+        """从 SeleniumLibrary 实例取当前 WebDriver；取不到返回 None。"""
+        if library is None:
+            return None
+        for attr in ('driver', '_driver'):
+            try:
+                candidate = getattr(library, attr, None)
+            except Exception:  # noqa: BLE001
+                candidate = None
+            if candidate is not None:
+                return candidate
+        try:
+            return getattr(getattr(library, '_cache', None), 'current', None)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _driver(self):
+        """从 SeleniumLibrary 取当前 WebDriver；取不到返回 None，不影响调试。"""
+        return self._driver_of(self._selenium_library())
+
+    def _scroll_result(self, library, result):
+        """把刚找到的目标元素滚进视口（只在它没完整可见时滚）。"""
+        element = result
+        if isinstance(result, (list, tuple)):
+            element = result[0] if result else None
+        if element is None:
+            return
+        driver = self._driver_of(library)
+        if driver is None:
+            return
+        try:
+            driver.execute_script(SCROLL_JS, element)
+        except Exception:  # noqa: BLE001 - 滚动只是辅助，失败不能影响关键字本身
+            pass
+
+    def _hook_scroll(self):
+        """给 SeleniumLibrary 的元素查找挂一层「命中后滚进视口」包装。
+
+        SeleniumLibrary 的所有元素类关键字（Click / Input / Should Be Visible /
+        Wait Until ...）最终都走 `find_element()` → `_element_finder.find()`。
+        包在这里拿到的是变量替换后的真实定位结果，不用再解析源码；只装一次，
+        找不到库/实例时静默跳过，下次关键字再试。
+        """
+        if self._scroll_hooked:
+            return
+        library = self._selenium_library()
+        finder = getattr(library, '_element_finder', None)
+        original = getattr(finder, 'find', None)
+        if not callable(original):
+            return
+        if getattr(original, '__autocase_scroll__', False):
+            self._scroll_hooked = True
+            return
+
+        def find_with_scroll(*args, **kwargs):
+            result = original(*args, **kwargs)
+            try:
+                self._scroll_result(library, result)
+            except Exception:  # noqa: BLE001 - 滚动只是辅助，绝不能影响关键字本身
+                pass
+            return result
+
+        find_with_scroll.__autocase_scroll__ = True
+        try:
+            finder.find = find_with_scroll
+        except Exception:  # noqa: BLE001
+            return
+        self._scroll_hooked = True
+
+    def _locator_from_source(self, include_step=True):
+        """错误信息没带 locator 时的兜底：读失败调用行 / 顶层步骤行的第一个参数。
+
+        只认「第一个参数就是 locator」的 SeleniumLibrary 关键字；参数里含
+        `${变量}` 的不猜。返回 (locator, 相对文件, 行号)。
+        """
+        workspace = str(self.state.get('workspace') or '')
+        steps = self.state.get('steps') or []
+        candidates = []
+        best = self._best_failed_call()
+        if best and workspace:
+            _, _, best_rel, best_line, _ = best
+            best_path = os.path.join(workspace, str(best_rel).replace('/', os.sep))
+            best_lines = _read_source_text(best_path).splitlines()
+            if 0 < int(best_line) <= len(best_lines):
+                candidates.append((best_lines[int(best_line) - 1], best_rel, best_line))
+        if include_step and 0 <= self.index < len(steps):
+            step = steps[self.index] or {}
+            text = str(step.get('text') or '').strip()
+            if text:
+                candidates.append((text, self.state.get('file') or '', step.get('lineno')))
+        for idx in range(len(self.stack) - 1, -1, -1):
+            frame = self.stack[idx]
+            lineno = frame.get('line')
+            if not lineno:
+                continue
+            rel = ''
+            if idx == 0:
+                rel = self.state.get('file') or ''
+            else:
+                for j in range(idx - 1, -1, -1):
+                    body = self.stack[j].get('body')
+                    if body:
+                        rel = body.get('file') or ''
+                        break
+            if not rel or not workspace:
+                continue
+            path = os.path.join(workspace, str(rel).replace('/', os.sep))
+            lines = _read_source_text(path).splitlines()
+            if 0 < int(lineno) <= len(lines):
+                candidates.append((lines[int(lineno) - 1], rel, lineno))
+        seen = set()
+        for text, rel, lineno in candidates:
+            key = (text, rel, lineno)
+            if key in seen:
+                continue
+            seen.add(key)
+            cells = [cell for cell in _CELL_RE.split(str(text).strip()) if cell]
+            while len(cells) > 1 and _ASSIGN_RE.match(cells[0]):
+                cells = cells[1:]
+            if len(cells) < 2 or _norm(cells[0]) not in SELENIUM_LOCATOR_KEYWORDS:
+                continue
+            arg = cells[1].strip()
+            if not arg or '${' in arg or '@{' in arg or '&{' in arg or '%{' in arg:
+                continue
+            return arg, rel, lineno
+        return '', '', None
+
+    def _probe(self, message, include_step=True):
+        """失败瞬间在当前页面重查原定位：命中数 0/1/N 与每个命中的状态。
+
+        只写 probe.json，不改状态、不抛异常。失败发生时页面还没被后续步骤
+        （或 teardown）改掉，这一刻抓比事后 AI 分析时再抓真实。
+        """
+        if not self.dir:
+            return
+        data = {
+            'ok': False, 'error': '', 'locator': '', 'source': '',
+            'locator_strategy': '', 'count': None, 'matches': [], 'page': {},
+            'file': '', 'line': None, 'at': time.strftime('%Y-%m-%d %H:%M:%S'),
+        }
+        try:
+            if self._browser_gone(message):
+                raise RuntimeError('浏览器已关闭，无法探测当前页面')
+            locator = _locator_from_error(message)
+            source = 'error' if locator else ''
+            rel = ''
+            lineno = None
+            if not locator:
+                locator, rel, lineno = self._locator_from_source(include_step=include_step)
+                source = 'source' if locator else ''
+            if not locator:
+                raise RuntimeError('未能确定失败步骤的定位（错误信息未带 locator，源码也解析不出）')
+            data['locator'] = locator
+            data['source'] = source
+            data['file'] = rel
+            data['line'] = lineno
+            strategy, value = _parse_locator(locator)
+            if not strategy:
+                raise RuntimeError(value or '无法解析定位')
+            data['locator_strategy'] = strategy
+            driver = self._driver()
+            if driver is None:
+                raise RuntimeError('Selenium 驱动不可用')
+            result = driver.execute_script(PROBE_JS, strategy, value, PROBE_MAX_MATCHES)
+            if not isinstance(result, dict):
+                raise RuntimeError('页面探测没有返回结果')
+            if result.get('error'):
+                raise RuntimeError('页面探测失败：%s' % result['error'])
+            data['count'] = int(result.get('count') or 0)
+            data['matches'] = result.get('matches') or []
+            data['page'] = result.get('page') or {}
+            data['ok'] = True
+        except Exception as exc:  # noqa: BLE001 - 探测失败只写 error，不能中断失败收尾
+            data['error'] = str(exc)[:200]
+        try:
+            _atomic_write(self._path(PROBE_FILE), data)
+        except OSError:
+            pass
 
     # ---------- 闸门 ----------
 
@@ -281,6 +679,7 @@ class RfDebugListener:
         self.index = 0
         self.depth = 0
         self.stack = []
+        self._failed_calls = []
         self.focus = 0
         self._frame_parent.clear()
         self.stage = None
@@ -288,7 +687,12 @@ class RfDebugListener:
 
     def start_keyword(self, name, attrs):
         self.depth += 1
+        if not self._scroll_hooked:
+            self._hook_scroll()
         kind = attrs.get('type')
+        if self.depth == 1 and kind in ('Keyword', 'Setup', 'Teardown'):
+            # 每开始一个新的顶层步骤/前置后置就清掉上一步的失败记录。
+            self._failed_calls = []
         # 每一层都入栈（包括 FOR / IF），靠 type 判断要不要更新界面：
         # 栈必须和 depth 严格对应，否则退回父层时找不到自己的位置。
         self._frame_seq += 1
@@ -467,11 +871,49 @@ class RfDebugListener:
     def end_keyword(self, name, attrs):
         # 栈必须和 depth 严格对应：下面任何一条分支提前 return，都不能漏掉这一对。
         try:
+            if (attrs.get('status') or '').upper() == 'FAIL':
+                self._remember_failure(name)
             self._end_keyword(name, attrs)
         finally:
             if self.stack:
                 self.stack.pop()
             self.depth -= 1
+
+    def _remember_failure(self, name):
+        """记下失败的调用位置：顶层失败收尾时从源码兜底解析 locator 要用。
+
+        失败沿调用栈逐层冒泡，每层的 end_keyword 都是 FAIL。这里同时记深度和
+        序号，取值时取「最深且最近」，既不落到外层调用行，也不被更早的忽略
+        型失败（Run Keyword And Ignore Error）顶掉。
+        """
+        if not self.stack:
+            return
+        frame = self.stack[-1]
+        lineno = frame.get('line')
+        if not lineno:
+            return
+        if len(self.stack) == 1:
+            rel = self.state.get('file') or ''
+        else:
+            rel = ''
+            for j in range(len(self.stack) - 2, -1, -1):
+                body = self.stack[j].get('body')
+                if body:
+                    rel = body.get('file') or ''
+                    break
+        if not rel:
+            return
+        self._fail_seq += 1
+        if len(self._failed_calls) >= 40:
+            self._failed_calls = self._failed_calls[-20:]
+        self._failed_calls.append((self.depth, self._fail_seq, rel, lineno, name))
+
+    def _best_failed_call(self):
+        best = None
+        for item in self._failed_calls:
+            if best is None or (item[0], item[1]) > (best[0], best[1]):
+                best = item
+        return best
 
     def _end_keyword(self, name, attrs):
         kind = attrs.get('type')
@@ -499,6 +941,8 @@ class RfDebugListener:
                            browser='open', inside=False, can_into=False)
                 self.last_error = ''
                 self.step_failed = True
+                # 先落 failed 再探测：探测要跑一次页面脚本，别让界面等它才看到失败。
+                self._probe(message)
                 # 浏览器已经关了/崩了：没有现场可保，挂着只会让进程永远不收尾，
                 # 运行记录也一直停在「执行中」。放它正常走完，由收尾把结果落成 failed。
                 if self._browser_gone(message):
@@ -525,6 +969,8 @@ class RfDebugListener:
         self.last_error = ''
         self._save(status='failed', error=self.suite_error, current=self.index,
                    browser='open', stage=stage, inside=False, can_into=False)
+        # 前置/后置失败也要留现场探测；它没占步骤号，不能拿用例第一步的文本去解析。
+        self._probe(self.suite_error, include_step=False)
         # 前置/后置失败也一样：浏览器都没了，保现场没有意义，直接放行收尾。
         if self._browser_gone(self.suite_error):
             return

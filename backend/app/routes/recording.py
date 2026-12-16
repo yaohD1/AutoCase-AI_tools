@@ -2132,6 +2132,26 @@ def detect_workspace():
     return jsonify(detect.detect(workspace, python=request.args.get('python') or None)), 200
 
 
+@recording_bp.route('/automation/recording/driver/download', methods=['POST'])
+def download_driver():
+    """下载与本机 Chrome 同版本的 chromedriver 到机器级共享缓存。
+
+    只写共享缓存，不动被测项目的 tools/ 目录：驱动按 Chrome 版本共用一份，
+    同一台机器上的多个项目都能用到。
+    """
+    from app.services.recording import chromedriver
+
+    body = request.get_json(silent=True) or {}
+    try:
+        data = chromedriver.download(body.get('chrome_version') or None)
+    except RuntimeError as exc:
+        return _error(str(exc), 400)
+    except Exception as exc:  # noqa: BLE001 - 下载失败给可读消息，不抛 500 栈
+        logger.exception('下载 chromedriver 失败')
+        return _error('下载驱动失败：%s' % str(exc)[:200], 400)
+    return jsonify(data), 200
+
+
 @recording_bp.route('/automation/recording/backups/<backup_id>/revert', methods=['POST'])
 def revert_recording_backup(backup_id):
     """把这次生成里越界改动过的文件还原到生成之前的样子。

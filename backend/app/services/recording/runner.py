@@ -29,7 +29,7 @@ from pathlib import Path
 
 from app.models import db
 from app.models.test_run import TestRun
-from app.services.recording import detect, rundebug, toolchain
+from app.services.recording import chromedriver, detect, rundebug, toolchain
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +67,10 @@ PROBE_MARK = '__acprobe__'
 # 同一时间只跑一次：两批用例同时开浏览器会互相抢窗口焦点，报告也分不清谁是谁。
 _ACTIVE = {}
 _ACTIVE_LOCK = threading.Lock()
+# 调试单条用例的超时：只算「实际执行」时间，暂停/断点/失败保现场等待不计入。
+# 真实网管 E2E 一条正常就要 10 分钟，不能再沿用普通执行 600 秒的预算。
+DEBUG_TIMEOUT_SECONDS = 30 * 60
+DEBUG_WATCH_TICK = 0.5
 
 MAX_TAIL = 6000
 # 算作「失败」的状态。只用来统计失败条数和判断批次状态，
@@ -98,6 +102,23 @@ ENV_ERROR_MARKS = (
     'ERR_ADDRESS_UNREACHABLE', 'ERR_CERT_', 'ERR_SSL_', 'ERR_INTERNET_DISCONNECTED',
     'ERR_TIMED_OUT', 'ERR_EMPTY_RESPONSE', 'net::ERR_',
 )
+# 浏览器/驱动层面的环境错误：跟站点网络无关，但同样不是脚本写错了。
+# selenium 3.14 的旧驱动遇到新 Chrome 时，maximize 等命令会被 Chrome 拒绝；
+# 驱动与 Chrome 主版本不匹配则直接起不来会话。
+DRIVER_ERROR_MARKS = (
+    'Runtime.evaluate',
+    'JavaScript code failed',
+    'This version of ChromeDriver only supports Chrome version',
+    'session not created',
+    "executable needs to be in PATH",
+    'unexpectedly exited',
+)
+
+
+def is_env_error(error):
+    """这条失败是不是环境层面的（站点网络或浏览器/驱动），不是脚本写错了。"""
+    text = str(error or '')
+    return any(mark in text for mark in ENV_ERROR_MARKS + DRIVER_ERROR_MARKS)
 
 
 class RunnerError(Exception):
@@ -173,9 +194,25 @@ def _env_for(root):
     env['PYTHONIOENCODING'] = 'utf-8'
     # Robot 项目把 chromedriver 放在 tools/，不放进 PATH 就是「driver 找不到」。
     extra = [str(Path(root) / item) for item in RF_EXTRA_PATH if (Path(root) / item).is_dir()]
+    # 项目自带的驱动与 Chrome 主版本对不上时，优先用机器级共享缓存里的匹配版本。
+    # 缓存目录排在 tools/ 前面：两者里的文件都叫 chromedriver.exe，PATH 先命中的胜出。
+    try:
+        picked = chromedriver.resolve_driver(root)
+    except Exception:  # noqa: BLE001 - 版本检查失败不能挡住执行
+        picked = {}
+    if picked.get('path') and picked.get('source') == 'cache':
+        extra.insert(0, str(Path(picked['path']).parent))
     if extra:
         env['PATH'] = os.pathsep.join(extra + [env.get('PATH', '')])
     return env
+
+
+def _driver_info(root):
+    """这次执行用的驱动信息，随 env 落进结果里，报告与排障都能看到。"""
+    try:
+        return chromedriver.resolve_driver(root)
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def _kill_tree(proc):
@@ -202,6 +239,64 @@ def _watchdog(proc, seconds, note):
     timer.daemon = True
     timer.start()
     return timer
+
+
+class _DebugWatchdog:
+    """调试执行专用看门狗：暂停/断点/失败保现场等用户的时间不算超时。
+
+    普通执行用 Timer 固定墙钟；调试如果也按墙钟，用户停在断点上看几分钟现场
+    就会被当成卡死杀掉。这里每 0.5 秒看一次 state.json，只在 running / starting
+    时累加「实际执行时间」，到 DEBUG_TIMEOUT_SECONDS 才杀进程树。
+    """
+
+    def __init__(self, proc, seconds, note, debug, tick=DEBUG_WATCH_TICK):
+        self.proc = proc
+        self.seconds = seconds
+        self.note = note
+        self.debug = debug
+        self.tick = tick
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name='debug-watchdog', daemon=True)
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def cancel(self):
+        self._stop.set()
+
+    def _run(self):
+        last = time.monotonic()
+        active = 0.0
+        while not self._stop.wait(self.tick):
+            try:
+                if self.proc.poll() is not None:
+                    return
+            except Exception:  # noqa: BLE001 - 进程对象被收走只说明结束了
+                return
+            now = time.monotonic()
+            delta = max(0.0, now - last)
+            last = now
+            try:
+                phase = self.debug.phase()
+            except Exception:  # noqa: BLE001 - 状态文件正在写，这一拍按执行中算
+                phase = 'running'
+            # 等用户操作的时间（暂停/断点/失败现场停留）不计入执行预算。
+            if phase in ('paused', 'breakpoint', 'failed'):
+                continue
+            active += delta
+            if active >= self.seconds:
+                self.note.append('timeout')
+                _kill_tree(self.proc)
+                return
+
+
+def _debug_watchdog(proc, seconds, note, debug, tick=DEBUG_WATCH_TICK):
+    return _DebugWatchdog(proc, seconds, note, debug, tick=tick)
+
+
+def _debug_timeout_message():
+    return '执行超时（超过 %d 分钟未完成），已中止' % (DEBUG_TIMEOUT_SECONDS // 60)
 
 
 # ---------------------------------------------------------------- Playwright
@@ -713,7 +808,10 @@ def _rf_run(root, handle, selected, artifacts, report, debug=None):
                                 errors='replace', bufsize=1)
         handle.attach(proc)
         stalled = []
-        timer = _watchdog(proc, max(600, 120 * count), stalled)
+        if debug is not None:
+            timer = _debug_watchdog(proc, DEBUG_TIMEOUT_SECONDS, stalled, debug).start()
+        else:
+            timer = _watchdog(proc, max(600, 120 * count), stalled)
 
         buffer = []
         assert proc.stdout is not None
@@ -728,12 +826,19 @@ def _rf_run(root, handle, selected, artifacts, report, debug=None):
 
         text = ''.join(buffer)
         if stalled:
+            if debug is not None:
+                handle.timed_out = True
             text += '\n[执行超时，已中止]\n'
         handle.log_tail = _tail(text)
         rows, found_env = _rf_collect(out_dir, artifacts, root)
         env = env or found_env
         results.extend(rows)
 
+    # 报告/排障用的驱动信息：实际选中的驱动、版本、是否与 Chrome 匹配。
+    info = _driver_info(root)
+    if info:
+        env = dict(env or {})
+        env['chromedriver'] = info
     return results, env
 
 
@@ -851,7 +956,8 @@ def _rf_collect(out_dir, artifacts, workspace=None):
                 'worker': None,
                 # 跟 Playwright 一样：跑过的用例一律留步骤，不只失败的那几条
                 'steps': _rf_steps(test),
-                'env_error': False,
+                # 站点网络不通、浏览器/驱动不匹配都算环境出错，不是脚本写错了。
+                'env_error': is_env_error(error),
             })
 
     return rows, _rf_env(root)
@@ -931,6 +1037,8 @@ class RunHandle:
         # 这时候数据库里的记录必须已经是 failed，不能一直显示「执行中」；
         # 记下当时写进去的错误和时间，_persist 收尾时原样保留、不被 stopped 盖掉。
         self.debug_failed = None
+        # 调试看门狗超时杀过进程：收尾时 state.json 要落成 timeout，数据库也要写清原因。
+        self.timed_out = False
         self.finished = False
 
     def attach(self, proc):
@@ -1024,7 +1132,40 @@ def debug_state(run_id):
     dbg = rundebug.DebugRun(run_id, None, {}, Path(_artifacts_root()) / run_id)
     if not (dbg.dir / 'state.json').exists():
         raise RunnerError('这次调试执行不存在或已被清理')
-    return dbg.state()
+    state = dbg.state()
+    # 兜底：进程已注销、state.json 却还停在运行/暂停态（老版本超时/异常退出留下的）。
+    # 以数据库里的终态为准把文件补齐，界面就不会永远显示「运行中」。
+    if state.get('status') in ('starting', 'running', 'paused', 'breakpoint'):
+        try:
+            run = db.session.get(TestRun, run_id)
+        except Exception:  # noqa: BLE001 - 没有应用上下文/库抖动时保持原样
+            try:
+                db.session.rollback()
+            except Exception:  # noqa: BLE001 - 没有应用上下文时 rollback 也会抛
+                pass
+            run = None
+        if run is not None and run.status:
+            if run.status == 'passed':
+                mapped = 'done'
+            elif run.status == 'failed':
+                mapped = 'failed'
+            elif run.status == 'stopped':
+                mapped = 'stopped'
+            elif run.status == 'error':
+                mapped = 'timeout' if '执行超时' in (run.error or '') else 'error'
+            else:
+                mapped = ''
+            if mapped:
+                error = run.error or state.get('error')
+                try:
+                    rundebug.finalize_state(dbg.dir, mapped, error,
+                                            mark_current_failed=mapped in ('timeout', 'error'))
+                except Exception:  # noqa: BLE001 - 补写失败也返回映射后的终态
+                    logger.warning('兜底补写调试终态失败', exc_info=True)
+                state = dbg.state()
+                if state.get('status') not in rundebug.TERMINAL_STATUSES:
+                    state.update({'status': mapped, 'error': error, 'browser': 'closed'})
+    return state
 
 
 def debug_control(run_id, action):
@@ -1115,6 +1256,17 @@ def stop(run_id):
     if handle is None:
         return False
     handle.stop()
+    if handle.debug is not None:
+        # 先给状态文件落 stopped，再等执行线程把库收完：前端 stopRun 会立刻 refresh，
+        # 只靠线程异步收尾的话那一轮还会读到「运行中」。failed 是终态，不会被覆盖。
+        try:
+            rundebug.finalize_state(handle.debug.dir, 'stopped')
+        except Exception:  # noqa: BLE001 - 写状态失败由线程收尾兜底
+            logger.warning('停止时补写调试状态失败', exc_info=True)
+        for _ in range(20):
+            if handle.finished:
+                break
+            time.sleep(0.05)
     return True
 
 
@@ -1144,9 +1296,73 @@ def reconcile_interrupted():
         # 不补 duration：进程早就不在了，按「现在 - 开始」算会显示成「跑了 26 分钟」，
         # 比留空更误导。界面看到 0 显示「—」，配合 error 文案已经说清是中断。
         handled += 1
+        # 调试状态文件也要收尾：不补的话调试页轮询 state.json 会永远显示「运行中」。
+        try:
+            base = Path(run.artifacts_dir) if run.artifacts_dir \
+                else Path(_artifacts_root()) / run.id
+            rundebug.finalize_state(base / 'debug', 'error', run.error,
+                                    mark_current_failed=True)
+        except Exception:  # noqa: BLE001 - 单份坏文件不该挡住其它记录的收尾
+            logger.warning('启动收尾调试状态失败：%s', run.id, exc_info=True)
     if handled:
         db.session.commit()
     return handled
+
+
+def _finalize_debug_state(run_id, handle):
+    """执行线程收尾时给 state.json 补终态。
+
+    listener 被杀/异常退出时不会写 done，前端轮询到已注销的 state.json 就会一直
+    显示「运行中」。这里按真实结局补 stopped / timeout / error / done。
+    listener 已经写了终态（done / failed）时 finalize_state 会原样保留。
+    """
+    dbg = handle.debug
+    if dbg is None:
+        return
+    try:
+        current = dbg.phase()
+    except Exception:  # noqa: BLE001 - 状态文件坏了也要往下补
+        current = ''
+    if current in rundebug.TERMINAL_STATUSES:
+        return
+    db_status = ''
+    db_error = ''
+    try:
+        run = db.session.get(TestRun, run_id)
+        if run is not None:
+            db_status = run.status or ''
+            db_error = run.error or ''
+    except Exception:  # noqa: BLE001 - 查不到库时按 handle 上的信号判断
+        try:
+            db.session.rollback()
+        except Exception:  # noqa: BLE001 - 没有应用上下文时 rollback 也会抛
+            pass
+    if handle.timed_out:
+        status, error, mark = 'timeout', _debug_timeout_message(), True
+    elif handle.debug_failed:
+        status = 'failed'
+        error = handle.debug_failed.get('error') or db_error or '调试执行失败'
+        mark = False
+    elif handle.stopped or db_status == 'stopped':
+        status, error, mark = 'stopped', None, False
+    elif db_status == 'passed':
+        status, error, mark = 'done', None, False
+    elif db_status == 'failed':
+        status, error, mark = 'failed', db_error or None, False
+    elif db_status == 'error':
+        if '执行超时' in (db_error or ''):
+            status, error, mark = 'timeout', db_error, True
+        else:
+            status = 'error'
+            error = db_error if db_error and '没有执行到任何用例' not in db_error \
+                else '调试进程意外退出，没有收到结束状态'
+            mark = True
+    else:
+        status, error, mark = 'error', '调试进程意外退出，没有收到结束状态', True
+    try:
+        rundebug.finalize_state(dbg.dir, status, error, mark_current_failed=mark)
+    except Exception:  # noqa: BLE001 - 收尾写状态失败不能拖垮线程清理
+        logger.warning('补写调试终态失败', exc_info=True)
 
 
 def _execute(app, run_id, handle, cases):
@@ -1186,6 +1402,10 @@ def _execute(app, run_id, handle, cases):
             run.finished_at = datetime.utcnow()
             db.session.commit()
         finally:
+            if handle.debug is not None:
+                # 先补 state.json 终态，再注销 registry：前端下一轮轮询从 state.json
+                # 重建时拿到的必须是 stopped / timeout / error，不能是 running。
+                _finalize_debug_state(run_id, handle)
             handle.finished = True
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(run_id, None)
@@ -1249,9 +1469,16 @@ def _persist(run, rows, started, handle, env=None):
         _keep_debug_failed(run, handle.debug_failed)
     elif handle.stopped:
         run.status = 'stopped'
+    elif handle.timed_out and not rows:
+        # 超时杀进程后 Robot 没写完 output.xml，不能报成「没有执行到任何用例」。
+        run.status = 'error'
+        run.error = _debug_timeout_message()
     elif not rows:
         run.status = 'error'
-        run.error = run.error or '没有执行到任何用例'
+        if handle.debug is not None:
+            run.error = run.error or '调试进程意外退出，没有收到结束状态'
+        else:
+            run.error = run.error or '没有执行到任何用例'
     elif run.failed:
         run.status = 'failed'
     else:
@@ -1479,16 +1706,37 @@ def _rf_dryrun(root, path):
 
     返回 (通过?, 错误摘要, 耗时秒)。用 `_rf_python` + `_env_for` 和真跑完全一致：
     换一个解释器去校验，校验过的和跑起来的不是同一个环境，等于没校验。
+
+    `.resource` 不能直接交给 robot——它会报 `Unsupported file format 'resource'`。
+    在它旁边放一个只引用它的临时 `.robot` 包装再 dryrun。引用必须写相对文件名：
+    Robot 会把反斜杠当转义符，Windows 绝对路径传进去会被吃掉分隔符。
+    包装里的用例永远 PASS，资源文件自身的解析错误只以 `[ ERROR ]` 打在输出里、
+    退出码仍是 0，所以资源文件要额外看输出里有没有 `[ ERROR ]`。
     """
     python = _rf_python(root)
     if not python:
         return True, '（项目没有可用的 Python，本次未校验）', 0.0
     out_dir = tempfile.mkdtemp(prefix='ac-dryrun-')
     started = time.time()
+    source = Path(str(path))
+    wrapper = None
     try:
+        target = source
+        if source.suffix.lower() == '.resource':
+            # source 是 save_source 建的校验副本（名字里已经带 PROBE_MARK），
+            # 包装再用它当 stem 会变成 `x.__acprobe__.__acprobe__.robot`；剥掉再拼。
+            base = source.stem
+            if PROBE_MARK in base:
+                base = base.split(PROBE_MARK)[0].rstrip('._') or 'check'
+            wrapper = source.with_name(base + PROBE_MARK + '.robot')
+            wrapper.write_text(
+                '*** Settings ***\nResource    %s\n\n*** Test Cases ***\n'
+                'AutoCase Syntax Check\n    Log    ok\n' % source.name,
+                encoding='utf-8')
+            target = wrapper
         result = subprocess.run(
             [python, '-m', 'robot', '--dryrun', '--outputdir', out_dir,
-             '--output', 'output.xml', '--log', 'NONE', '--report', 'NONE', str(path)],
+             '--output', 'output.xml', '--log', 'NONE', '--report', 'NONE', str(target)],
             capture_output=True, text=True, encoding='utf-8', errors='replace',
             cwd=str(root), env=_env_for(root), timeout=120)
     except subprocess.TimeoutExpired:
@@ -1497,14 +1745,21 @@ def _rf_dryrun(root, path):
         return True, '（校验没能启动：%s，已跳过）' % exc, time.time() - started
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
+        if wrapper is not None:
+            try:
+                wrapper.unlink()
+            except OSError:
+                pass
     elapsed = time.time() - started
-    if result.returncode == 0:
-        return True, '', elapsed
     combined = (result.stdout or '') + (result.stderr or '')
     # 落到 PATH 上的 python 未必装了 robot（Playwright 项目就是这样）。那不是脚本写错了，
     # 真报「校验没通过」会把人挡在门外，所以只提示、不拦。
     if 'No module named' in combined and 'robot' in combined:
         return True, '（这个环境里没有 robot，本次未校验）', elapsed
+    if result.returncode == 0:
+        if wrapper is not None and '[ ERROR ]' in combined:
+            return False, _dryrun_message(result.stdout or '', result.stderr or ''), elapsed
+        return True, '', elapsed
     return False, _dryrun_message(result.stdout or '', result.stderr or ''), elapsed
 
 
@@ -1650,8 +1905,15 @@ def save_source(workspace, rel, text, expect_mtime=None, validate=True):
             probe.write_bytes(data)
         except OSError as exc:
             raise RunnerError('没能在脚本目录里建校验副本：%s' % exc)
-        if validate and suffix == '.robot':
+        if validate and suffix in ('.robot', '.resource'):
             ok, message, elapsed = _rf_dryrun(root, probe)
+            # 报错原文里出现的是临时校验副本 / 包装的名字（`x.__acprobe__.resource`、
+            # `x__acprobe__.robot`），换回真实文件名，用户才知道报的是哪个文件。
+            message = str(message or '')
+            for alias in (probe.name, '%s%s.robot' % (target.stem, PROBE_MARK),
+                          '%s%s%s' % (target.stem, PROBE_MARK, target.suffix)):
+                if alias != target.name:
+                    message = message.replace(alias, target.name)
             checked = {'ok': ok, 'ms': int(elapsed * 1000), 'note': message}
             if not ok:
                 raise RunnerError('语法校验没通过，文件没有改动：%s' % message)

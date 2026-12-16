@@ -117,6 +117,16 @@
       </div>
     </div>
 
+    <!-- 超时 / 异常退出：没有浏览器现场可保，只说明原因；工具栏自动关闭前主窗口能看。 -->
+    <div v-if="state.status === 'timeout' || state.status === 'error'" class="rd-fail">
+      <span class="rd-fail-dot"></span>
+      <div class="rd-fail-body">
+        <div class="rd-fail-title">{{ statusText }}</div>
+        <div class="rd-fail-text">{{ state.error || '调试执行没有正常结束' }}</div>
+        <div class="rd-fail-hint">进程已收尾、浏览器已关闭；可以重新开始，或到「执行记录」查看本次结果。</div>
+      </div>
+    </div>
+
     <!-- AI 分析结果：只回答「为什么挂、怎么改」，不写脚本（模型看不见 DOM，补丁不可信）。 -->
     <section v-if="state.status === 'failed' && analysis && analysisOpen" class="rd-ai">
       <header class="rd-ai-head">
@@ -124,7 +134,8 @@
         <span v-if="analysis.status === 'running'" class="rd-ai-state">分析中…</span>
         <span v-else-if="analysis.status === 'failed'" class="rd-ai-state bad">失败</span>
         <template v-else>
-          <span v-if="analysis.category" class="rd-ai-tag">{{ analysis.category }}</span>
+          <span v-if="diagnosisTag" class="rd-ai-tag" :class="diagnosisTagClass">{{ diagnosisTag }}</span>
+          <span v-else-if="analysis.category" class="rd-ai-tag">{{ analysis.category }}</span>
           <span v-if="analysis.confidence" class="rd-ai-tag muted">置信度 {{ confidenceText }}</span>
         </template>
         <span class="rd-ai-meta">
@@ -140,7 +151,7 @@
       </header>
 
       <div v-if="analysis.status === 'running'" class="rd-ai-pending">
-        把这一行的现场（错误、脚本原文、失败截图）交给模型，通常 20~60 秒。分析不写脚本，只给结论。
+        把这一行的现场（错误、脚本原文、失败截图、定位探测）交给模型，通常 20~60 秒。分析不写脚本，只给结论。
       </div>
       <div v-else-if="analysis.status === 'failed'" class="rd-ai-pending bad">
         {{ analysis.error || '分析失败，稍后再试一次' }}
@@ -164,6 +175,10 @@
             <code v-if="loc.text" class="rd-ai-src">{{ loc.text }}</code>
           </span>
         </div>
+        <p v-if="probeFacts" class="rd-ai-line">
+          <span class="rd-ai-k">定位</span>
+          <span class="rd-ai-probe">{{ probeFacts }}</span>
+        </p>
         <p class="rd-ai-line">
           <span class="rd-ai-k">原因</span>
           <span class="rd-ai-reason">{{ causeText || '（模型没有给出结论）' }}</span>
@@ -256,20 +271,24 @@
 
       <section class="rd-code">
         <div class="rd-code-head">
-          <span class="rd-code-file" :title="state.file">{{ state.file || '—' }}</span>
+          <span class="rd-code-file" :title="editing ? editFile : state.file">
+            {{ (editing ? editFile : state.file) || '—' }}
+          </span>
           <div class="rd-code-meta">
             <span v-if="editing" class="rd-code-dirty"
-                  title="Ctrl+S 保存并重新开始 · Esc 取消 · Tab 缩进 2 空格｜改的是磁盘上的脚本文件，下次重新生成会覆盖">
-              {{ dirty ? '已修改 · 保存会先校验语法再重新开始' : '未修改' }}
+                  title="Ctrl+S 保存并校验语法 · Esc 取消 · Tab 缩进 2 空格｜改的是磁盘上的脚本文件，下次重新生成会覆盖">
+              {{ dirty ? '已修改 · 保存会先校验语法' : '未修改' }}
             </span>
             <span v-else-if="currentStep" class="rd-code-pos">
               第 {{ currentStep.lineno }} 行 · 第 {{ currentStep.no }} 步
             </span>
             <div class="rd-code-acts">
               <template v-if="editing">
+                <button type="button" class="rd-mini" v-if="editTarget" :disabled="saving"
+                        title="返回编辑用例文件" @click="startEdit()">回到用例文件</button>
                 <button type="button" class="rd-mini primary" :disabled="saving"
-                        title="保存并重新开始（Ctrl+S）" @click="saveAndRun">
-                  {{ saving ? '校验中…' : '保存并重新开始' }}
+                        title="保存并校验语法（Ctrl+S）" @click="saveAndRun">
+                  {{ saving ? '校验中…' : '保存' }}
                 </button>
                 <button type="button" class="rd-mini" :disabled="saving" @click="cancelEdit">
                   取消
@@ -279,7 +298,7 @@
                 <button type="button" class="rd-mini" :disabled="!canEdit" :title="editHint"
                         @click="startEdit()">编辑</button>
                 <button v-if="backups.length" type="button" class="rd-mini" :disabled="!canEdit"
-                        title="把上一次保存前的版本放回去，然后重新开始" @click="restorePrev">
+                        title="把上一次保存前的版本放回去" @click="restorePrev()">
                   恢复上一版
                 </button>
               </template>
@@ -312,7 +331,7 @@
                     @keydown.meta.s.prevent="saveAndRun"
                     @keydown.esc.prevent="cancelEdit"></textarea>
         </div>
-        <div v-else ref="codeEl" class="rd-code-body">
+        <div v-else ref="codeEl" class="rd-code-body" @scroll.passive="onUserScroll">
           <div v-for="line in codeViewLines" :key="line.no"
                :class="['rd-line', lineClass(line)]" :data-line="line.no">
             <!-- 行号列兼作断点槽：只对「能执行的行」可点，悬停/已断点显红点；
@@ -334,7 +353,7 @@
              跳过去再跳回来会让人丢掉「现在在流程的哪一步」。
              人工写的用例正文常在 Resource 里，所以这里要按 frame.file 单独加载：
              拿用例文件去切资源文件的行号，会切出一段完全无关的代码。 -->
-        <section v-if="kwOpen" class="rd-kw">
+        <section v-if="kwOpen && !editing" class="rd-kw" :style="kwStyle">
           <div class="rd-kw-head">
             <span class="rd-kw-badge">关键字内</span>
             <template v-if="frame">
@@ -343,8 +362,20 @@
               <span class="rd-kw-pos">{{ frame.lineno ? `第 ${frame.lineno} 行` : '行号未定位' }}</span>
             </template>
             <span v-else class="rd-kw-path">这一步没有可展示的正文</span>
+            <div class="rd-kw-acts">
+              <button v-if="frame && frame.file && frame.file !== state.file" type="button"
+                      class="rd-mini" :disabled="!canEditKeyword" :title="kwEditHint"
+                      @click="startEdit(frame.file)">编辑此关键字</button>
+              <button v-if="kwBackups.length" type="button" class="rd-mini"
+                      :disabled="!canEditKeyword"
+                      title="把上一次保存前的版本放回去" @click="restorePrev(frame.file)">
+                恢复上一版
+              </button>
+              <button type="button" class="rd-mini" :title="kwExpanded ? '还原关键字面板高度' : '展开关键字面板'"
+                      @click="kwExpanded = !kwExpanded">{{ kwExpanded ? '还原' : '展开' }}</button>
+            </div>
           </div>
-          <div ref="kwEl" class="rd-kw-body">
+          <div ref="kwEl" class="rd-kw-body" @scroll.passive="onUserScroll">
             <!-- 停住时即使没有 frame 也不能整块收起来：这块一消失，用户就不知道
                  自己停在哪了。宁可留一行说明，也不要让版面跳动。 -->
             <div v-if="!frame" class="rd-kw-tip">{{ kwEmptyText }}</div>
@@ -367,7 +398,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api'
 import { dockUrl, openDockWindow } from '../utils/debugDock'
 
@@ -406,30 +437,56 @@ const codeEl = ref(null)
 const kwEl = ref(null)
 
 // ---------- 就地改代码 ----------
-// 编辑的永远是当前这一份用例文件，不换文件：调试页的诉求是「这一行写错了」，
-// 关键字定义通常也在同一份脚本里。改别的文件请去编辑器。
+// 两处可改：上半栏的用例文件（state.file），以及下半栏关键字正文所在的资源文件
+// （frame.file，通常是页面对象层的 .resource）。editTarget 记「这次编辑改的是谁」，
+// 为 null 表示当前在看用例文件；编辑关键字文件时它不是 null。
 const editing = ref(false)
 const draft = ref('')
 const saving = ref(false)
 const editEl = ref(null)
 const editLnEl = ref(null)
 // 最近一次 source_of 的返回：mtime 用于乐观锁，backups 决定「恢复上一版」要不要出现。
+// 用例文件与资源文件各存一份，切换编辑对象时不会串。
 const source = ref({})
+const frameSource = ref({})
+// 正在编辑的文件：'' 表示用例文件，否则是资源文件的相对路径。
+const editTarget = ref('')
+// 进编辑时的那份原文（去 CRLF 后）：dirty 拿它比对，切换对象也不会误判。
+const editOrig = ref('')
 
-const backups = computed(() => source.value?.backups || [])
+const editFile = computed(() => editTarget.value || state.value.file)
+const editSource = computed(() => (editTarget.value ? frameSource.value : source.value))
+const backups = computed(() => editSource.value?.backups || [])
+// 关键字面板自己的备份列表（来自 frameCode 缓存），用于「恢复上一版」按钮。
+const kwBackups = computed(() => {
+  const file = frame.value?.file || ''
+  if (!file || file === state.value.file) return []
+  return frameCode.value[file]?.backups || []
+})
 // 执行中不给改：suite 早解析进内存了，改了不影响这一轮，只会让人以为生效了。
 const canEdit = computed(() => ['failed', 'paused', 'breakpoint', 'done', 'stopped']
   .includes(state.value.status))
+const canEditKeyword = computed(() => canEdit.value && !!frame.value && !!frame.value.file
+  && frame.value.file !== state.value.file)
 const editHint = computed(() => (canEdit.value
   ? '改完保存，先用项目自己的解释器校验语法，再重新开始'
   : '执行中不能改，先暂停或停止'))
+const kwEditHint = computed(() => (canEdit.value
+  ? '编辑当前关键字所在的资源文件；保存前先校验语法'
+  : '执行中不能改，先暂停或停止'))
+// 关键字面板「展开/还原」：默认和上半栏大致平分高度，展开后给到 78%（约 3/4 屏）。
+// 用百分比而不是固定像素：拼接栏和全屏窗口高度差很大，百分比在两边都成立。
+const kwExpanded = ref(false)
+const kwStyle = computed(() => (kwExpanded.value
+  ? { height: '78%' }
+  : { height: '50%' }))
 const editLineCount = computed(() => draft.value.split('\n').length)
 // 校验没通过时留在代码区：toast 三秒就没了，用户回头想「刚才是哪行」就没了依据。
 // line 是能定位到的那一行（关键字不存在时按关键字名反查），定位不到就是 0。
 const saveFail = ref(null)
 watch(draft, () => { if (saveFail.value) saveFail.value = null })
-const dirty = computed(() => editing.value
-  && draft.value !== codeLines.value.map(line => line.text).join('\n'))// 断点：步骤号集合。前端是唯一真相，每次增删都把完整列表推给后端，
+const dirty = computed(() => editing.value && draft.value !== editOrig.value)
+// 断点：步骤号集合。前端是唯一真相，每次增删都把完整列表推给后端，
 // 不做增量——连点两下时增量容易丢事件，而断点是用户能直接看见的东西。
 const breaks = ref(new Set())
 const breakCount = computed(() => breaks.value.size)
@@ -455,6 +512,8 @@ const railMode = computed(() => isDockWindow.value && dockCollapsed.value)
 // 只有主动开过拼接才守护；否则每次打开调试页都去动别人的窗口，很讨厌。
 let dockArmed = false
 let dockTick = 0
+// 见过活跃态才启用结束自动关闭：直接打开一条早就跑完的记录不该把窗口关掉。
+let dockAutoCloseArmed = false
 
 function dockPayload() {
   return { run: runId.value, workspace: workspace.value, caseId: route.query.case }
@@ -629,6 +688,7 @@ async function reattachDock(oldId, newId) {
 function closeDock() {
   const id = runId.value
   dockArmed = false
+  dockAutoCloseArmed = false
   api.closeDockPanel(id).catch(() => {})
   api.undockDebug(id).catch(() => {})
   // --app 窗口不是 window.open 开的，close 可能被拒；上面那条终止进程才是主路径，
@@ -636,7 +696,31 @@ function closeDock() {
   window.close()
 }
 
-const finished = computed(() => ['done', 'stopped'].includes(state.value.status))
+// 跑到终态后调试栏窗口没有留下来的意义：被测浏览器已经关闭，屏上光剩右栏很怪。
+// 自动关掉的范围：正常跑完 / 手动停止 / 超时 / 进程异常退出；失败(failed)和暂停/断点
+// 都保留窗口——那几种情况下用户还要看现场、点继续或 AI 分析。
+const AUTO_CLOSE_STATUSES = ['done', 'stopped', 'timeout', 'error']
+
+function maybeCloseFinishedDock() {
+  const status = state.value.status
+  const dockOn = isDockWindow.value || dockArmed || !!dockWin.value
+  if (!dockOn) return
+  if (!AUTO_CLOSE_STATUSES.includes(status)) {
+    // paused / breakpoint / failed / running / starting 都算还在用，标记为“结束要关”。
+    dockAutoCloseArmed = true
+    return
+  }
+  if (!dockAutoCloseArmed) return
+  dockAutoCloseArmed = false
+  dockArmed = false
+  const id = runId.value
+  api.closeDockPanel(id).catch(() => {})
+  api.undockDebug(id).catch(() => {})
+  if (dockWin.value && !dockWin.value.closed) dockWin.value.close()
+  dockWin.value = null
+}
+
+const finished = computed(() => AUTO_CLOSE_STATUSES.includes(state.value.status))
 const canPlay = computed(() => ['running', 'paused', 'failed', 'breakpoint'].includes(state.value.status))
 const canStep = computed(() => ['paused', 'failed', 'breakpoint'].includes(state.value.status))
 const canStop = computed(() => !finished.value && state.value.status !== 'starting')
@@ -676,6 +760,36 @@ const locCall = computed(() => {
   if (!item || item.in_case || !item.case_line) return ''
   return `用例第 ${item.case_line} 行调用`
 })
+// 失败瞬间探测（listener 写 probe.json，后端随 /debug/<id> 轮询带回）：
+// 压成一行说明原定位在失败那一刻命中几个、是否可见/被遮挡。
+const probe = computed(() => state.value.probe || analysis.value?.probe || null)
+const probeFacts = computed(() => {
+  const item = probe.value
+  if (!item) return ''
+  if (!item.ok) return item.error ? `探测不可用：${item.error}` : ''
+  const count = item.count
+  let text = count === 0 ? '原定位命中 0 个' : `原定位命中 ${count} 个`
+  if (count === 1) {
+    const match = (item.matches || [])[0] || {}
+    if (match.visible === false) {
+      text += ' · 不可见'
+    } else {
+      text += ' · 可见'
+      if (match.covered === true) {
+        text += match.covered_by ? ` · 被 ${match.covered_by} 遮挡` : ' · 被遮挡'
+      } else if (match.enabled === false) {
+        text += ' · 不可用'
+      }
+    }
+  } else if (count > 1) {
+    text += ' · 不唯一'
+  }
+  return text
+})
+// 固定枚举的诊断标签（后端按探测事实 + AI 分类映射），颜色按 tag_kind 分大类。
+const diagnosisTag = computed(() => (analysis.value?.tag || '').trim())
+const diagnosisKind = computed(() => (analysis.value?.tag_kind || '').trim())
+const diagnosisTagClass = computed(() => (diagnosisKind.value ? `is-${diagnosisKind.value}` : ''))
 // 后端在跑分析时按钮也要转：POST 立刻返回（202），只靠 analyzing 会一秒就停，
 // 看起来像点了个寂寞。
 const analysisRunning = computed(() => analysis.value?.status === 'running')
@@ -730,7 +844,7 @@ const doneCount = computed(() => (state.value.steps || [])
 
 const STATUS_TEXT = {
   starting: '准备中', running: '运行中', paused: '已暂停', breakpoint: '断点',
-  failed: '失败', done: '已完成', stopped: '已停止',
+  failed: '失败', done: '已完成', stopped: '已停止', timeout: '执行超时', error: '执行异常',
 }
 // 前置/后置不占步骤号（它不在用例正文里），失败时 current 还是 0。
 // 不换成这套名字，界面会显示「第 0 步失败」——比没有信息更让人困惑。
@@ -902,7 +1016,9 @@ async function loadFrameCode(file) {
     const { data } = await api.getTestSource(workspace.value, file)
     mark({
       loading: false,
-      lines: String(data.content || '').split('\n').map((text, i) => ({ no: i + 1, text })),
+      lines: toDisplayLines(data.content || ''),
+      mtime: data.mtime,
+      backups: data.backups || [],
     })
   } catch (error) {
     mark({ loading: false, lines: [], error: (error?.response?.data?.error) || `读不到 ${file}` })
@@ -988,6 +1104,7 @@ async function refresh() {
   try {
     const { data } = await api.getDebugRun(runId.value)
     apply(data)
+    maybeCloseFinishedDock()
     guardDock()
     syncDockTitle()
     return data
@@ -1020,12 +1137,14 @@ async function loadCode() {
     const { data } = await api.getTestSource(workspace.value, state.value.file)
     // mtime 是这一版内容的「身份证」：保存时带回去，中间被重新生成过就冲突。
     source.value = data || {}
+    frameSource.value = {}
     codeLines.value = String(data.content || '').split('\n').map((text, i) => ({
       no: i + 1, text,
     }))
     codeError.value = ''
   } catch (error) {
     source.value = {}
+    frameSource.value = {}
     codeLines.value = []
     codeError.value = (error?.response?.data?.error) || '源码读不出来，右侧只显示步骤列表'
   }
@@ -1033,39 +1152,74 @@ async function loadCode() {
 
 // ---------- 就地改代码 ----------
 
-function startEdit() {
+// 把一段文本的行号列成展示用的 { no, text }。编辑草稿和草稿比对共用一份来源。
+function toDisplayLines(text) {
+  return String(text || '').split('\n').map((line, i) => ({ no: i + 1, text: line }))
+}
+
+// 开始编辑：target 为空编辑用例文件；传资源文件路径则编辑关键字所在的 .resource。
+async function startEdit(target = '') {
   if (!canEdit.value) {
     ElMessage.warning(editHint.value)
     return
   }
-  // 进编辑前先记住只读态滚到哪了。原地编辑的意思就是「页面不变」：
-  // 滚动位置得原样带过去，否则一进编辑就回到第一行，看代码的人会当场丢上下文。
+  const file = target || state.value.file
+  // 正在改一份文件时点另一个编辑入口（如「回到用例文件」）：未保存就确认放弃。
+  if (editing.value && dirty.value) {
+    const name = editTarget.value ? baseName(editTarget.value) : baseName(state.value.file) || '当前文件'
+    if (!window.confirm(`放弃对 ${name} 的修改？`)) return
+  }
+  if (!file) {
+    ElMessage.error('这次调试记录里没有用例文件路径，退出后重新发起调试执行再改代码')
+    return
+  }
+  // 编辑资源文件：先拉完整源码 + mtime + backups（只读态进的时候没带这些）。
+  // 只拉一次，之后编辑期间不再挂新内容：getTestSource 会把开头空行去掉（服务端
+  // content 是 `\n`.join(lines)），拿改过的 content 当 draft 会把首行空白吞掉。
+  if (target) {
+    try {
+      const { data } = await api.getTestSource(workspace.value, target)
+      frameSource.value = data || {}
+    } catch (error) {
+      ElMessage.error(errorText(error))
+      return
+    }
+    // 正文不在这次请求里覆盖展示缓存（展示用去缩进的切片，编辑用原文）。
+  }
   const keepScroll = codeEl.value ? codeEl.value.scrollTop : 0
-  draft.value = codeLines.value.map(line => line.text).join('\n')
+  const original = target
+    ? String(frameSource.value?.content || '')
+    : codeLines.value.map(line => line.text).join('\n')
+  // 编辑资源文件时，滚动位置要落到当前关键字那一行，不是文件第一行。
+  const scrollTop = keepScroll
+  editTarget.value = target || ''
+  draft.value = original
+  editOrig.value = original
   saveFail.value = null
   editing.value = true
   nextTick(() => {
     const el = editEl.value
     if (!el) return
     el.focus()
-    const lines = draft.value.split('\n')
+    const rows = draft.value.split('\n')
     // 行高在 CSS 里固定成 20px，和只读态逐行等距，所以这里可以直接按像素换算。
     const lineHeight = parseFloat(getComputedStyle(el).lineHeight) || 20
-    // 光标落在「视口顶上那一行」，而不是第 1 行，也不是失败那一行——
+    // 光标落在：编辑资源文件时是当前关键字所在行，编辑用例文件时是视口顶上那一行。
     // 用户看到的画面和光标位置必须对得上。
-    const target = Math.min(lines.length,
-      Math.max(1, Math.floor(keepScroll / lineHeight) + 1))
-    const head = lines.slice(0, target - 1)
+    let targetLine = Math.min(rows.length,
+      Math.max(1, Math.floor(scrollTop / lineHeight) + 1))
+    if (target && frame.value?.lineno) targetLine = Math.min(rows.length, frame.value.lineno)
+    const head = rows.slice(0, targetLine - 1)
       .reduce((sum, text) => sum + text.length + 1, 0)
-    el.setSelectionRange(head, head + (lines[target - 1] || '').length)
+    el.setSelectionRange(head, head + (rows[targetLine - 1] || '').length)
     const applyScroll = () => {
-      el.scrollTop = keepScroll
+      el.scrollTop = Math.max(0, (targetLine - 4) * lineHeight)
       syncEditScroll()
     }
     applyScroll()
     // 刚挂载的那一帧内容还没排版，scrollTop 会被钳成 0；下一帧再校一次。
     requestAnimationFrame(() => {
-      if (Math.abs(el.scrollTop - keepScroll) > 2) applyScroll()
+      if (Math.abs(el.scrollTop - Math.max(0, (targetLine - 4) * lineHeight)) > 2) applyScroll()
     })
   })
 }
@@ -1102,10 +1256,18 @@ function setDraftAndSelection(text, start, end) {
 
 function cancelEdit() {
   if (saving.value) return
-  if (dirty.value && !window.confirm('放弃这次的修改？')) return
+  const current = editTarget.value
+  const msg = current
+    ? `放弃对 ${baseName(current)} 的修改？`
+    : '放弃这次的修改？'
+  if (dirty.value && !window.confirm(msg)) return
   editing.value = false
+  editTarget.value = ''
   draft.value = ''
+  editOrig.value = ''
   saveFail.value = null
+  // 放弃资源文件的编辑：下次再进要重新拉 mtime/backups，不沿用旧快照。
+  if (current) frameSource.value = {}
 }
 
 function syncEditScroll() {
@@ -1116,29 +1278,43 @@ async function saveAndRun() {
   if (saving.value) return
   if (!dirty.value) {
     editing.value = false
+    editTarget.value = ''
     return
   }
   // 没有文件路径就没有「保存」这回事，先去后端拿不到的答案也没意义。
-  if (!state.value.file) {
+  const file = editFile.value
+  const target = editTarget.value
+  if (!file) {
     ElMessage.error('这次调试记录里没有用例文件路径，退出后重新发起调试执行再改代码')
     return
   }
   saving.value = true
+  let saved = false
+  let ms = 0
   try {
     const { data } = await api.saveTestSource({
       workspace: workspace.value,
-      path: state.value.file,
+      path: file,
       content: draft.value,
-      mtime: source.value?.mtime,
+      mtime: editSource.value?.mtime,
       runId: runId.value,
     })
-    const ms = data.checked?.ms || 0
+    saved = true
+    ms = data.checked?.ms || 0
     ElMessage.success(ms
-      ? `语法校验通过（${(ms / 1000).toFixed(1)}s），正在重新开始`
-      : '已保存，正在重新开始')
-    // 内容变了，步骤号和行号的对应关系也变了，旧断点没有意义。
-    // 编辑态由 restart 收尾：起不来时它会把这个状态还回来，草稿还在。
-    await restart({ keepBreaks: false })
+      ? `语法校验通过（${(ms / 1000).toFixed(1)}s），已保存`
+      : '已保存')
+    // 保存后磁盘内容已经变了：刷新只读态缓存，免得之后「编辑」「恢复上一版」
+    // 还拿着旧的 mtime 和旧正文。
+    editing.value = false
+    editTarget.value = ''
+    if (target) {
+      frameSource.value = {}
+      frameCode.value = {}
+      loadFrameCode(target)
+    } else {
+      await loadCode()
+    }
   } catch (error) {
     // 校验没过时后端根本没写盘，停在编辑态，光标和内容都还在。
     const message = errorText(error)
@@ -1150,6 +1326,26 @@ async function saveAndRun() {
   } finally {
     saving.value = false
   }
+  if (!saved) return
+  // 内容变了，步骤号和行号的对应关系也变了，旧断点没有意义。
+  // 是否立刻重新开始由用户决定；选「稍后手动开始」就停在当前界面。
+  let restartNow = false
+  try {
+    await ElMessageBox.confirm(
+      '脚本已保存并校验通过。现在重新开始调试以应用修改吗？',
+      '保存成功',
+      {
+        type: 'success',
+        confirmButtonText: '立即重新开始',
+        cancelButtonText: '稍后手动开始',
+        distinguishCancelAndClose: true,
+      }
+    )
+    restartNow = true
+  } catch {
+    restartNow = false
+  }
+  if (restartNow) await restart({ keepBreaks: false })
 }
 
 function lineOfKeyword(name) {
@@ -1173,13 +1369,38 @@ function scrollToLine(line) {
   })
 }
 
-async function restorePrev() {
+async function restorePrev(target = '') {
+  const file = target || editFile.value
+  if (!file) return
   try {
     const { data } = await api.restoreTestSource({
-      workspace: workspace.value, path: state.value.file, runId: runId.value,
+      workspace: workspace.value, path: file, runId: runId.value,
     })
-    ElMessage.success(`已恢复 ${data.restored}，正在重新开始`)
-    await restart({ keepBreaks: false })
+    ElMessage.success(`已恢复 ${data.restored}`)
+    // 资源文件恢复后重新加载并刷新编辑缓存。
+    if (target || editTarget.value) {
+      frameCode.value = {}
+      loadFrameCode(target || editTarget.value)
+    } else {
+      await loadCode()
+    }
+    let restartNow = false
+    try {
+      await ElMessageBox.confirm(
+        '已恢复到上一版。现在重新开始调试以应用修改吗？',
+        '恢复成功',
+        {
+          type: 'success',
+          confirmButtonText: '立即重新开始',
+          cancelButtonText: '稍后手动开始',
+          distinguishCancelAndClose: true,
+        }
+      )
+      restartNow = true
+    } catch {
+      restartNow = false
+    }
+    if (restartNow) await restart({ keepBreaks: false })
   } catch (error) {
     ElMessage.error(errorText(error))
   }
@@ -1304,12 +1525,45 @@ function leave() {
 
 // ---------- 滚动跟随 ----------
 
+// 目标行已经在容器可视区里就不动，只有真的看不见才滚。
+// 否则每 300ms 轮询更新一次都会把用户手动滚到的位置强行拉回来。
+function lineInView(box, line) {
+  if (!box || !line) return true
+  const b = box.getBoundingClientRect()
+  const r = line.getBoundingClientRect()
+  // 给上下各留一点余量：贴着边缘算「看不见」，好让它滚到中间。
+  const pad = 4
+  return r.top >= b.top + pad && r.bottom <= b.bottom - pad
+}
+
+// 用户手动滚动后短暂暂停自动跟随：自动跟随只在「当前行变化」时触发，
+// 但 300ms 轮询和状态刷新也可能把当前行重新渲染，滚完立刻被拉回会让手动滚动像卡住。
+// 程序自己滚产生的 scroll 事件不算用户滚动（否则每次跟随完 1.5 秒内都不会再跟）。
+let lastUserScrollAt = 0
+let autoScrollUntil = 0
+const USER_SCROLL_PAUSE = 1500
+function onUserScroll() {
+  if (Date.now() < autoScrollUntil) return
+  lastUserScrollAt = Date.now()
+}
+function userScrolling() {
+  return Date.now() - lastUserScrollAt < USER_SCROLL_PAUSE
+}
+function smoothScroll(line, box) {
+  autoScrollUntil = Date.now() + 800
+  line.scrollIntoView({ block: 'center', behavior: 'smooth' })
+}
+
 function scrollToCurrent() {
   const step = currentStep.value
   if (!step || !step.lineno) return
+  if (userScrolling()) return
   nextTick(() => {
-    const line = codeEl.value?.querySelector(`[data-line="${step.lineno}"]`)
-    if (line && line.scrollIntoView) line.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    const box = codeEl.value
+    const line = box?.querySelector(`[data-line="${step.lineno}"]`)
+    if (line && box && !lineInView(box, line) && line.scrollIntoView) {
+      smoothScroll(line, box)
+    }
     const item = listEl.value?.querySelector(`[data-no="${step.no}"]`)
     if (item && item.scrollIntoView) item.scrollIntoView({ block: 'nearest' })
   })
@@ -1318,9 +1572,13 @@ function scrollToCurrent() {
 function scrollToFrame() {
   const info = frame.value
   if (!info || !info.lineno) return
+  if (userScrolling()) return
   nextTick(() => {
-    const line = kwEl.value?.querySelector(`[data-kw-line="${info.lineno}"]`)
-    if (line && line.scrollIntoView) line.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    const box = kwEl.value
+    const line = box?.querySelector(`[data-kw-line="${info.lineno}"]`)
+    if (line && box && !lineInView(box, line) && line.scrollIntoView) {
+      smoothScroll(line, box)
+    }
   })
 }
 
@@ -1410,6 +1668,8 @@ onBeforeUnmount(() => {
 .rd-badge.running { background: var(--accent-soft); color: var(--accent-ink); }
 .rd-badge.paused { background: #fdf3e3; color: #8a5a12; }
 .rd-badge.failed { background: var(--danger-soft); color: var(--danger); }
+.rd-badge.timeout,
+.rd-badge.error { background: var(--danger-soft); color: var(--danger); }
 .rd-badge.done { background: #eaf5ee; color: var(--ok); }
 .rd-badge.warn { background: #fdf3e3; color: #8a5a12; }
 .rd-badge.brk { background: var(--danger-soft); color: var(--danger); }
@@ -1521,6 +1781,16 @@ onBeforeUnmount(() => {
   background: var(--danger-soft); color: var(--danger);
 }
 .rd-ai-tag.muted { background: transparent; color: var(--muted); border: 1px solid var(--line-soft); }
+/* 诊断标签按大类着色：定位/脚本用红，元素/断言/前置/数据用橙，等待/环境用蓝，其它用灰。 */
+.rd-ai-tag.is-locator { background: var(--danger-soft); color: var(--danger); }
+.rd-ai-tag.is-script { background: var(--danger-soft); color: var(--danger); }
+.rd-ai-tag.is-element { background: var(--warn-soft); color: var(--warn); }
+.rd-ai-tag.is-assert { background: var(--warn-soft); color: var(--warn); }
+.rd-ai-tag.is-setup { background: var(--warn-soft); color: var(--warn); }
+.rd-ai-tag.is-data { background: var(--warn-soft); color: var(--warn); }
+.rd-ai-tag.is-timing { background: var(--accent-soft); color: var(--accent-ink); }
+.rd-ai-tag.is-env { background: var(--accent-soft); color: var(--accent-ink); }
+.rd-ai-tag.is-other { background: var(--bg-sunken); color: var(--muted); }
 .rd-ai-meta {
   margin-left: auto; font-size: 11.5px; color: var(--muted);
   font-family: var(--mono, ui-monospace, monospace);
@@ -1544,6 +1814,7 @@ onBeforeUnmount(() => {
 .rd-ai-mean { font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
 /* 原因是这一段的主体：正常字重、行高放宽。一百多字加粗会压成一坨。 */
 .rd-ai-reason { font-size: 13px; color: var(--ink); line-height: 1.8; }
+.rd-ai-probe { font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
 .rd-ai-loc { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .rd-ai-file { font-size: 12.5px; line-height: 1.6; color: var(--ink-2); word-break: break-all; }
 .rd-ai-dir { color: var(--muted); }
@@ -1850,7 +2121,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 96px;
-  max-height: 46%;
+  height: 50%;
   border-top: 1px solid var(--line-soft);
   background: var(--bg-card);
 }
@@ -1901,6 +2172,19 @@ onBeforeUnmount(() => {
 .rd-kw-tip { padding: 10px 14px; font-size: 11.5px; color: var(--faint); }
 .rd-kw-tip.is-err { color: var(--warn); }
 .rd-kw-pos { flex: none; font-variant-numeric: tabular-nums; }
+.rd-kw-acts { margin-left: auto; flex: none; display: flex; align-items: center; gap: 6px; }
+.rd-edit-target {
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  font-size: 10.5px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
 .rd-kw-body { flex: 1; overflow: auto; padding: 4px 0 8px; background: var(--bg-page); }
 /* 关键字体里的「当前行」比顶层那行更亮一档：它是唯一的执行位置，
    而上面那行只是「调用了这个关键字」，两者要能一眼分开。 */
@@ -2022,6 +2306,8 @@ onBeforeUnmount(() => {
 .rd-rail-dot.paused,
 .rd-rail-dot.breakpoint { background: var(--warn); }
 .rd-rail-dot.failed { background: var(--danger); }
+.rd-rail-dot.timeout,
+.rd-rail-dot.error { background: var(--danger); }
 .rd-rail-dot.done { background: var(--ok); }
 .rd-rail-dot.stopped { background: var(--muted); }
 

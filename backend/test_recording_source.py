@@ -313,8 +313,9 @@ class SaveSourceTest(SourceWriteBase):
             runner._rf_dryrun = original
         self.assertEqual(called, [])
 
-    def test_resource_is_not_dryrun(self):
-        """robot 不能单独解析 .resource（没有用例），对它跑校验只会误报。"""
+    def test_resource_is_dryrun_via_probe(self):
+        """`.resource` 不能直接交给 robot（会报 Unsupported file format），
+        但保存前同样要校验：`_rf_dryrun` 会用临时包装 .robot 去解析它。"""
         self.write('用例/公共.resource', '*** Keywords ***\n打开\n    Log    a\n')
         called = []
         original = runner._rf_dryrun
@@ -323,7 +324,38 @@ class SaveSourceTest(SourceWriteBase):
             self.save('用例/公共.resource', '*** Keywords ***\n打开\n    Log    b\n')
         finally:
             runner._rf_dryrun = original
-        self.assertEqual(called, [])
+        self.assertEqual(len(called), 1)
+        self.assertTrue(str(called[0]).endswith('.resource'))
+
+    def test_resource_validation_failure_keeps_file(self):
+        """资源文件校验不通过时也不落盘、不留临时副本。"""
+        path = self.write('用例/公共.resource', '*** Keywords ***\n打开\n    Log    a\n')
+        before = path.read_bytes()
+        original = runner._rf_dryrun
+        runner._rf_dryrun = lambda root, probe: (False, "Error in file 'x.resource': bad", 0.01)
+        try:
+            with self.assertRaises(runner.RunnerError):
+                self.save('用例/公共.resource', '*** Keywords ***\n打开\n    Log    b\n')
+        finally:
+            runner._rf_dryrun = original
+        self.assertEqual(path.read_bytes(), before)
+        leftovers = list((self.ws / '用例').glob('*%s*' % runner.PROBE_MARK))
+        self.assertEqual(leftovers, [])
+
+    def test_validation_message_hides_probe_name(self):
+        """校验报错里的临时副本名要换回真实文件名，用户才认得出来。"""
+        self.write('用例/公共.resource', '*** Keywords ***\n打开\n    Log    a\n')
+        original = runner._rf_dryrun
+        runner._rf_dryrun = lambda root, probe: (
+            False, "Error in file '%s': Bad" % probe.name, 0.01)
+        try:
+            with self.assertRaises(runner.RunnerError) as ctx:
+                self.save('用例/公共.resource', '*** Keywords ***\n打开\n    Log    b\n')
+        finally:
+            runner._rf_dryrun = original
+        message = str(ctx.exception)
+        self.assertIn('公共.resource', message)
+        self.assertNotIn(runner.PROBE_MARK, message)
 
     # ---------- 并发与边界 ----------
 

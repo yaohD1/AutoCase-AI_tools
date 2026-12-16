@@ -189,13 +189,20 @@ def _mark_failed(app, run_id, exc):
 def _diagnose_one(run, index, row, workspace, model):
     started = time.monotonic()
 
-    # 站点没连上的失败不用问模型：runner 已经判过，问一遍只会得到「检查网络」。
+    # 站点没连上、或浏览器/驱动版本不匹配的失败不用问模型：runner 已经判过，
+    # 问一遍只会得到「检查网络」或让模型去改脚本。
     if row.get('env_error'):
+        from app.services.recording import chromedriver
+        error_text = row.get('error') or ''
+        if chromedriver.is_driver_error(error_text):
+            reason = '浏览器/驱动命令被拒绝（Chrome 与 chromedriver 版本不匹配），与脚本无关'
+        else:
+            reason = '目标站点没连上，先查网络或服务状态，与脚本无关'
         return {
             'index': index, 'status': 'skipped', 'verdict': 'env',
             'category': '环境不可达', 'confidence': 'high',
-            'reason': '目标站点没连上，先查网络或服务状态，与脚本无关',
-            'detail': (row.get('error') or '')[:600],
+            'reason': reason,
+            'detail': error_text[:600],
             'evidence': [], 'fixes': [],
             'model': '', 'elapsed': 0,
         }

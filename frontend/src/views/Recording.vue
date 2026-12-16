@@ -417,6 +417,27 @@
                 <span :class="['cfg-chip', detect.seleniumlibrary_version ? 'is-ok' : 'is-warn']">
                   SeleniumLibrary {{ detect.seleniumlibrary_version || '未检测到' }}
                 </span>
+                <template v-if="detect.chrome && (detect.chrome.chrome_version || detect.chrome.driver_version)">
+                  <span :class="['cfg-chip', detect.chrome.chrome_version ? 'is-ok' : 'is-warn']"
+                        :title="detect.chrome.chrome_version || '未检测到本机 Chrome'">
+                    Chrome {{ detect.chrome.chrome_version || '未检测到' }}
+                  </span>
+                  <span :class="['cfg-chip', detect.chrome.match ? 'is-ok' : 'is-warn']"
+                        :title="detect.chrome.reason || (detect.chrome.driver_path || '')">
+                    chromedriver {{ detect.chrome.driver_version || '未找到' }}
+                    <template v-if="detect.chrome.match"> · 已匹配</template>
+                    <template v-else-if="detect.chrome.source === 'cache'">
+                      · 将用缓存 {{ detect.chrome.cached_version }}
+                    </template>
+                    <template v-else-if="detect.chrome.chrome_version"> · 不匹配</template>
+                  </span>
+                  <button v-if="detect.chrome.chrome_version && !detect.chrome.match && detect.chrome.source !== 'cache'"
+                          type="button" class="cfg-act" :disabled="driverDownloading"
+                          :title="'下载与本机 Chrome 同版本的 chromedriver 到共享缓存（不改项目 tools/）'"
+                          @click="downloadDriver">
+                    {{ driverDownloading ? '下载中' : '下载匹配驱动' }}
+                  </button>
+                </template>
                 <!-- 检测结果和用户选的框架不一致：只提示，不擅自改。点不点由用户决定。 -->
                 <div v-if="detect.framework && detect.framework !== config.framework" class="cfg-detect-note">
                   <span>项目里检测到 {{ frameworkShort(detect.framework) }}，当前按 {{ frameworkShort(config.framework) }} 生成</span>
@@ -4179,6 +4200,23 @@ function openModelParams() {
 }
 const detect = ref(null)
 const detecting = ref(false)
+const driverDownloading = ref(false)
+
+// 下载与本机 Chrome 同版本的 chromedriver 到机器级共享缓存；成功后重跑一次检测。
+async function downloadDriver() {
+  const chrome = detect.value?.chrome?.chrome_version || ''
+  if (!chrome || driverDownloading.value) return
+  driverDownloading.value = true
+  try {
+    const { data } = await api.downloadRecordingDriver(chrome)
+    ElMessage.success(`已下载 chromedriver ${data.version || ''}（共享缓存），重新检测中`)
+    await detectWorkspace()
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    driverDownloading.value = false
+  }
+}
 // 高级设置（Python 解释器）默认收起：绝大多数工作区能自动找到 .venv。
 const showAdvanced = ref(false)
 

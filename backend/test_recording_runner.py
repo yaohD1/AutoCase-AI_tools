@@ -7,7 +7,9 @@ Robot 508 条）。单测覆盖的是那些「只有出错时才看得见」的�
 """
 import json
 import os
+import shutil
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -302,6 +304,31 @@ class RouteTest(unittest.TestCase):
         r = self.client.post('/api/automation/testrun/runs/nope/stop')
         self.assertEqual(r.status_code, 404)
 
+    def test_debug_state_stale_running_falls_back_to_db(self):
+        """进程已注销、state.json 还停在 running：以数据库终态补成 timeout/error，界面不能一直转。"""
+        with self.app.app_context():
+            run = TestRun(workspace='/ws', framework='robot-selenium', status='error',
+                          error='执行超时（超过 30 分钟未完成），已中止',
+                          started_at=datetime.utcnow())
+            db.session.add(run)
+            db.session.commit()
+            run_id = run.id
+        dbg_dir = Path(_TMP, 'runs', run_id, 'debug')
+        dbg_dir.mkdir(parents=True, exist_ok=True)
+        (dbg_dir / 'state.json').write_text(json.dumps({
+            'status': 'running', 'index': 0, 'total': 1, 'current': 1,
+            'steps': [{'no': 1, 'name': '长步骤', 'lineno': 1, 'status': 'running'}],
+            'file': 'a.robot', 'workspace': '/ws',
+        }, ensure_ascii=False), encoding='utf-8')
+        r = self.client.get('/api/automation/testrun/debug/%s' % run_id)
+        self.assertEqual(r.status_code, 200)
+        data = r.get_json()
+        self.assertEqual(data['status'], 'timeout')
+        self.assertIn('执行超时', data['error'])
+        got = json.loads((dbg_dir / 'state.json').read_text(encoding='utf-8'))
+        self.assertEqual(got['status'], 'timeout')
+        self.assertEqual(got['steps'][0]['status'], 'failed')
+
     def test_stop_orphaned_run_finalizes_record(self):
         """进程没了、记录还挂着 running：停止要能收尾，否则界面永远「执行中」。"""
         with self.app.app_context():
@@ -441,6 +468,19 @@ class PersistBudgetTest(unittest.TestCase):
         self.assertEqual(len(data['results'][0]['steps']), 8)
         self.assertNotIn('steps_trimmed', data['env'])
 
+    def test_debug_timeout_is_not_reported_as_no_case(self):
+        with self.app.app_context():
+            run = TestRun(workspace='/ws', framework='robot-selenium', status='running',
+                          started_at=datetime.utcnow())
+            db.session.add(run)
+            db.session.commit()
+            handle = runner.RunHandle(run.id)
+            handle.timed_out = True
+            runner._persist(run, [], 0, handle)
+            self.assertEqual('error', run.status)
+            self.assertIn('执行超时', run.error)
+            self.assertIn('30', run.error)
+
     def test_debug_failure_pins_the_record(self):
         # 调试失败时 listener 会挂着浏览器保现场，记录在那一刻就该是 failed；
         # 之后无论进程是继续放行还是被停止，收尾都不能把它覆盖成 stopped / 没有结果。
@@ -497,6 +537,93 @@ class DebugWatchTest(unittest.TestCase):
             self.assertEqual('boom', got.error)
             self.assertIsNotNone(got.finished_at)
         self.assertEqual('boom', handle.debug_failed['error'])
+
+
+class DebugWatchdogTest(unittest.TestCase):
+    """调试看门狗只累计实际执行时间；暂停/断点/失败保现场的等待不算超时。"""
+
+    def test_paused_wait_does_not_count_toward_timeout(self):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        dbg = mock.Mock()
+        dbg.phase.return_value = 'paused'
+        note = []
+        with mock.patch.object(runner, '_kill_tree') as kill:
+            wd = runner._debug_watchdog(proc, 0.2, note, dbg, tick=0.05).start()
+            try:
+                time.sleep(0.35)
+                self.assertEqual([], note)
+                self.assertFalse(kill.called)
+                dbg.phase.return_value = 'running'
+                time.sleep(0.5)
+                self.assertEqual(['timeout'], note)
+                self.assertTrue(kill.called)
+            finally:
+                wd.cancel()
+
+    def test_finished_process_stops_watchdog_without_timeout(self):
+        proc = mock.Mock()
+        proc.poll.return_value = 0
+        dbg = mock.Mock()
+        dbg.phase.return_value = 'running'
+        note = []
+        with mock.patch.object(runner, '_kill_tree') as kill:
+            wd = runner._debug_watchdog(proc, 0.1, note, dbg, tick=0.02).start()
+            try:
+                time.sleep(0.25)
+                self.assertEqual([], note)
+                self.assertFalse(kill.called)
+            finally:
+                wd.cancel()
+
+
+class FinalizeDebugStateTest(unittest.TestCase):
+    """执行线程收尾补 state.json：超时/异常退出不能留 running。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_app()
+        cls.app.config['TESTING'] = True
+
+    def setUp(self):
+        with self.app.app_context():
+            reset_database()
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-final-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'state.json').write_text(json.dumps({
+            'status': 'running', 'index': 0, 'total': 1, 'current': 1,
+            'steps': [{'no': 1, 'name': '卡住的步骤', 'lineno': 1, 'status': 'running'}],
+        }, ensure_ascii=False), encoding='utf-8')
+
+    def test_timeout_finalizes_state_and_marks_step_failed(self):
+        handle = runner.RunHandle('none')
+        handle.debug = mock.Mock()
+        handle.debug.dir = self.dir
+        handle.debug.phase.return_value = 'running'
+        handle.timed_out = True
+        with self.app.app_context():
+            runner._finalize_debug_state('none', handle)
+        got = json.loads((self.dir / 'state.json').read_text(encoding='utf-8'))
+        self.assertEqual('timeout', got['status'])
+        self.assertIn('执行超时', got['error'])
+        self.assertEqual('failed', got['steps'][0]['status'])
+        self.assertEqual('closed', got['browser'])
+
+    def test_listener_terminal_status_is_kept(self):
+        (self.dir / 'state.json').write_text(json.dumps({
+            'status': 'failed', 'index': 1, 'total': 1, 'current': 1, 'error': '断言失败',
+            'steps': [{'no': 1, 'name': '步骤', 'lineno': 1, 'status': 'failed'}],
+        }, ensure_ascii=False), encoding='utf-8')
+        handle = runner.RunHandle('none')
+        handle.debug = mock.Mock()
+        handle.debug.dir = self.dir
+        handle.debug.phase.return_value = 'failed'
+        handle.timed_out = True
+        with self.app.app_context():
+            runner._finalize_debug_state('none', handle)
+        got = json.loads((self.dir / 'state.json').read_text(encoding='utf-8'))
+        self.assertEqual('failed', got['status'])
+        self.assertEqual('断言失败', got['error'])
 
 
 class JsonlCollectTest(unittest.TestCase):

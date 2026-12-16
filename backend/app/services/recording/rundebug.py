@@ -32,6 +32,8 @@ from pathlib import Path
 # 解析源码时最多认这么多步：一条用例超过这个数基本是模板生成的，
 # 再多给前端也看不过来，而且 state.json 每步都要重写一遍。
 MAX_STEPS = 500
+# 终态：到了这里就不能再被收尾盖掉（failed 可能是保现场的失败态）。
+TERMINAL_STATUSES = ('done', 'failed', 'stopped', 'timeout', 'error')
 
 SECTION_RE = re.compile(r'^\*{2,}\s*(.*?)\s*\*{2,}\s*$')
 # Robot 的单元格分隔是「2 个以上空格」或制表符，单个空格是单元格内容的一部分
@@ -321,6 +323,19 @@ def _read_analysis(folder):
     return data if isinstance(data, dict) else None
 
 
+def _read_probe(folder):
+    """读失败瞬间 listener 写的页面定位探测；没探测过/正在替换时返回 None。
+
+    和 analysis.json 一样是附加事实：读不到就当没有，不能影响调试页本身。
+    """
+    try:
+        with open(Path(folder) / 'probe.json', encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 # output.xml 只在跑完时写一次，但前端每 300ms 轮询一次；每次都解析一个可能几 MB 的
 # 文件毫无意义，按 (mtime, size) 缓存一份。
 _WARN_CACHE = {}
@@ -478,6 +493,10 @@ class DebugRun:
         return {'status': 'starting', 'index': 0, 'total': len(self.steps),
                 'steps': self.steps, 'error': None}
 
+    def phase(self):
+        """只读状态字（watchdog 每秒都要看，不走 state() 的截图/分析文件读取）。"""
+        return (self._read_state().get('status') or 'starting')
+
     def state(self):
         """给前端的一份快照。行号对不上的步骤会标出来，不假装精确。"""
         raw = self._read_state()
@@ -528,6 +547,9 @@ class DebugRun:
             # AI 分析结果（失败后点「AI 分析」才有）。单独一个文件：listener 会整份
             # 重写 state.json，把几十行结论塞进去等于每步都重写一遍。
             'analysis': _read_analysis(self.dir),
+            # 失败瞬间的页面定位探测（listener 写 probe.json）：命中数/可见性/遮挡。
+            # 没失败、没探到或读不到时是 None。
+            'probe': _read_probe(self.dir),
         }
 
     # ---------- 断点 ----------
@@ -577,6 +599,45 @@ class DebugRun:
 
 _registry = {}
 _registry_lock = threading.Lock()
+
+
+def finalize_state(debug_dir, status, error=None, mark_current_failed=False):
+    """执行线程已结束（停止/超时/异常退出）但 listener 没写终态时，由父进程补上。
+
+    listener 只有在它自己正常走到 close() 时才会写 done；进程被看门狗或
+    `runner.stop` 杀掉时，state.json 会永远停在 running，前端轮询到已注销的
+    state.json 就一直显示「运行中」。这里只补非终态，listener 已经写好的
+    done/failed 原样保留。返回是否真的写了。
+    """
+    path = Path(debug_dir) / 'state.json'
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    if raw.get('status') in TERMINAL_STATUSES:
+        return False
+    raw['status'] = status
+    raw['error'] = error if error is not None else raw.get('error')
+    raw['inside'] = False
+    raw['can_into'] = False
+    raw['focus'] = 0
+    if status in ('stopped', 'timeout', 'error'):
+        raw['browser'] = 'closed'
+    if mark_current_failed:
+        steps = raw.get('steps') or []
+        idx = raw.get('index')
+        if not isinstance(idx, int):
+            idx = len(steps) - 1
+        if 0 <= idx < len(steps) and steps[idx].get('status') == 'running':
+            steps[idx]['status'] = 'failed'
+            steps[idx]['error'] = error or '执行未完成'
+    try:
+        _atomic_write(path, raw)
+    except OSError:
+        return False
+    return True
 
 
 def register(dbg):

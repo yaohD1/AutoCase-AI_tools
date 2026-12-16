@@ -224,6 +224,26 @@ def playwright_ts_present(workspace):
     return '@playwright/test' in deps
 
 
+def chrome_env(workspace):
+    """Chrome / chromedriver 版本对照，给检测面板展示和「下载匹配驱动」按钮用。"""
+    from app.services.recording import chromedriver
+
+    try:
+        info = chromedriver.status(workspace)
+    except Exception as exc:  # noqa: BLE001 - 检测失败只缺一块信息，不挡住整个检测
+        return {'chrome_version': '', 'driver_version': '', 'driver_path': '',
+                'match': False, 'source': 'missing', 'reason': str(exc)[:200]}
+    return {
+        'chrome_version': info.get('chrome_version') or '',
+        'driver_version': info.get('driver_version') or '',
+        'driver_path': info.get('driver_path') or '',
+        'match': bool(info.get('match')),
+        'source': info.get('source') or '',
+        'reason': info.get('reason') or '',
+        'cached_version': info.get('cached_version') or '',
+    }
+
+
 def detect(workspace, python=None):
     """返回框架检测结果：framework（robot-selenium / playwright-ts / None）与可追溯的依据。
 
@@ -275,11 +295,17 @@ def detect(workspace, python=None):
     if samples:
         evidence.append({'kind': 'samples', 'value': [s['path'] for s in samples], 'source': 'mtime'})
 
+    chrome = chrome_env(root)
+    if chrome.get('chrome_version') or chrome.get('driver_version'):
+        evidence.append({'kind': 'chromedriver', 'value': chrome.get('driver_version') or '缺失',
+                         'source': 'Chrome %s' % (chrome.get('chrome_version') or '未知')})
+
     return {
         'framework': framework,
         'python': python,
         'seleniumlibrary_version': version,
         'robot_version': robot_cli,
+        'chrome': chrome,
         'evidence': evidence,
         'samples': samples,
     }
