@@ -33,8 +33,24 @@ import time
 STATE_FILE = 'state.json'
 CONTROL_FILE = 'control.json'
 PROBE_FILE = 'probe.json'
+# 步骤截图：每步开始前（闸门放行后、真正执行前）截一张「上一步完成后的稳定画面」，
+# 按已完成步号命名，环形保留最近几张。失败步本身仍由 SeleniumLibrary 的失败截图
+# （rf-0/selenium-screenshot-*.png）负责；这里补的是「失败前几步页面长什么样」。
+SHOT_DIR = 'shots'
+STEP_SHOT_KEEP = 5
+# 截前等待秒数：上一步若触发了异步出现的提示（setTimeout 后弹的 toast/snackbar），
+# 立刻截会只有空页面。实测 150~300ms 延迟的提示在 0.25s 仍截不到、0.3s 能稳定截到，
+# 所以取 0.3s；只在调试路径的步骤开始前发生，不影响普通批量执行。
+STEP_SHOT_SETTLE = 0.3
 # 探测结果只给最近几个命中：N 很大时全给会把 probe.json / 提示词撑爆。
 PROBE_MAX_MATCHES = 5
+# 失败瞬间自己留一张截图到 debug/shots/failure.png：项目可能把 SeleniumLibrary 的
+# screenshot_root_directory 指到 ./screenshots/，失败图不一定落在 rf-0/ 下。
+FAILURE_SHOT_FILE = 'failure.png'
+# 页面提示（toast/snackbar/alert）最多留这么多条，避免提示词和 probe.json 膨胀。
+TOAST_MAX = 20
+# 调试期间每进入一个关键字记一笔时间线，用来把 toast 的时间戳对应到当时步骤/关键字。
+TIMELINE_MAX = 500
 # 60ms 足够跟上人手点击，又不至于把 CPU 烧起来（一次调试通常几十步）。
 POLL_SECONDS = 0.06
 # 单步之间不应该有可见的停顿：用户点「单步」就是要「走一步然后停」。
@@ -157,6 +173,131 @@ return {count: nodes.length, matches: matches,
         page: {url: location.href, title: document.title}};
 """
 
+# 页面提示观察器：注入一次后持续监听新增的 toast/snackbar/alert 节点，
+# 把出现的文字记在 window 与 localStorage（跨页面跳转仍保留，同源）。
+# 只记录，不改页面；任何异常都不能影响用例执行。
+TOAST_INSTALL_JS = r"""
+(function () {
+  var KEY = '__autocase_toasts';
+  var HOOK = '__autocase_toast_hooked';
+  var win = window;
+  function readStore() {
+    var arr = [];
+    try {
+      var raw = win.localStorage && win.localStorage.getItem(KEY);
+      if (raw) { arr = JSON.parse(raw) || []; }
+    } catch (e) { arr = []; }
+    if ((!arr || !arr.length) && win[KEY]) { arr = win[KEY]; }
+    return arr || [];
+  }
+  function saveStore(arr) {
+    win[KEY] = arr;
+    try {
+      if (win.localStorage) { win.localStorage.setItem(KEY, JSON.stringify(arr)); }
+    } catch (e) {}
+  }
+  var SEL = '.el-message,.el-notification,.el-message-box__message,.ant-message-notice,'
+    + '.ant-notification-notice,.v-snackbar,.v-snack__wrapper,.v-snack__content,'
+    + '.v-alert,[role="alert"],[role="status"],[class*="toast"],[class*="Toast"],'
+    + '[class*="snackbar"],[class*="Snackbar"]';
+  function record(el, seenAt) {
+    if (!el || el.nodeType !== 1) { return; }
+    var text = String(el.innerText || el.textContent || '')
+      .replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+    if (!text || text.length > 300) { return; }
+    var st = win.getComputedStyle ? win.getComputedStyle(el) : null;
+    if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) {
+      return;
+    }
+    var arr = readStore();
+    var ts = seenAt || Date.now();
+    var last = arr.length ? arr[arr.length - 1] : null;
+    if (last && last.text === text && (ts - (last.ts || 0) < 1500)) { return; }
+    arr.push({text: text, ts: ts, cls: String(el.className || '').slice(0, 80)});
+    if (arr.length > __TOAST_MAX__) { arr = arr.slice(-__TOAST_MAX__); }
+    saveStore(arr);
+  }
+  function schedule(el) {
+    // 入场动画期间 opacity 可能还是 0：隔一会儿多试几次，record 自己会去重。
+    // 时间戳记节点刚出现的时刻，不是延迟回调执行的时刻，后面才能对上是哪一步触发的。
+    var seenAt = Date.now();
+    var delays = [60, 300, 700];
+    for (var d = 0; d < delays.length; d++) {
+      try {
+        (function (node, ms, at) {
+          setTimeout(function () { try { record(node, at); } catch (e) {} }, ms);
+        })(el, delays[d], seenAt);
+      } catch (e) { try { record(el, seenAt); } catch (e2) {} }
+    }
+  }
+  function checkNode(node) {
+    if (!node || node.nodeType !== 1) { return; }
+    try {
+      if (node.matches && node.matches(SEL)) { schedule(node); }
+      else if (node.closest && node.closest(SEL)) { schedule(node.closest(SEL)); }
+    } catch (e) {}
+    try {
+      if (node.querySelectorAll) {
+        var list = node.querySelectorAll(SEL);
+        for (var i = 0; i < list.length && i < 5; i++) { schedule(list[i]); }
+      }
+    } catch (e) {}
+  }
+  if (!win[HOOK]) {
+    win[HOOK] = true;
+    var obs = new MutationObserver(function (muts) {
+      try {
+        for (var i = 0; i < muts.length; i++) {
+          var m = muts[i];
+          if (m.type === 'childList') {
+            for (var j = 0; j < m.addedNodes.length; j++) { checkNode(m.addedNodes[j]); }
+          } else if (m.type === 'characterData' && m.target && m.target.parentElement) {
+            checkNode(m.target.parentElement);
+          } else if (m.type === 'attributes' && m.target) {
+            checkNode(m.target);
+          }
+        }
+      } catch (e) {}
+    });
+    var start = function () {
+      var root = document.body || document.documentElement;
+      if (root) {
+        obs.observe(root, {childList: true, subtree: true, characterData: true,
+                           attributes: true, attributeFilter: ['class', 'style', 'aria-hidden']});
+      }
+    };
+    if (document.body) { start(); }
+    else { try { document.addEventListener('DOMContentLoaded', start); } catch (e) {} }
+  }
+  return true;
+})();
+"""
+
+TOAST_FETCH_JS = r"""
+return (function () {
+  var KEY = '__autocase_toasts';
+  var win = window;
+  var out = [];
+  var map = {};
+  function add(item) {
+    if (!item || !item.text) { return; }
+    var key = String(item.ts || 0) + '|' + String(item.text);
+    if (map[key]) { return; }
+    map[key] = true;
+    out.push({text: String(item.text).slice(0, 300), ts: Number(item.ts) || 0,
+              cls: String(item.cls || '').slice(0, 80)});
+  }
+  var arr = [];
+  try {
+    var raw = win.localStorage && win.localStorage.getItem(KEY);
+    if (raw) { arr = JSON.parse(raw) || []; }
+  } catch (e) { arr = []; }
+  if ((!arr || !arr.length) && win[KEY]) { arr = win[KEY]; }
+  for (var i = 0; i < (arr || []).length; i++) { add(arr[i]); }
+  return out;
+})();
+"""
+
 _LOCATOR_PREFIX = re.compile(
     r'^(xpath|css|id|name|class|tag|link|partial[ _]?link|dom|sizzle|jquery)\s*[:=]\s*(.*)$',
     re.I | re.S)
@@ -274,6 +415,17 @@ def _atomic_write(path, data):
             return
 
 
+def _fmt_ms(ts):
+    """毫秒时间戳 → HH:MM:SS，给 AI 材料里对齐提示和步骤用。"""
+    try:
+        value = float(ts) / 1000.0
+    except (TypeError, ValueError):
+        return ''
+    if value <= 0:
+        return ''
+    return time.strftime('%H:%M:%S', time.localtime(value))
+
+
 def _norm(name):
     """`BuiltIn.Log` 和源码里的 `Log` 是同一个关键字，比对时要去掉库前缀。"""
     return (name or '').split('.')[-1].strip().lower()
@@ -322,7 +474,7 @@ class RfDebugListener:
         # 当前调用栈，每层一个 {name, type, body, cursor, line, id, kw_parent}。
         # depth 只用来判断顶层，栈用来给「进到关键字里第几行」定位。
         self.stack = []
-        # 本步内失败过的调用 (depth, seq, 相对文件, 行号, 关键字名)：
+        # 本步内失败过的调用 (depth, seq, 相对文件, 行号, 关键字名, 运行时定位)：
         # 失败会沿栈逐层冒泡，这里给源码兜底解析 locator 取「最深且最近」的那次。
         self._failed_calls = []
         self._fail_seq = 0
@@ -332,6 +484,13 @@ class RfDebugListener:
         self._frame_seq = 0
         self._frame_parent = {}   # 帧 id -> 最近的「关键字」祖先 id（已穿过 FOR/IF）
         self._scroll_hooked = False  # SeleniumLibrary 的滚动包装只挂一次
+        self._toast_hooked = False   # 页面提示观察器只注入一次
+        self._toast_url = ''         # 注入观察器时的页面地址：页面跳转后要重新注入
+        self._toast_cleared = False  # 每个用例清一次历史提示，避免拿到上一轮残留
+        # 关键字时间线：每次进入关键字记 {ts, step, name}，用来把 toast 出现时间
+        # 对齐到当时正在执行的顶层步骤/关键字（toast 可能很快就消失，失败时已看不到）。
+        self._timeline = []
+        self._timeline_seq = 0
         self.state['status'] = 'running'
 
     # ---------- 文件协议 ----------
@@ -481,22 +640,253 @@ class RfDebugListener:
             return
         self._scroll_hooked = True
 
+    def _hook_toast(self):
+        """在页面注入 toast/snackbar 观察器；页面跳转后自动重新注入。
+
+        只在浏览器真正有可读地址时才动手（单元测试的假 driver 没有 current_url，
+        不会产生额外调用）。每个用例首次注入前清掉 localStorage 里的旧提示。
+        """
+        driver = self._driver()
+        if driver is None:
+            return
+        try:
+            url = str(driver.current_url or '')
+        except Exception:  # noqa: BLE001 - 没有页面/驱动未就绪，下次再说
+            return
+        if not url or (self._toast_hooked and url == self._toast_url):
+            return
+        try:
+            if not self._toast_cleared:
+                driver.execute_script(
+                    "try{localStorage.removeItem('__autocase_toasts');"
+                    "window.__autocase_toasts=[];}catch(e){}")
+                self._toast_cleared = True
+            driver.execute_script(
+                TOAST_INSTALL_JS.replace('__TOAST_MAX__', str(TOAST_MAX)))
+            self._toast_hooked = True
+            self._toast_url = url
+        except Exception:  # noqa: BLE001 - 页面未就绪/跳转中，下次重试
+            return
+
+    def _fetch_toasts(self):
+        """取回页面里记录的提示（toast/snackbar）。没有 driver 或没有提示返回 []。"""
+        if not self._toast_hooked:
+            return []
+        driver = self._driver()
+        if driver is None:
+            return []
+        try:
+            raw = driver.execute_script(TOAST_FETCH_JS)
+        except Exception:  # noqa: BLE001 - 页面已跳转/关闭时取不到就算了
+            return []
+        if not isinstance(raw, list):
+            return []
+        out = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get('text') or '').strip()
+            if not text:
+                continue
+            out.append({'text': text[:300], 'ts': int(item.get('ts') or 0),
+                        'cls': str(item.get('cls') or '')[:80]})
+        return out[-TOAST_MAX:]
+
+    def _keyword_at(self, ts):
+        """按时间戳找出当时正在执行的关键字（时间线里 <= ts 的最近一条）。"""
+        if not ts or not self._timeline:
+            return None
+        found = None
+        for item in self._timeline:
+            if item.get('ts', 0) <= ts:
+                found = item
+            else:
+                break
+        if found is None:
+            return None
+        # 同一时刻同一层级可能连进多个库关键字：回退到当时最外层的用户关键字
+        # （timeline 只记关键字进入；depth 最小的那层就是顶层业务关键字）。
+        return found
+
+    def _toasts_for_probe(self, driver_toasts=None):
+        """把抓到的提示对齐到步骤/关键字，带上出现时间。失败时调用。"""
+        raw = driver_toasts if isinstance(driver_toasts, list) else self._fetch_toasts()
+        out = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get('text') or '').strip()
+            if not text:
+                continue
+            ts = int(item.get('ts') or 0)
+            hit = self._keyword_at(ts) or {}
+            step_no = hit.get('step')
+            if not step_no:
+                # _end_keyword 里先 self.index += 1 再 _probe；index 此时就是失败步号。
+                step_no = int(self.index) if self.index else None
+            out.append({
+                'text': text[:300],
+                'ts': ts,
+                'time': _fmt_ms(ts),
+                'step_no': int(step_no) if step_no else None,
+                'keyword': str(hit.get('name') or ''),
+            })
+        return out[-TOAST_MAX:]
+
+    def _failure_shot(self):
+        """失败瞬间自己留一张到 debug/shots/failure.png，避免项目自定义截图目录导致丢图。"""
+        if not self.dir:
+            return ''
+        driver = self._driver()
+        if driver is None:
+            return ''
+        try:
+            folder = os.path.join(self.dir, SHOT_DIR)
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, FAILURE_SHOT_FILE)
+            tmp = os.path.join(folder, 'failure.tmp.png')
+            if not driver.save_screenshot(tmp):
+                return ''
+            for attempt in range(8):
+                try:
+                    os.replace(tmp, path)
+                    return path
+                except PermissionError:
+                    time.sleep(0.004 * (attempt + 1))
+            return ''
+        except Exception:  # noqa: BLE001 - 截图只是辅助材料，失败不能影响收尾
+            return ''
+
+    def _step_shot(self, step_no):
+        """在「下一步开始执行前」截一张当前页面，记成第 step_no 步完成后的画面。
+
+        时机选在闸门放行之后而不是上一步 end_keyword 里：上一步刚结束时若页面弹了
+        提示（toast/snackbar）还在入场，放行后的这一刻更稳定；单步暂停时用户看到的
+        也是这个画面。任何异常都吞掉，不能影响用例本身；写临时名再 replace，
+        避免读到半张图。
+        """
+        if not self.dir or step_no <= 0:
+            return
+        driver = self._driver()
+        if driver is None:
+            return
+        try:
+            if STEP_SHOT_SETTLE > 0:
+                time.sleep(STEP_SHOT_SETTLE)
+            folder = os.path.join(self.dir, SHOT_DIR)
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, 'step-%04d.png' % step_no)
+            tmp = os.path.join(folder, 'step-%04d.tmp.png' % step_no)
+            if not driver.save_screenshot(tmp):
+                return
+            for attempt in range(8):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    time.sleep(0.004 * (attempt + 1))
+            self._prune_shots(folder, step_no)
+        except Exception:  # noqa: BLE001 - 截图只是辅助材料，失败不能影响步骤本身
+            pass
+
+    @staticmethod
+    def _prune_shots(folder, current):
+        """环形清理：只留 step_no 附近最近 STEP_SHOT_KEEP 张步骤截图。"""
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return
+        cutoff = current - STEP_SHOT_KEEP
+        if cutoff < 1:
+            return
+        for name in names:
+            match = re.match(r'^step-(\d+)\.png$', name)
+            if not match:
+                continue
+            try:
+                no = int(match.group(1))
+            except ValueError:
+                continue
+            if no <= cutoff:
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
+
+    def _resolve_variable_arg(self, text):
+        """用 Robot 运行时变量把带 `${变量}` 的参数换成真实值。
+
+        只做「当前值替换」，不猜、不读源码变量表：变量未定义/已离开作用域、
+        替换后仍残留变量标记或结果不是字符串，都返回空串由调用方跳过。
+        """
+        raw = str(text or '').strip()
+        if not raw:
+            return ''
+        if not any(mark in raw for mark in ('${', '@{', '&{', '%{')):
+            return raw
+        try:
+            from robot.libraries.BuiltIn import BuiltIn
+            value = BuiltIn().replace_variables(raw)
+        except Exception:  # noqa: BLE001 - 没有 robot 上下文/变量未定义都只是解析不出
+            return ''
+        if not isinstance(value, str):
+            return ''
+        value = value.strip()
+        if not value or any(mark in value for mark in ('${', '@{', '&{', '%{')):
+            return ''
+        return value
+
+    @staticmethod
+    def _strip_named_locator(text):
+        """`Click Element    locator=${x}` 这种命名实参只取 `locator=` 后面的值。"""
+        raw = str(text or '').strip()
+        named = re.match(r'^locator\s*=\s*(.*)$', raw, re.I | re.S)
+        return named.group(1).strip() if named else raw
+
+    def _capture_locator_arg(self, attrs):
+        """关键字启动时抓下「第一实参就是 locator」的运行时值。
+
+        必须在 start_keyword 解析：库关键字的 attrs['args'] 是源码原样（带
+        `${变量}`），而失败发生在 end_keyword 时，用户关键字的局部变量可能已
+        随作用域退出。只在 SELENIUM_LOCATOR_KEYWORDS 上做，开销只在元素关键字。
+        """
+        args = attrs.get('args') or []
+        if not isinstance(args, (list, tuple)) or not args:
+            return ''
+        raw = ''
+        for item in args:
+            if isinstance(item, str) and re.match(r'^\s*locator\s*=', item, re.I):
+                raw = item
+                break
+        if not raw:
+            first = args[0]
+            raw = first if isinstance(first, str) else ''
+        if not raw:
+            return ''
+        return self._resolve_variable_arg(self._strip_named_locator(raw))
+
     def _locator_from_source(self, include_step=True):
         """错误信息没带 locator 时的兜底：读失败调用行 / 顶层步骤行的第一个参数。
 
-        只认「第一个参数就是 locator」的 SeleniumLibrary 关键字；参数里含
-        `${变量}` 的不猜。返回 (locator, 相对文件, 行号)。
+        只认「第一个参数就是 locator」的 SeleniumLibrary 关键字。运行时捕获的
+        定位最优先；源码里带 `${变量}` 的先用 Robot 运行时变量替换，解析不出
+        才跳过，不猜。返回 (locator, 相对文件, 行号)。
         """
         workspace = str(self.state.get('workspace') or '')
         steps = self.state.get('steps') or []
         candidates = []
         best = self._best_failed_call()
-        if best and workspace:
-            _, _, best_rel, best_line, _ = best
-            best_path = os.path.join(workspace, str(best_rel).replace('/', os.sep))
-            best_lines = _read_source_text(best_path).splitlines()
-            if 0 < int(best_line) <= len(best_lines):
-                candidates.append((best_lines[int(best_line) - 1], best_rel, best_line))
+        if best:
+            best_rel = best[2] if len(best) > 2 else ''
+            best_line = best[3] if len(best) > 3 else None
+            best_locator = best[5] if len(best) > 5 else ''
+            if best_locator:
+                return best_locator, best_rel or '', best_line
+            if workspace and best_rel and best_line:
+                best_path = os.path.join(workspace, str(best_rel).replace('/', os.sep))
+                best_lines = _read_source_text(best_path).splitlines()
+                if 0 < int(best_line) <= len(best_lines):
+                    candidates.append((best_lines[int(best_line) - 1], best_rel, best_line))
         if include_step and 0 <= self.index < len(steps):
             step = steps[self.index] or {}
             text = str(step.get('text') or '').strip()
@@ -505,8 +895,6 @@ class RfDebugListener:
         for idx in range(len(self.stack) - 1, -1, -1):
             frame = self.stack[idx]
             lineno = frame.get('line')
-            if not lineno:
-                continue
             rel = ''
             if idx == 0:
                 rel = self.state.get('file') or ''
@@ -516,6 +904,11 @@ class RfDebugListener:
                     if body:
                         rel = body.get('file') or ''
                         break
+            runtime = frame.get('locator_arg') or ''
+            if runtime:
+                return runtime, rel, lineno
+            if not lineno:
+                continue
             if not rel or not workspace:
                 continue
             path = os.path.join(workspace, str(rel).replace('/', os.sep))
@@ -533,9 +926,13 @@ class RfDebugListener:
                 cells = cells[1:]
             if len(cells) < 2 or _norm(cells[0]) not in SELENIUM_LOCATOR_KEYWORDS:
                 continue
-            arg = cells[1].strip()
-            if not arg or '${' in arg or '@{' in arg or '&{' in arg or '%{' in arg:
+            arg = self._strip_named_locator(cells[1])
+            if not arg:
                 continue
+            if any(mark in arg for mark in ('${', '@{', '&{', '%{')):
+                arg = self._resolve_variable_arg(arg)
+                if not arg:
+                    continue
             return arg, rel, lineno
         return '', '', None
 
@@ -551,10 +948,20 @@ class RfDebugListener:
             'ok': False, 'error': '', 'locator': '', 'source': '',
             'locator_strategy': '', 'count': None, 'matches': [], 'page': {},
             'file': '', 'line': None, 'at': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'toasts': [],
         }
         try:
             if self._browser_gone(message):
                 raise RuntimeError('浏览器已关闭，无法探测当前页面')
+            # 提示采集和失败截图不依赖定位是否解析成功，先做，保证材料留下来。
+            try:
+                data['toasts'] = self._toasts_for_probe()
+            except Exception:  # noqa: BLE001 - 提示只是辅助材料
+                data['toasts'] = []
+            try:
+                self._failure_shot()
+            except Exception:  # noqa: BLE001 - 截图只是辅助材料
+                pass
             locator = _locator_from_error(message)
             source = 'error' if locator else ''
             rel = ''
@@ -680,6 +1087,10 @@ class RfDebugListener:
         self.depth = 0
         self.stack = []
         self._failed_calls = []
+        self._timeline = []
+        self._toast_cleared = False
+        self._toast_hooked = False
+        self._toast_url = ''
         self.focus = 0
         self._frame_parent.clear()
         self.stage = None
@@ -689,6 +1100,23 @@ class RfDebugListener:
         self.depth += 1
         if not self._scroll_hooked:
             self._hook_scroll()
+        self._hook_toast()
+        # 库关键字（Click Element/Sleep）在时间线里只记最近的用户关键字：
+        # toast 是用户关键字内部的点击触发的，写「网元列表-新增网元」比写「Sleep」
+        # 更有意义；没有用户关键字包围时退回库关键字名。
+        owner = ''
+        for item in reversed(self.stack):
+            if item.get('body'):
+                owner = _short(item.get('name') or '')
+                break
+        self._timeline.append({
+            'ts': int(time.time() * 1000),
+            'step': (self.index + 1) if self.in_test else self.index,
+            'name': owner or _short(name),
+            'depth': self.depth,
+        })
+        if len(self._timeline) > TIMELINE_MAX:
+            self._timeline = self._timeline[-TIMELINE_MAX // 2:]
         kind = attrs.get('type')
         if self.depth == 1 and kind in ('Keyword', 'Setup', 'Teardown'):
             # 每开始一个新的顶层步骤/前置后置就清掉上一步的失败记录。
@@ -705,6 +1133,10 @@ class RfDebugListener:
                 break
         frame = {'name': name, 'type': kind, 'body': None, 'cursor': 0, 'line': None,
                  'id': self._frame_seq, 'kw_parent': kw_parent}
+        # 定位实参在进入关键字时就要解析：库关键字此时变量表仍在（含用户关键字
+        # 参数），等 end_keyword 失败时局部变量可能已随作用域退出。只对元素类关键字做。
+        if _norm(name) in SELENIUM_LOCATOR_KEYWORDS:
+            frame['locator_arg'] = self._capture_locator_arg(attrs)
         # 前置/后置也是用户关键字（`打开浏览器及登录北京网管页面` 就是），正文一样要查：
         # 登录挂了是最常见的失败，这时更需要看到它跑到资源文件的哪一行。
         if kind in ('Keyword', 'Setup', 'Teardown'):
@@ -772,6 +1204,12 @@ class RfDebugListener:
         # 「单步」的那几秒会被算进这一步的耗时。不扣掉的话，一个瞬间完成的
         # Log 会显示 4384ms，用户会以为脚本慢得离谱。
         self.waited_ms = (time.monotonic() - wait_from) * 1000
+        # 上一步完成后的稳定画面：第 1 步前没有「上一步」，不截。截图耗时也计入
+        # waited_ms（从步骤耗时里扣掉），否则会被算成这一步执行慢。
+        if self.index >= 1:
+            shot_from = time.monotonic()
+            self._step_shot(self.index)
+            self.waited_ms += (time.monotonic() - shot_from) * 1000
         # 名字上报回去，父进程拿它和源码第 index 行比对：人名对不上就说明
         # 源码被改过或脚本里有循环，行号高亮会漂——这种情况必须让用户看见，
         # 而不是给一个看起来精确、实际错位的行号。
@@ -890,7 +1328,8 @@ class RfDebugListener:
             return
         frame = self.stack[-1]
         lineno = frame.get('line')
-        if not lineno:
+        locator_arg = frame.get('locator_arg') or ''
+        if not lineno and not locator_arg:
             return
         if len(self.stack) == 1:
             rel = self.state.get('file') or ''
@@ -901,12 +1340,12 @@ class RfDebugListener:
                 if body:
                     rel = body.get('file') or ''
                     break
-        if not rel:
+        if not rel and not locator_arg:
             return
         self._fail_seq += 1
         if len(self._failed_calls) >= 40:
             self._failed_calls = self._failed_calls[-20:]
-        self._failed_calls.append((self.depth, self._fail_seq, rel, lineno, name))
+        self._failed_calls.append((self.depth, self._fail_seq, rel, lineno, name, locator_arg))
 
     def _best_failed_call(self):
         best = None

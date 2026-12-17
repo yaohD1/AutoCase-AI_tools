@@ -240,6 +240,10 @@ batchDeleteTestcases(ids) {
       timeout: 240000
     })
   },
+  // 当前工作区的 Chrome / chromedriver 版本对照（只读、不联网）
+  getTestRunDriver(workspace) {
+    return api.get('/automation/testrun/driver', { params: { workspace }, timeout: 60000 })
+  },
   listTestRuns(workspace, limit = 20) {
     return api.get('/automation/testrun/runs', { params: { workspace, limit } })
   },

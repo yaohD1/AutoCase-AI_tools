@@ -1603,6 +1603,134 @@ class FailureProbeTest(unittest.TestCase):
         self.listener._failed_calls = []
         self.assertIsNone(self.listener._best_failed_call())
 
+    def test_strip_named_locator_argument(self):
+        strip = self.module.RfDebugListener._strip_named_locator
+        self.assertEqual(strip('locator=xpath://a'), 'xpath://a')
+        self.assertEqual(strip('LOCATOR=${定位}'), '${定位}')
+        self.assertEqual(strip('LOCATOR = ${定位}'), '${定位}')
+        self.assertEqual(strip('xpath://a'), 'xpath://a')
+        self.assertEqual(strip(''), '')
+
+    def test_capture_locator_arg_reads_first_or_named_argument(self):
+        self.listener._resolve_variable_arg = lambda text: 'RESOLVED:' + text
+        capture = self.listener._capture_locator_arg
+        self.assertEqual(capture({'args': ['${定位}', '5s']}), 'RESOLVED:${定位}')
+        self.assertEqual(capture({'args': ['timeout=5s', 'locator=${定位}']}), 'RESOLVED:${定位}')
+        self.assertEqual(capture({'args': []}), '')
+        self.assertEqual(capture({}), '')
+        self.assertEqual(capture({'args': [123]}), '')
+
+    def test_resolve_variable_arg_skips_plain_and_unresolved_text(self):
+        resolve = self.listener._resolve_variable_arg
+        self.assertEqual(resolve('xpath://button[@id="save"]'), 'xpath://button[@id="save"]')
+        self.assertEqual(resolve(''), '')
+        # 当前后端环境没装 robot：变量没上下文解析不出，必须返回空串而不是瞎猜
+        self.assertEqual(resolve('${未定义变量}'), '')
+
+    def test_resolve_variable_arg_uses_runtime_variables(self):
+        import types
+        fake = types.ModuleType('robot')
+        libs = types.ModuleType('robot.libraries')
+        builtin_mod = types.ModuleType('robot.libraries.BuiltIn')
+
+        class _BuiltIn(object):
+            def replace_variables(self, text):
+                if '${未定义}' in text:
+                    raise RuntimeError('variable not found')
+                return {
+                    '${定位}': 'xpath://button[@id="go"]',
+                    'prefix-${定位}': 'prefix-xpath://a',
+                    '${嵌套}': '${仍残留}',
+                }.get(text, text)
+
+        builtin_mod.BuiltIn = _BuiltIn
+        libs.BuiltIn = builtin_mod
+        fake.libraries = libs
+        keys = ('robot', 'robot.libraries', 'robot.libraries.BuiltIn')
+        saved = {key: sys.modules.get(key) for key in keys}
+        sys.modules['robot'] = fake
+        sys.modules['robot.libraries'] = libs
+        sys.modules['robot.libraries.BuiltIn'] = builtin_mod
+        try:
+            resolve = self.listener._resolve_variable_arg
+            self.assertEqual(resolve('${定位}'), 'xpath://button[@id="go"]')
+            self.assertEqual(resolve('prefix-${定位}'), 'prefix-xpath://a')
+            self.assertEqual(resolve('${未定义}'), '')
+            self.assertEqual(resolve('${嵌套}'), '', '替换后仍残留变量标记时丢弃')
+        finally:
+            for key, old in saved.items():
+                if old is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = old
+
+    def test_probe_prefers_runtime_locator_when_error_lacks_locator(self):
+        (self.dir / 'case.robot').write_text(
+            '*** Test Cases ***\n目标\n    查询日志\n\n*** Keywords ***\n查询日志\n'
+            '    Click Element    ${首行配置按钮}\n', encoding='utf-8')
+        (self.dir / 'keywords.json').write_text(
+            json.dumps(rundebug.parse_robot_keywords(self.dir / 'case.robot', root=self.dir),
+                       ensure_ascii=False), encoding='utf-8')
+        state = dict(self.state)
+        state['steps'] = [{'no': 1, 'name': '查询日志', 'lineno': 3, 'text': '查询日志',
+                           'status': 'pending', 'ms': None, 'error': None}]
+        (self.dir / 'state.json').write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+        listener = self._reload_listener()
+        listener._resolve_variable_arg = lambda text: (
+            '//tbody/tr[1]/td[11]//i[contains(@class,"mdi-tune-vertical-variant")]'
+            if text == '${首行配置按钮}' else '')
+        calls = []
+
+        class _Driver(object):
+            def execute_script(self, script, *args):
+                calls.append(args)
+                return {'count': 0, 'matches': [], 'page': {'url': 'http://a/'}}
+
+        listener._driver = lambda: _Driver()
+        listener._gate = lambda **kwargs: False
+        listener.start_keyword('查询日志', {'type': 'Keyword'})
+        listener.start_keyword('Click Element', {'type': 'Keyword', 'args': ['${首行配置按钮}']})
+        listener.end_keyword('Click Element', {'type': 'Keyword', 'status': 'FAIL'})
+        listener.end_keyword('查询日志', {'type': 'Keyword', 'status': 'FAIL'})
+        data = self._probe()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['source'], 'source')
+        self.assertEqual(data['locator'],
+                         '//tbody/tr[1]/td[11]//i[contains(@class,"mdi-tune-vertical-variant")]')
+        self.assertEqual(data['line'], 7)
+        self.assertEqual(calls[0][0], 'xpath')
+        self.assertEqual(data['count'], 0)
+
+    def _variable_step_listener(self, resolver):
+        state = dict(self.state)
+        state['steps'][0]['text'] = 'Click Element    ${首行按钮}'
+        (self.dir / 'state.json').write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+        (self.dir / 'case.robot').write_text(
+            '*** Test Cases ***\n目标\n    Click Element    ${首行按钮}\n', encoding='utf-8')
+        listener = self._reload_listener()
+        listener._resolve_variable_arg = resolver
+        listener._driver = lambda: type('D', (), {
+            'execute_script': lambda self, script, *args: {'count': 0, 'matches': [], 'page': {}}})()
+        return listener
+
+    def test_probe_resolves_variable_from_source_when_runtime_missing(self):
+        listener = self._variable_step_listener(
+            lambda text: 'xpath://button[@id="go"]' if text == '${首行按钮}' else '')
+        listener._probe('stale element reference: element is not attached')
+        data = self._probe()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['source'], 'source')
+        self.assertEqual(data['locator'], 'xpath://button[@id="go"]')
+        self.assertEqual(data['file'], 'case.robot')
+        self.assertEqual(data['line'], 3)
+
+    def test_probe_skips_unresolvable_variable_source_line(self):
+        listener = self._variable_step_listener(lambda text: '')
+        listener._probe('stale element reference: element is not attached')
+        data = self._probe()
+        self.assertFalse(data['ok'])
+        self.assertIn('未能确定失败步骤的定位', data['error'])
+
 
 class DebugTagTest(unittest.TestCase):
     """诊断标签：探测事实优先、模型分类兜底；探测包随 packet / state 传递。"""
@@ -1748,6 +1876,317 @@ class DebugScrollTest(unittest.TestCase):
         self.listener._gate = lambda **kwargs: False
         self.listener.start_keyword('Log', {'type': 'Keyword'})
         self.assertEqual(called, [1])
+
+
+class StepShotTest(unittest.TestCase):
+    """步骤截图：顶层步骤闸门放行后、真正执行前留一张上一步稳定后的画面。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-stepshot-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.state = {
+            'status': 'running', 'index': 0, 'total': 3, 'current': None,
+            'steps': [{'no': n, 'name': '步骤%d' % n, 'lineno': n + 2,
+                       'text': 'Log    x', 'status': 'pending', 'ms': None, 'error': None}
+                      for n in (1, 2, 3)],
+            'error': None, 'file': 'case.robot', 'workspace': str(self.dir),
+        }
+        (self.dir / 'state.json').write_text(json.dumps(self.state, ensure_ascii=False),
+                                             encoding='utf-8')
+        (self.dir / 'control.json').write_text(
+            json.dumps({'mode': 'run', 'rev': 5, 'stop': False, 'breaks': []}), encoding='utf-8')
+        os.environ['AUTOCASE_DEBUG_DIR'] = str(self.dir)
+        self.addCleanup(os.environ.pop, 'AUTOCASE_DEBUG_DIR', None)
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_stepshot_test', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.module.STEP_SHOT_SETTLE = 0
+        self.listener = self.module.RfDebugListener()
+        self.listener._hook_scroll = lambda: None
+        self.saved = []
+
+    def _driver(self):
+        saved = self.saved
+
+        class _Driver(object):
+            def save_screenshot(self, path):
+                saved.append(path)
+                with open(path, 'wb') as fh:
+                    fh.write(b'png')
+                return True
+
+        return _Driver()
+
+    def test_first_step_does_not_take_shot_second_step_does(self):
+        self.listener._driver = self._driver
+        self.listener._gate = lambda **kwargs: True
+        self.listener.start_keyword('步骤1', {'type': 'Keyword'})
+        self.assertFalse((self.dir / 'shots').exists(), '第 1 步前没有上一步，不该截图')
+        self.listener.end_keyword('步骤1', {'type': 'Keyword', 'status': 'PASS'})
+        self.assertEqual(self.listener.index, 1)
+        self.listener.start_keyword('步骤2', {'type': 'Keyword'})
+        self.listener.end_keyword('步骤2', {'type': 'Keyword', 'status': 'PASS'})
+        shot = self.dir / 'shots' / 'step-0001.png'
+        self.assertTrue(shot.is_file(), '第 2 步开始前要截第 1 步完成后的画面')
+        self.assertEqual(shot.read_bytes(), b'png')
+        self.assertFalse(list(self.dir.glob('shots/*.tmp*')), '临时文件不能残留')
+
+    def test_gate_stop_does_not_take_shot(self):
+        self.listener._driver = self._driver
+        self.listener._gate = lambda **kwargs: False
+        self.listener.index = 1
+        self.listener.start_keyword('步骤1', {'type': 'Keyword'})
+        self.assertEqual(self.saved, [])
+
+    def test_prune_keeps_last_five_shots(self):
+        self.listener._driver = self._driver
+        for n in range(1, 7):
+            self.listener._step_shot(n)
+        names = sorted(p.name for p in (self.dir / 'shots').glob('step-*.png'))
+        self.assertEqual(names, ['step-%04d.png' % n for n in range(2, 7)])
+
+    def test_missing_driver_and_errors_are_silent(self):
+        self.listener._driver = lambda: None
+        self.listener._step_shot(1)
+        self.assertFalse((self.dir / 'shots').exists())
+
+        class _BadDriver(object):
+            def save_screenshot(self, path):
+                raise RuntimeError('chrome died')
+
+        self.listener._driver = lambda: _BadDriver()
+        self.listener._step_shot(1)  # 不抛即可
+        self.listener._gate = lambda **kwargs: True
+        self.listener.index = 1
+        self.listener.start_keyword('步骤2', {'type': 'Keyword'})  # 不阻断步骤
+
+    def test_failure_branch_does_not_take_step_shot(self):
+        self.listener._driver = self._driver
+        self.listener._gate = lambda **kwargs: False
+        self.listener._probe = lambda message, include_step=True: None
+        self.listener.index = 1
+        self.listener.start_keyword('步骤2', {'type': 'Keyword'})
+        self.listener.end_keyword('步骤2', {'type': 'Keyword', 'status': 'FAIL'})
+        self.assertFalse((self.dir / 'shots').exists(), '失败步沿用失败截图，不写步骤图')
+
+
+class StepShotAnalysisTest(unittest.TestCase):
+    """AI 分析组图：失败前最近 3 张步骤图 + 失败瞬间图，顺序与元数据一致。"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='rd-stepshot-ai-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.folder = self.root / 'debug'
+        (self.folder / 'shots').mkdir(parents=True)
+        self.rf = self.root / 'rf-0'
+        self.rf.mkdir()
+
+    def _step_shot(self, no, data=b'png'):
+        (self.folder / 'shots' / ('step-%04d.png' % no)).write_bytes(data)
+
+    def _failure_shot(self, name='selenium-screenshot-1.png', data=b'png'):
+        (self.rf / name).write_bytes(data)
+
+    def _state(self, current=6, stage='', steps=None):
+        steps = steps if steps is not None else [
+            {'no': n, 'name': '步骤%d' % n} for n in range(1, 7)]
+        return {'current': current, 'stage': stage, 'steps': steps,
+                'error': 'boom', 'file': 'case.robot', 'workspace': str(self.root)}
+
+    def test_order_is_recent_steps_then_failure(self):
+        for n in (1, 2, 4, 5, 6):
+            self._step_shot(n)
+        self._failure_shot()
+        items = debug_analysis._analysis_shots(self.folder, self._state())
+        self.assertEqual([(i['order'], i['kind'], i['step_no']) for i in items],
+                         [(1, 'step', 4), (2, 'step', 5), (3, 'step', 6), (4, 'failure', 6)])
+        self.assertEqual(items[0]['label'], '第 4 步完成后')
+        self.assertEqual(items[0]['step_name'], '步骤4')
+        self.assertEqual(items[-1]['label'], '失败瞬间')
+        self.assertEqual(items[-1]['step_name'], '步骤6')
+
+    def test_stage_failure_marks_label_and_zero_step(self):
+        self._failure_shot()
+        items = debug_analysis._analysis_shots(
+            self.folder, self._state(current=0, stage='suite_setup'))
+        self.assertEqual(len(items), 1)
+        self.assertIn('套件前置', items[0]['label'])
+        self.assertEqual(items[0]['step_no'], 0)
+        self.assertEqual(items[0]['step_name'], '')
+
+    def test_only_step_shots_without_failure(self):
+        self._step_shot(2)
+        items = debug_analysis._analysis_shots(self.folder, self._state())
+        self.assertEqual([i['kind'] for i in items], ['step'])
+
+    def test_empty_and_zero_byte_files_are_skipped(self):
+        self._step_shot(2, b'')
+        items = debug_analysis._analysis_shots(self.folder, self._state())
+        self.assertEqual(items, [])
+
+    def test_packet_screenshots_metadata_and_optional(self):
+        self._step_shot(2)
+        self._failure_shot()
+        state = self._state()
+        items = debug_analysis._analysis_shots(self.folder, state)
+        packet = debug_analysis._packet(self.folder, state, items)
+        self.assertEqual([s['kind'] for s in packet['screenshots']], ['step', 'failure'])
+        self.assertEqual(packet['screenshots'][0]['order'], 1)
+        self.assertNotIn('path', packet['screenshots'][0])
+        self.assertNotIn('screenshots', debug_analysis._packet(self.folder, state))
+
+    def test_shots_meta_uses_relative_paths(self):
+        self._step_shot(2)
+        self._failure_shot()
+        items = debug_analysis._analysis_shots(self.folder, self._state())
+        meta = debug_analysis._shots_meta(self.folder, items)
+        self.assertEqual(meta[0]['path'], 'debug/shots/step-0002.png')
+        self.assertEqual(meta[-1]['path'], 'rf-0/selenium-screenshot-1.png')
+
+    def test_own_failure_shot_beats_rf_dir(self):
+        """listener 自己留的 debug/shots/failure.png 优先于 rf-0 里的 Selenium 图。"""
+        (self.folder / 'shots' / 'failure.png').write_bytes(b'own')
+        self._failure_shot('selenium-screenshot-9.png')
+        picked = debug_analysis._shots(self.folder)
+        self.assertEqual(len(picked), 1)
+        self.assertTrue(picked[0].endswith('shots/failure.png') or picked[0].endswith('shots\\failure.png'))
+
+    def test_workspace_custom_screenshot_dir_is_reused(self):
+        """项目把截图配到 ./screenshots/ 时：rf-0 没图，也要从工作区找最近的失败图。"""
+        ws = self.root / 'workspace'
+        (ws / 'screenshots').mkdir(parents=True)
+        shot = ws / 'screenshots' / 'selenium-screenshot-888.png'
+        shot.write_bytes(b'ws')
+        self._failure_shot()
+        (self.rf / 'selenium-screenshot-1.png').unlink()
+        state = self._state()
+        state['workspace'] = str(ws)
+        (self.folder / 'state.json').write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+        picked = debug_analysis._shots(self.folder)
+        self.assertEqual(len(picked), 1)
+        target = self.folder / 'shots' / 'failure.png'
+        self.assertTrue(target.is_file(), '工作区外的失败图要复制进 debug/shots 才能给前端读')
+        self.assertEqual(target.read_bytes(), b'ws')
+
+
+class ToastCaptureTest(unittest.TestCase):
+    """页面提示采集：install/fetch 脚本、时间线对齐、probe.json 落盘与 packet 透传。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-toast-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.state = {
+            'status': 'running', 'index': 0, 'total': 2, 'current': None,
+            'steps': [{'no': 1, 'name': '新增网元', 'lineno': 3, 'text': '新增网元',
+                       'status': 'pending', 'ms': None, 'error': None},
+                      {'no': 2, 'name': '点菜单', 'lineno': 4, 'text': '点菜单',
+                       'status': 'pending', 'ms': None, 'error': None}],
+            'error': None, 'file': 'case.robot', 'workspace': str(self.dir),
+        }
+        (self.dir / 'state.json').write_text(json.dumps(self.state, ensure_ascii=False), encoding='utf-8')
+        (self.dir / 'control.json').write_text(
+            json.dumps({'mode': 'run', 'rev': 5, 'stop': False, 'breaks': []}), encoding='utf-8')
+        os.environ['AUTOCASE_DEBUG_DIR'] = str(self.dir)
+        self.addCleanup(os.environ.pop, 'AUTOCASE_DEBUG_DIR', None)
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_toast_test', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.listener = self.module.RfDebugListener()
+        self.listener._hook_scroll = lambda: None
+
+    def test_install_script_has_no_unreplaced_placeholder(self):
+        script = self.module.TOAST_INSTALL_JS.replace('__TOAST_MAX__', '20')
+        self.assertNotIn('__TOAST_MAX__', script)
+        self.assertIn('MutationObserver', script)
+
+    def test_hook_toast_only_when_driver_has_url(self):
+        calls = []
+
+        class _D(object):
+            current_url = 'http://a/'
+
+            def execute_script(self, script, *args):
+                calls.append(script)
+
+        self.listener._driver = lambda: _D()
+        self.listener._hook_toast()
+        self.assertTrue(self.listener._toast_hooked)
+        self.assertGreaterEqual(len(calls), 1)
+        self.listener._hook_toast()
+        self.assertEqual(len(calls), 2, '不会对同一页面重复注入，也不会重复清空')
+
+    def test_fetch_toasts_returns_normalized_list(self):
+        self.listener._toast_hooked = True
+        self.listener._driver = lambda: type('D', (), {
+            'execute_script': lambda self, script, *args: [
+                {'text': ' 网元名称不可重复 ', 'ts': 1000, 'cls': 'el-message__content'},
+                {'text': '', 'ts': 2000},
+                {'text': '保存成功', 'ts': 3000, 'cls': ''}]})()
+        items = self.listener._fetch_toasts()
+        self.assertEqual([i['text'] for i in items], ['网元名称不可重复', '保存成功'])
+        self.assertEqual(items[0]['ts'], 1000)
+
+    def test_toasts_align_to_step_and_keyword(self):
+        self.listener.index = 1
+        self.listener._timeline = [
+            {'ts': 1000, 'step': 1, 'name': '网元列表-新增网元'},
+            {'ts': 2000, 'step': 1, 'name': 'Click Element'},
+            {'ts': 5000, 'step': 2, 'name': '进入日志管理二级菜单'},
+        ]
+        items = self.listener._toasts_for_probe([
+            {'text': '网元名称不可重复', 'ts': 2500, 'cls': ''},
+        ])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['step_no'], 1)
+        self.assertEqual(items[0]['keyword'], 'Click Element')
+        self.assertTrue(items[0]['time'])
+        self.assertEqual(items[0]['text'], '网元名称不可重复')
+
+    def test_probe_writes_toasts_and_own_failure_shot_even_if_locator_unknown(self):
+        saved = []
+
+        class _Driver(object):
+            def execute_script(self, script, *args):
+                if 'MutationObserver' in script:
+                    return True
+                if 'JSON.stringify' in script or 'fetch' in script or 'return out' in script:
+                    return [{'text': '网元名称不可重复', 'ts': 4000, 'cls': 'el-message'}]
+                if 'localStorage.removeItem' in script:
+                    return None
+                return {'count': 0, 'matches': [], 'page': {}}
+
+            def save_screenshot(self, path):
+                saved.append(path)
+                with open(path, 'wb') as fh:
+                    fh.write(b'png')
+                return True
+
+        self.listener._toast_hooked = True
+        self.listener._timeline = [{'ts': 3000, 'step': 1, 'name': 'Click Element'}]
+        self.listener._driver = lambda: _Driver()
+        self.listener._probe('stale element reference: element is not attached')
+        data = json.loads((self.dir / 'probe.json').read_text(encoding='utf-8'))
+        self.assertFalse(data['ok'])
+        self.assertEqual(data['toasts'][0]['text'], '网元名称不可重复')
+        self.assertEqual(data['toasts'][0]['step_no'], 1)
+        self.assertTrue((self.dir / 'shots' / 'failure.png').is_file())
+        self.assertEqual(len(saved), 1)
+
+    def test_packet_and_probe_summary_include_toasts(self):
+        probe = {'ok': True, 'locator': 'xpath://x', 'count': 0, 'matches': [], 'page': {},
+                 'toasts': [{'text': '网元名称不可重复', 'time': '16:46:01', 'step_no': 1,
+                             'keyword': 'Click Element'}]}
+        summary = debug_analysis._probe_summary(probe)
+        self.assertEqual(summary['toasts'][0]['text'], '网元名称不可重复')
+        state = dict(self.state)
+        state.update({'status': 'failed', 'current': 1, 'error': 'ElementNotInteractableException'})
+        (self.dir / 'state.json').write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+        (self.dir / 'probe.json').write_text(json.dumps(probe, ensure_ascii=False), encoding='utf-8')
+        packet = debug_analysis._packet(self.dir, state)
+        self.assertEqual(packet['toasts'][0]['text'], '网元名称不可重复')
+        self.assertEqual(packet['probe']['toasts'][0]['step_no'], 1)
 
 
 if __name__ == '__main__':

@@ -72,6 +72,22 @@ def list_cases():
     })
 
 
+@testrun_bp.route('/automation/testrun/driver', methods=['GET'])
+def driver_status():
+    """当前工作区的 Chrome / chromedriver 版本对照。只读、不联网、不写盘。
+
+    执行测试页用它决定：要不要在点「执行所选用例」/「调试执行」前提醒版本不匹配。
+    真正下载复用 /automation/recording/driver/download。
+    """
+    from app.services.recording import detect
+
+    try:
+        workspace = _workspace(request.args.get('workspace'))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), 400
+    return jsonify({'workspace': workspace, 'chrome': detect.chrome_env(workspace)}), 200
+
+
 @testrun_bp.route('/automation/testrun/runs', methods=['GET'])
 def list_runs():
     workspace = request.args.get('workspace')

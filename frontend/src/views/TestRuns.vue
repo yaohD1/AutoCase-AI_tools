@@ -19,6 +19,30 @@
           <template v-if="framework">按 {{ frameworkLabel }} 在工作区里直接执行，产物存到 AutoCase 自己的目录，不写项目的 test-results。</template>
           <template v-else>先选工作区，再挑用例。</template>
         </p>
+        <!-- 当前项目 + Chrome/驱动版本对照：版本不匹配时点执行会先弹窗引导下载。
+             检测失败（driver 为空）就整行不出现，不拿一块「检测失败」打扰执行。 -->
+        <div v-if="workspace && driver && (driver.chrome_version || driver.driver_version)" class="run-env-line">
+          <span class="run-env-proj" :title="workspace">
+            项目 <b>{{ shortWorkspace(workspace) }}</b>
+          </span>
+          <span :class="['chip', driver.chrome_version ? 'is-ok' : 'is-warn']"
+                :title="driver.chrome_version || '未检测到本机 Chrome'">
+            Chrome {{ driver.chrome_version || '未检测到' }}
+          </span>
+          <span :class="['chip', driver.match ? 'is-ok' : 'is-warn']"
+                :title="driver.reason || driver.driver_path || ''">
+            chromedriver {{ driver.driver_version || '未找到' }}
+            <template v-if="driver.match"> · 已匹配</template>
+            <template v-else-if="driver.source === 'cache'"> · 将用缓存 {{ driver.cached_version }}</template>
+            <template v-else-if="driver.chrome_version"> · 不匹配</template>
+          </span>
+          <button v-if="driverNeedsDownload" type="button" class="run-env-act"
+                  :disabled="driverDownloading"
+                  title="下载与本机 Chrome 同版本的 chromedriver 到共享缓存（不改项目 tools/）"
+                  @click="downloadDriver">
+            {{ driverDownloading ? '下载中…' : '下载匹配驱动' }}
+          </button>
+        </div>
       </div>
       <div class="list-head-actions">
         <el-button :icon="Refresh" :loading="loading" :disabled="!workspace" @click="reload">刷新用例</el-button>
@@ -657,7 +681,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Download, Refresh, Search } from '@element-plus/icons-vue'
 import api from '../api'
 import CodeView from '../components/CodeView.vue'
@@ -684,6 +708,9 @@ const loading = ref(false)
 const starting = ref(false)
 // 调试执行的启动态：和「执行所选用例」分开，两者互不阻塞。
 const debugging = ref(false)
+// 当前工作区的 Chrome / chromedriver 版本对照（只读检测）与下载态。
+const driver = ref(null)
+const driverDownloading = ref(false)
 
 const selected = reactive(new Set())
 const expandedFiles = reactive(new Set())
@@ -744,7 +771,74 @@ function pickTab(value) {
 // 页签不跟着切：代码本来就是默认页，切到报告反而会盖住用户的意图。
 watch(workspace, () => {
   codeFile.value = null
+  driver.value = null
+  if (workspace.value) loadDriver()
 })
+
+const driverNeedsDownload = computed(() => {
+  const info = driver.value
+  return !!(info && info.chrome_version && !info.match && info.source !== 'cache')
+})
+
+async function loadDriver() {
+  if (!workspace.value) return
+  try {
+    const { data } = await api.getTestRunDriver(workspace.value)
+    driver.value = data?.chrome || null
+  } catch {
+    driver.value = null
+  }
+}
+
+async function downloadDriver() {
+  const info = driver.value
+  const chrome = info?.chrome_version || ''
+  if (!chrome || driverDownloading.value) return false
+  driverDownloading.value = true
+  try {
+    const { data } = await api.downloadRecordingDriver(chrome)
+    ElMessage.success(`已下载 chromedriver ${data.version || ''}，请重新点击执行`)
+    await loadDriver()
+    return true
+  } catch (error) {
+    ElMessage.error(errorText(error))
+    return false
+  } finally {
+    driverDownloading.value = false
+  }
+}
+
+// 点「执行所选用例」/「调试执行」前的版本检查：Robot 项目且驱动与 Chrome 主版本
+// 不一致、又没有可用共享缓存时，先问要不要下载匹配版本；下载完不自动执行。
+// 返回 true 表示可以继续发起执行。
+async function ensureDriverReady() {
+  if (framework.value !== 'robot-selenium' || !driverNeedsDownload.value || driverDownloading.value) {
+    return true
+  }
+  const info = driver.value
+  const project = shortWorkspace(workspace.value)
+  const projectDriver = info.driver_version
+    ? `chromedriver 为 ${info.driver_version}`
+    : '没有可用的 chromedriver'
+  try {
+    await ElMessageBox.confirm(
+      `当前项目 ${project} 的 ${projectDriver}，本机 Chrome 为 ${info.chrome_version}，主版本不一致，`
+        + '执行时可能报 Runtime.evaluate 或会话创建失败。\n\n'
+        + '是否下载与本机 Chrome 匹配的驱动？（下载到共享缓存，不改项目 tools/）',
+      '版本不匹配',
+      {
+        type: 'warning',
+        confirmButtonText: '下载匹配版本',
+        cancelButtonText: '先不下载',
+        distinguishCancelAndClose: true,
+      }
+    )
+  } catch {
+    return false
+  }
+  await downloadDriver()
+  return false
+}
 
 const FAILED_STATES = ['failed', 'timedOut', 'interrupted', 'error']
 
@@ -1547,6 +1641,7 @@ async function loadCases(refresh = false) {
 
 function reload() {
   loadCases(true)
+  loadDriver()
 }
 
 async function loadHistory() {
@@ -1704,7 +1799,8 @@ async function pollOnce() {
 }
 
 async function execute() {
-  if (!selected.size || activeRun.value) return
+  if (!selected.size || activeRun.value || driverDownloading.value) return
+  if (!(await ensureDriverReady())) return
   starting.value = true
   // 新一轮开始：页签锁定清零，跑完才会自动切回报告。
   tabPinned.value = false
@@ -1728,7 +1824,8 @@ async function execute() {
 // 调试执行：跑生成好的脚本，一步一停。和「执行所选用例」是两条独立的路，
 // 所以不占用 activeRun——它自己那套状态在 RunDebug 页里维护。
 async function debugExecute() {
-  if (selected.size !== 1 || debugging.value) return
+  if (selected.size !== 1 || debugging.value || driverDownloading.value) return
+  if (!(await ensureDriverReady())) return
   const caseId = [...selected][0]
   debugging.value = true
   try {
@@ -1771,6 +1868,29 @@ function errorText(error) {
 
 <style scoped>
 .run-page { height: calc(100dvh - 132px); }
+/* 当前项目 + Chrome/驱动版本对照：和 list-sub 同一行距，不抢标题。 */
+.run-env-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.run-env-proj b { color: var(--ink-2); font-weight: 600; }
+.run-env-act {
+  border: 0;
+  background: none;
+  padding: 0 2px;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.run-env-act:hover { color: var(--accent-hover); }
+.run-env-act:disabled { color: var(--muted); cursor: default; }
 /* 从「生成脚本」跳过来时的定位条：说明勾了哪个文件，并给一个重扫的出口。
    找不到文件换成警告色——静默退化会让人以为是自己点错了。 */
 .run-focus {

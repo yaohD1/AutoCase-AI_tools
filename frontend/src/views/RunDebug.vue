@@ -141,17 +141,24 @@
         <span class="rd-ai-meta">
           {{ analysis.model || '（未记录模型）' }}<template v-if="analysis.elapsed"> · {{ analysis.elapsed }}s</template>
         </span>
-        <!-- 失败画面：模型看到的就是这一张。放在头行最右，不占高度；点开看原图，
-             对不上结论时能立刻发现是「模型看错了图」还是「结论本身错」。 -->
-        <a v-if="shotUrl && !shotBroken" class="rd-ai-shot" :href="shotUrl" target="_blank"
+        <!-- 模型看到的画面：失败前最近几步的截图（按顺序）+ 失败瞬间截图。放在头行最右，
+             不占高度；点开看原图，对不上结论时能立刻发现是「模型看错了图」还是「结论本身错」。
+             老记录没有 shots 数组时退回原来的单张 shotUrl。 -->
+        <div v-if="aiShots.length" class="rd-ai-shots">
+          <a v-for="item in aiShots" :key="item.order" class="rd-ai-shot" :href="item.url"
+             target="_blank" rel="noopener" :title="item.tip">
+            <img :src="item.url" :alt="item.label || '截图'" />
+          </a>
+        </div>
+        <a v-else-if="shotUrl && !shotBroken" class="rd-ai-shot" :href="shotUrl" target="_blank"
            rel="noopener" :title="shotTip">
           <img :src="shotUrl" alt="失败截图" @error="shotBroken = true" />
         </a>
-        <span v-if="shotUrl && analysis.vision === false" class="rd-ai-shot-note">模型未看图</span>
+        <span v-if="(aiShots.length || shotUrl) && analysis.vision === false" class="rd-ai-shot-note">模型未看图</span>
       </header>
 
       <div v-if="analysis.status === 'running'" class="rd-ai-pending">
-        把这一行的现场（错误、脚本原文、失败截图、定位探测）交给模型，通常 20~60 秒。分析不写脚本，只给结论。
+        把这一行的现场（错误、脚本原文、失败前几步截图、失败截图、定位探测）交给模型，通常 20~60 秒。分析不写脚本，只给结论。
       </div>
       <div v-else-if="analysis.status === 'failed'" class="rd-ai-pending bad">
         {{ analysis.error || '分析失败，稍后再试一次' }}
@@ -162,7 +169,7 @@
              模型只负责把报错翻成人话、解释为什么、给方向。 -->
         <p v-if="errorMeaning" class="rd-ai-line">
           <span class="rd-ai-k">报错</span>
-          <span class="rd-ai-mean">{{ errorMeaning }}</span>
+          <span class="rd-ai-mean" v-html="errorMeaningHtml"></span>
         </p>
         <div v-if="loc" class="rd-ai-line">
           <span class="rd-ai-k">位置</span>
@@ -177,11 +184,15 @@
         </div>
         <p v-if="probeFacts" class="rd-ai-line">
           <span class="rd-ai-k">定位</span>
-          <span class="rd-ai-probe">{{ probeFacts }}</span>
+          <span class="rd-ai-probe" v-html="probeFactsHtml"></span>
+        </p>
+        <p v-if="toastFacts" class="rd-ai-line">
+          <span class="rd-ai-k">提示</span>
+          <span class="rd-ai-probe" v-html="toastFactsHtml"></span>
         </p>
         <p class="rd-ai-line">
           <span class="rd-ai-k">原因</span>
-          <span class="rd-ai-reason">{{ causeText || '（模型没有给出结论）' }}</span>
+          <span class="rd-ai-reason" v-html="causeHtml || '（模型没有给出结论）'"></span>
         </p>
 
         <div v-if="analysis.fixes && analysis.fixes.length" class="rd-ai-line">
@@ -190,8 +201,9 @@
             <div v-for="(fix, i) in analysis.fixes" :key="i" class="rd-ai-fix-row">
               <span class="rd-ai-num">{{ FIX_NUM[i] || i + 1 }}</span>
               <span class="rd-ai-fix-text">
-                {{ fix.label }}
-                <span v-if="fix.advice" class="rd-ai-sep">·</span>{{ fix.advice }}
+                <b v-if="fix.label" class="rd-ai-fix-label">{{ fix.label }}</b>
+                <span v-if="fix.advice" class="rd-ai-sep">·</span>
+                <span v-if="fix.advice" class="rd-ai-fix-advice">{{ fix.advice }}</span>
               </span>
             </div>
           </div>
@@ -760,6 +772,55 @@ const locCall = computed(() => {
   if (!item || item.in_case || !item.case_line) return ''
   return `用例第 ${item.case_line} 行调用`
 })
+// AI 文本里最值得一眼看到的词：界面和脚本里的关键字、变量、定位、提示原文。
+// 只做「转义后再包一层 span」，不解析 Markdown/HTML，模型输出的标签不会生效。
+function escapeText(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+// 关键字名（Click Element / Input Text / Wait Until ... 这些 SeleniumLibrary 常见词）、
+// Robot 变量、XPath 定位。只认固定词表，避免把普通英文单词加粗；
+// 匹配对象是转义后的文本，所以 &{x} 在这里是 &amp;{x}。
+const AI_KEYWORDS = [
+  'Click Element', 'Click Link', 'Click Button', 'Click Image', 'Double Click Element',
+  'Input Text', 'Input Password', 'Press Keys', 'Press Key', 'Select Checkbox',
+  'Unselect Checkbox', 'Select From List By Value', 'Select From List By Label',
+  'Select From List By Index', 'Wait Until Element Is Visible',
+  'Wait Until Element Is Not Visible', 'Wait Until Element Contains',
+  'Wait Until Element Is Enabled', 'Wait Until Element Is Not Enabled',
+  'Wait Until Page Contains', 'Wait Until Page Contains Element',
+  'Wait Until Page Does Not Contain', 'Wait Until Keyword Succeeds',
+  'Element Should Be Visible', 'Element Should Not Be Visible', 'Element Should Contain',
+  'Element Should Not Contain', 'Element Text Should Be', 'Element Should Be Enabled',
+  'Element Should Be Disabled', 'Element Should Be Focused', 'Element Attribute Value Should Be',
+  'Page Should Contain Element', 'Page Should Not Contain Element', 'Get Text', 'Get Value',
+  'Get Element Attribute', 'Scroll Element Into View', 'Drag And Drop', 'Mouse Over', 'Focus',
+  'Run Keyword If', 'Run Keyword And Return Status', 'Run Keyword And Ignore Error',
+  'Run Keywords', 'Open Browser', 'Close Browser', 'Close All Browsers',
+  'Maximize Browser Window', 'Capture Page Screenshot', 'Go To', 'Sleep', 'Set Selenium Speed',
+  'Set Selenium Implicit Wait', 'Set Selenium Timeout',
+  'Register Keyword To Run On Failure', 'Switch Window', 'Switch Frame',
+  'Input Text Into Alert', 'Choose File'
+].map(word => word.replace(/ /g, '\\s+')).join('|')
+const KEYWORD_RE = new RegExp(
+  '(\\$\\{[^}]{1,60}\\}|&amp;\\{[^}]{1,60}\\}|@\\{[^}]{1,60}\\}|\\b(?:'
+    + AI_KEYWORDS
+    + ')\\b|//(?:tbody|html|div|span|button|input|a|li|ul|tr|td|i|label|select|option)\\b[^\\s，。；、"\'<>]{2,})',
+  'g'
+)
+function prettyAiText(raw) {
+  const text = String(raw || '')
+  if (!text) return ''
+  const esc = escapeText(text)
+  return esc
+    .replace(KEYWORD_RE, (match) => `<b class="rd-kw">${match}</b>`)
+    .replace(/(「[^」]{1,40}」)/g, '<b class="rd-quote">$1</b>')
+}
+const errorMeaningHtml = computed(() => prettyAiText(errorMeaning.value))
+const causeHtml = computed(() => prettyAiText(causeText.value))
 // 失败瞬间探测（listener 写 probe.json，后端随 /debug/<id> 轮询带回）：
 // 压成一行说明原定位在失败那一刻命中几个、是否可见/被遮挡。
 const probe = computed(() => state.value.probe || analysis.value?.probe || null)
@@ -786,6 +847,25 @@ const probeFacts = computed(() => {
   }
   return text
 })
+const probeFactsHtml = computed(() => prettyAiText(probeFacts.value))
+// 失败前页面弹出过的提示（listener 在页面里采集）：截图看不到时也能还原业务报错。
+const toastFacts = computed(() => {
+  const list = probe.value?.toasts
+  if (!Array.isArray(list) || !list.length) return ''
+  // 同一条提示可能弹多次（重复点击保存），只看最近几条并去重。
+  const seen = new Set()
+  const picked = []
+  for (const item of list.slice(-3).reverse()) {
+    if (!item || !item.text || seen.has(item.text)) continue
+    seen.add(item.text)
+    picked.unshift(item)
+  }
+  return picked.map(item => {
+    const where = item.step_no ? `（第 ${item.step_no} 步${item.keyword ? ' ' + item.keyword : ''}）` : ''
+    return `「${item.text}」${where}`
+  }).join('；')
+})
+const toastFactsHtml = computed(() => prettyAiText(toastFacts.value))
 // 固定枚举的诊断标签（后端按探测事实 + AI 分类映射），颜色按 tag_kind 分大类。
 const diagnosisTag = computed(() => (analysis.value?.tag || '').trim())
 const diagnosisKind = computed(() => (analysis.value?.tag_kind || '').trim())
@@ -818,9 +898,21 @@ watch(shotUrl, () => { shotBroken.value = false })
 const shotTip = computed(() => (analysis.value?.vision === false
   ? '失败时的画面。当前模型没有开启图片输入，这次结论只依据文字'
   : '失败时的画面，AI 分析参考的就是这一张；点开看原图'))
+// 后端按「失败前几步完成后 + 失败瞬间」的顺序给 shots，这里拼成可点的缩略图。
+const aiShots = computed(() => {
+  const list = analysis.value?.shots
+  if (!Array.isArray(list) || !list.length || !runId.value) return []
+  const blind = analysis.value?.vision === false
+  return list.filter(item => item && item.path).slice(0, 4).map(item => ({
+    ...item,
+    url: api.testRunArtifactUrl(runId.value, item.path),
+    tip: `${item.label || '截图'}${item.step_name ? ` · ${item.step_name}` : ''}`
+      + (blind ? '（当前模型没有开启图片输入，这次结论只依据文字）' : '；AI 分析参考的就是这张画面，点开看原图'),
+  }))
+})
 const analysisHint = computed(() => (analyzing.value || analysisRunning.value
   ? '正在分析，别重复点'
-  : '让模型看这一步的错误、脚本原文和失败截图，给出原因和改法（不改脚本）'))
+  : '让模型看这一步的错误、脚本原文和失败前几步截图，给出原因和改法（不改脚本）'))
 
 async function analyzeFailure() {
   if (analyzing.value || analysisRunning.value || !runId.value) return
@@ -1797,6 +1889,8 @@ onBeforeUnmount(() => {
 }
 /* 失败截图缩略图：24px 见方，只证明「分析时看的是这张」，要看细节点开原图。
    放头行是为了不把面板撑高——用户要的是结论，不是一张图占掉三行。 */
+/* 多张截图并排（失败前几步 + 失败瞬间）。最多 4 张 × 24px，仍只占头行一排。 */
+.rd-ai-shots { flex: none; display: flex; align-items: center; gap: 4px; }
 .rd-ai-shot {
   flex: none; width: 24px; height: 24px; border-radius: 4px; overflow: hidden;
   border: 1px solid var(--line-soft); background: var(--bg-sunken);
@@ -1814,6 +1908,14 @@ onBeforeUnmount(() => {
 .rd-ai-mean { font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
 /* 原因是这一段的主体：正常字重、行高放宽。一百多字加粗会压成一坨。 */
 .rd-ai-reason { font-size: 13px; color: var(--ink); line-height: 1.8; }
+/* AI 文本里的关键字/变量/定位/提示原文：只加粗提亮，不换颜色和底色——一段话里
+   被包起来的词太多会花，3~6 个刚好看得出来。 */
+.rd-ai-reason :deep(.rd-kw), .rd-ai-mean :deep(.rd-kw), .rd-ai-probe :deep(.rd-kw) {
+  font-weight: 600; color: var(--ink);
+}
+.rd-ai-reason :deep(.rd-quote), .rd-ai-probe :deep(.rd-quote) {
+  font-weight: 600; color: var(--ink);
+}
 .rd-ai-probe { font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
 .rd-ai-loc { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .rd-ai-file { font-size: 12.5px; line-height: 1.6; color: var(--ink-2); word-break: break-all; }
@@ -1834,6 +1936,7 @@ onBeforeUnmount(() => {
 .rd-ai-fix-row { display: flex; gap: 6px; font-size: 12.5px; line-height: 1.7; color: var(--ink-2); }
 .rd-ai-num { flex: none; font-size: 11.5px; line-height: 1.85; color: var(--accent-ink); }
 .rd-ai-fix-text { min-width: 0; }
+.rd-ai-fix-label { font-weight: 600; color: var(--ink); }
 .rd-ai-sep { margin: 0 4px; color: var(--faint); }
 .rd-ai-more {
   margin: 8px 0 0 36px; padding: 0; border: 0; background: transparent;

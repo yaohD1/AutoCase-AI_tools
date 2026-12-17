@@ -13,6 +13,7 @@
 import json
 import logging
 import re
+import shutil
 import threading
 import time
 from datetime import datetime
@@ -28,13 +29,15 @@ logger = logging.getLogger(__name__)
 MAX_CONTEXT_LINES = 60
 MAX_KEYWORD_LINES = 200
 MAX_STEPS = 14
+# 失败前最多带几张「步骤完成后」的截图：再多图会把注意力分散，总图数 = 3 + 1 张失败图。
+PREV_STEP_SHOTS = 3
 # 一次 20～60 秒（带截图更慢），HTTP 请求扛不住，所以异步 + 轮询。
 ASK_TIMEOUT = 180
 
 # 面板按四段显示：报错翻译（一句）、位置（服务端算）、原因（一段）、改法（方向）。
 # 长度靠代码裁，不指望模型自觉：实测提示词写「不超过 40 字」，模型仍会给 200 字。
 LIMIT_ERROR_MEANING = 120  # 报错翻成人话
-LIMIT_CAUSE = 420          # 为什么报这个错（一段话，允许展开因果链）
+LIMIT_CAUSE = 180          # 为什么报这个错：直接给根因，不写流程叙述
 LIMIT_EVIDENCE = 3         # 依据最多几条
 LIMIT_EVIDENCE_CHAR = 50   # 每条依据多少字
 LIMIT_FIXES = 2            # 建议最多几条
@@ -56,10 +59,16 @@ SYSTEM_PROMPT = (
     '\n'
     '材料：框架与环境、用例与文件、失败步骤与耗时、失败关键字链、错误原文、\n'
     '出错行上下文、该关键字的全文、最近几步及其状态、可能的失败瞬间定位探测 probe；\n'
-    '可能附一张失败截图。\n'
+    '可能附多张截图，顺序与 packet 里的 screenshots 一致：前面几张是失败前最近几步\n'
+    '完成后、下一步开始前截的画面（label 标明「第 N 步完成后」），最后一张是失败瞬间。\n'
     '`probe` 是失败瞬间在当前页面重查原定位的结果：ok / locator / source / count /\n'
     'matches[{visible, enabled, covered, covered_by, text, role, name, tag}] / page{url,title}，\n'
     'ok=false 时看 error。它是页面侧事实（没有 DOM），优先于截图里的猜测。\n'
+    '`probe.toasts` 是失败前页面实际弹出过的提示（toast/snackbar）记录，每条含\n'
+    'text / time / step_no / keyword：toast 可能几十秒前就消失、截图里看不到，\n'
+    '只要 toasts 里有，就是页面确实弹过这条提示。它与截图不一致（截图是干净的）时，\n'
+    '业务是否失败以 toasts 为准；若出现明确业务报错（如「网元名称不可重复」），必须\n'
+    '原文引用并把根因归到出现它的 step_no/keyword（即使该步状态是 ok）。\n'
     '`keyword_file` 出现时，出错行和关键字全文都来自那个文件（资源文件），不是用例文件。\n'
     '另外还会给：file_imports（出错文件的 Library / Resource / Variables 导入，带行号）、\n'
     'library_imports（这些 Library 在**运行时**能不能加载：每条 {name, line, ok, error}，\n'
@@ -81,6 +90,9 @@ SYSTEM_PROMPT = (
     '硬规则：\n'
     '1. 有截图就先看截图。画面能看到的（遮住按钮的弹窗/菜单/遮罩、加载中、空白页、\n'
     '   弹窗没关、跳到别的页）以画面为准，别只凭报错猜。画面里没有异常再按报错判断。\n'
+    '   步骤状态 ok 只表示关键字没抛异常，不代表业务成功。先逐张看失败前的截图：\n'
+    '   若画面里出现明确错误提示（红色 toast、弹窗、校验信息等），即使该步状态为 ok，\n'
+    '   也要把根因归到那一步的业务失败，并原文引用画面里的提示文字（如「网元名称不可重复」）。\n'
     '   若带 probe（失败瞬间重查原定位的结果），元素在不在/命中几个/可见/禁用/被遮挡\n'
     '   以 probe 为准，不要只凭截图判断：count=0 是原定位没匹配到元素；count>1 是定位不唯一；\n'
     '   count=1 时看 matches[0] 的 visible（false=不可见）、covered（true=被遮挡，covered_by 是谁）、\n'
@@ -118,17 +130,17 @@ SYSTEM_PROMPT = (
     '字段（按这个顺序理解，长度是硬上限）：\n'
     '  error_meaning: 第 1 段「报错翻译」。把 error 原文翻成一句人话，不超过 80 字。\n'
     '    要说清「哪个元素/什么操作、在什么条件下、没成功」，不要只写「元素未找到」。\n'
-    '  cause: 第 3 段「为什么报这个错」。一段话，120~260 字，必须把报错和给出的代码对上：\n'
-    '    这一步的代码要做什么 → 实际发生了什么（结合耗时、关键字链、截图）→\n'
-    '    为什么会对不上（定位写错 / 页面还没到 / 元素被遮住 / 上一步没生效 / 数据不对）→\n'
-    '    哪条材料能支持这个判断。可以点出关键代码片段（几个词），但不要整段照抄；\n'
-    '    材料不足时直接说「从现有材料只能确定到这里」，不要编。\n'
+    '  cause: 第 3 段「为什么报这个错」。直接说根因，1~2 句、不超过 100 字。\n'
+    '    先点明真正的失败原因（例如「新增网元点了确定但重名，页面提示『网元名称不可重复』，\n'
+    '    弹窗没关挡住了左侧菜单」），再补一句证据即可。不要复述步骤流程（「第N步之后…流程进入…」）、\n'
+    '    不要描述报错本身、不要列排查过程。材料不足时直接说「从现有材料只能确定到这里」，不要编。\n'
     '  fixes: 第 4 段「推荐的改法」。1~2 条，按「最可能先试」排序，每项 {label, advice}：\n'
     '    label 是一个动作（不超过 16 字，动词开头，例如「重新录制这一步的定位」\n'
     '    「点击前先关掉提示弹窗」「修正登录前置步骤」）；\n'
     '    advice 一句话说清这个动作解决什么（不超过 50 字）。\n'
     '    只给方向，不要写 XPath/CSS 补丁，不要给 before/after 代码。\n'
     '  category: 定位失效 / 元素状态 / 等待时序 / 环境不可达 / 前置条件缺失 / 断言过期 / 脚本实现错误 / 测试数据问题 / 其它\n'
+    '    若上一步截图显示业务报错（重名/校验失败等），按性质归到「测试数据问题」或「前置条件缺失」。\n'
     '  verdict: script（要改脚本）/ env（环境或站点）/ data（测试数据）/ unknown\n'
     '  evidence: 最多 3 条、每条不超过 40 字。只写界面上看不到、但材料里能验证的事实\n'
     '    （例如「这一步只花了 518ms，等待没有真正执行」「上一步刚点过保存」）。禁止抄报错原文和代码行。\n'
@@ -225,12 +237,17 @@ def folder_of(run_id):
 def _work(app, run_id, model):
     started = time.monotonic()
     folder = folder_of(run_id)
-    shots = _shots(folder)
+    failure_shots = _shots(folder)
     try:
         with app.app_context():
             state = _read_state(folder)
             if not state:
                 raise AnalyzeError('这次调试执行不存在或已被清理')
+            images = _analysis_shots(folder, state)
+            shot_paths = [item['path'] for item in images]
+            # 先记下截图清单：即使后面模型调用/解析抛异常，异常分支也能展示「本该看哪几张」。
+            _write(folder, dict(_read(folder / 'analysis.json') or {},
+                                shots=_shots_meta(folder, images)))
             # 浏览器/驱动层面的环境失败不交给模型：问一遍只会得到「改脚本」，
             # 这是旧驱动配新 Chrome 的命令被拒，与这一行脚本无关。
             from app.services.recording import chromedriver
@@ -238,14 +255,15 @@ def _work(app, run_id, model):
                 item = _env_reply(state.get('error') or '', folder_of(run_id))
                 item['location'] = _location(state)
             else:
-                packet = _packet(folder, state)
-                reply, vision = _ask(packet, model, shots)
+                packet = _packet(folder, state, images)
+                reply, vision = _ask(packet, model, shot_paths)
                 item = _normalize(reply, state.get('error') or '')
                 item['location'] = _location(state)
                 # 标签和探测摘要都由服务端算好：不交给模型自由发挥，前端也不重算。
                 item['tag'], item['tag_kind'] = _tag_of(packet.get('probe'), item.get('category'))
                 item['probe'] = _probe_summary(packet.get('probe'))
                 item['_vision'] = vision
+            item['_shots'] = _shots_meta(folder, images)
     except Exception as exc:  # noqa: BLE001 - 线程里的异常必须落盘，否则界面永远转圈
         data = _read(folder / 'analysis.json') or {}
         data.update({'status': 'failed',
@@ -253,7 +271,8 @@ def _work(app, run_id, model):
                      'tag': '',
                      'tag_kind': '',
                      'probe': _probe_summary(_read_probe(folder)),
-                     'shot': _shot_rel(folder, shots),
+                     'shot': _shot_rel(folder, failure_shots),
+                     'shots': _read_shots_meta(folder),
                      'finished_at': _now(),
                      'elapsed': round(time.monotonic() - started, 1)})
         _write(folder, data)
@@ -262,7 +281,8 @@ def _work(app, run_id, model):
         data.update({'status': 'done', 'model': model, 'error': None,
                      # 这次分析到底看没看画面：前端据此标注，避免把「只看文字」
                      # 的结论当成「看过截图」的结论。环境短路不需要模型，也没看图。
-                     'shot': _shot_rel(folder, shots),
+                     'shot': _shot_rel(folder, failure_shots),
+                     'shots': item.pop('_shots', []),
                      'vision': item.pop('_vision', False),
                      'finished_at': _now(),
                      'elapsed': round(time.monotonic() - started, 1)})
@@ -270,6 +290,14 @@ def _work(app, run_id, model):
     finally:
         with _LOCK:
             _ACTIVE.discard(run_id)
+
+
+def _read_shots_meta(folder):
+    """异常分支兜底：读一下 state，尽量把现有截图清单标上；读取失败返回空列表。"""
+    try:
+        return _shots_meta(folder, _analysis_shots(folder, _read_state(folder)))
+    except Exception:  # noqa: BLE001 - 兜底信息，算不出就不给
+        return []
 
 
 def _env_reply(error, folder=None):
@@ -335,8 +363,12 @@ def _ask(packet, model, images):
 
 # ---------------------------------------------------------------- 现场
 
-def _packet(folder, state):
-    """组装这一行的现场。取不到的材料只是缺席，不阻断。"""
+def _packet(folder, state, images=None):
+    """组装这一行的现场。取不到的材料只是缺席，不阻断。
+
+    images 是 _analysis_shots 的返回：有图时把元数据（不含路径）写进
+    packet['screenshots']，模型据此把第几张图和第几步对上。
+    """
     frame = state.get('frame') or {}
     error = (state.get('error') or '').strip()
     lineno = _int(frame.get('lineno'))
@@ -433,6 +465,19 @@ def _packet(folder, state):
     probe = _read_probe(folder)
     if probe:
         packet['probe'] = probe
+    if images:
+        packet['screenshots'] = [
+            {'order': item['order'], 'kind': item['kind'], 'step_no': item['step_no'],
+             'label': item['label'], 'step_name': item['step_name']}
+            for item in images
+        ]
+    toasts = (probe or {}).get('toasts') if isinstance(probe, dict) else None
+    if isinstance(toasts, list) and toasts:
+        packet['toasts'] = [
+            {'text': str(item.get('text') or ''), 'time': str(item.get('time') or ''),
+             'step_no': item.get('step_no'), 'keyword': str(item.get('keyword') or '')}
+            for item in toasts if isinstance(item, dict) and item.get('text')
+        ]
     return packet
 
 
@@ -539,14 +584,78 @@ def _read_script(workspace, rel_file):
 
 
 def _shots(folder):
-    """Selenium 失败时留下的截图。只带最近一张：多张会把提示词撑爆，也容易看混。"""
+    """失败瞬间截图。只带最近一张：多张会把提示词撑爆，也容易看混。
+
+    优先用 listener 自己写的 debug/shots/failure.png（项目把截图目录配到
+    ./screenshots/ 时 Selenium 的图不在 rf-0/ 下）；没有再找 rf-0/ 里的
+    selenium-screenshot-*.png，最后向工作区 screenshots/ 目录按时间兜底。
+    """
+    folder = Path(folder)
+    own = folder / 'shots' / FAILURE_SHOT_NAME
+    if own.is_file():
+        return [str(own)]
     shots = list((folder.parent / 'rf-0').glob('selenium-screenshot-*.png'))
-    if not shots:
-        return []
-    # 按修改时间取最新，不能按文件名：字符串里 `-10.png` 排在 `-9.png` 前面，
-    # 多失败几次就会把上一次的画面当成这一次的现场交出去。
-    shots.sort(key=lambda path: path.stat().st_mtime)
-    return [str(shots[-1])]
+    shots = [p for p in shots if _fresh(p, folder)]
+    if shots:
+        # 按修改时间取最新，不能按文件名：字符串里 `-10.png` 排在 `-9.png` 前面，
+        # 多失败几次就会把上一次的画面当成这一次的现场交出去。
+        shots.sort(key=lambda path: path.stat().st_mtime)
+        return [str(shots[-1])]
+    fallback = _workspace_failure_shot(folder)
+    return [str(fallback)] if fallback else []
+
+
+FAILURE_SHOT_NAME = 'failure.png'
+
+
+def _fresh(path, folder):
+    """文件修改时间不早于本次调试开始（state.json 落盘时间附近），避免拿到旧图。"""
+    try:
+        state = _read_state(folder)
+        started = state.get('started_at') or state.get('created_at') or ''
+        if started:
+            cutoff = datetime.strptime(str(started)[:19], '%Y-%m-%d %H:%M:%S').timestamp() - 5
+            return path.stat().st_mtime >= cutoff
+    except (OSError, ValueError, TypeError):
+        pass
+    return True
+
+
+def _workspace_failure_shot(folder):
+    """项目自定义了 screenshot_root_directory=./screenshots/ 时，失败图落在工作区。"""
+    folder = Path(folder)
+    state = _read_state(folder)
+    workspace = state.get('workspace') or ''
+    if not workspace:
+        return None
+    root = Path(workspace)
+    candidates = []
+    for pattern in ('screenshots/selenium-screenshot-*.png',
+                    'rf-0/selenium-screenshot-*.png'):
+        try:
+            candidates.extend(root.glob(pattern))
+        except OSError:
+            continue
+    candidates = [p for p in candidates if _fresh(p, folder)]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda path: path.stat().st_mtime)
+    chosen = candidates[-1]
+    try:
+        root_res = root.resolve()
+        dest_root = folder.parent.resolve()
+        if root_res == dest_root or root_res in dest_root.parents:
+            return chosen
+    except OSError:
+        pass
+    # 工作区不在运行目录里：复制一份到 debug/shots/failure.png，前端/产物接口才能读。
+    target = folder / 'shots' / FAILURE_SHOT_NAME
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(str(chosen), str(target))
+        return target
+    except OSError:
+        return None
 
 
 def _shot_rel(folder, images):
@@ -561,6 +670,88 @@ def _shot_rel(folder, images):
         return Path(images[-1]).relative_to(folder.parent).as_posix()
     except ValueError:
         return ''
+
+
+def _step_shot_sort_key(path):
+    """`step-0002.png` 按数字排序；解析不出数字的排到最前（旧/异常文件）。"""
+    match = _STEP_SHOT_RE.search(Path(path).name)
+    try:
+        return int(match.group(1)) if match else -1
+    except ValueError:
+        return -1
+
+
+_STEP_SHOT_RE = re.compile(r'^step-(\d+)\.png$')
+
+
+def _analysis_shots(folder, state):
+    """给 AI 的截图清单：失败前最近几步「完成后」的画面 + 失败瞬间画面，按顺序。
+
+    每项 {path(绝对), kind('step'|'failure'), step_no, label, step_name}；
+    空文件/不存在的跳过。失败瞬间图沿用 SeleniumLibrary 留下的最近一张
+    selenium-screenshot-*.png（没有就只给步骤图）。
+    """
+    folder = Path(folder)
+    out = []
+    step_dir = folder / 'shots'
+    if step_dir.is_dir():
+        steps = sorted(step_dir.glob('step-*.png'), key=_step_shot_sort_key)
+        for path in steps[-PREV_STEP_SHOTS:]:
+            no = _step_shot_sort_key(path)
+            if no <= 0:
+                continue
+            try:
+                if path.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+            out.append({
+                'path': str(path),
+                'kind': 'step',
+                'step_no': no,
+                'label': '第 %d 步完成后' % no,
+                'step_name': _step_name(state.get('steps') or [], no),
+            })
+    failure = _shots(folder)
+    if failure:
+        current = _int(state.get('current'))
+        stage = state.get('stage') or ''
+        label = '失败瞬间'
+        if stage and stage in STAGE_NAME:
+            label = '失败瞬间（%s）' % STAGE_NAME[stage]
+        try:
+            if Path(failure[0]).stat().st_size > 0:
+                out.append({
+                    'path': failure[0],
+                    'kind': 'failure',
+                    'step_no': current,
+                    'label': label,
+                    'step_name': _step_name(state.get('steps') or [], current) if current else '',
+                })
+        except OSError:
+            pass
+    for order, item in enumerate(out, 1):
+        item['order'] = order
+    return out
+
+
+def _shots_meta(folder, shots):
+    """截图清单元数据（不含绝对路径），写进 analysis.json 给前端展示缩略图。"""
+    out = []
+    for item in shots or []:
+        try:
+            rel = Path(item['path']).relative_to(Path(folder).parent).as_posix()
+        except ValueError:
+            rel = ''
+        out.append({
+            'order': item['order'],
+            'path': rel,
+            'kind': item['kind'],
+            'step_no': item['step_no'],
+            'label': item['label'],
+            'step_name': item['step_name'],
+        })
+    return out
 
 
 # ---------------------------------------------------------------- 失败瞬间探测与诊断标签
@@ -618,6 +809,19 @@ def _probe_summary(probe):
     """放进 analysis.json 的探测摘要（也作为响应给前端）。"""
     if not isinstance(probe, dict):
         return None
+    toasts = []
+    for item in probe.get('toasts') or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get('text') or '').strip()
+        if not text:
+            continue
+        toasts.append({
+            'text': text,
+            'time': str(item.get('time') or ''),
+            'step_no': item.get('step_no'),
+            'keyword': str(item.get('keyword') or ''),
+        })
     return {
         'ok': bool(probe.get('ok')),
         'error': str(probe.get('error') or ''),
@@ -626,6 +830,7 @@ def _probe_summary(probe):
         'count': probe.get('count'),
         'matches': probe.get('matches') or [],
         'page': probe.get('page') or {},
+        'toasts': toasts,
     }
 
 

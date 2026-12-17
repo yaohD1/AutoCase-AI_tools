@@ -300,6 +300,10 @@ def _latest_shot(folder):
     """
     root = Path(folder).parent
     try:
+        # listener 失败瞬间自己留的图优先：项目自定义截图目录时 rf-0/ 里可能没有。
+        own = Path(folder) / 'shots' / 'failure.png'
+        if own.is_file():
+            return own.relative_to(root).as_posix()
         shots = list((root / 'rf-0').glob('selenium-screenshot-*.png'))
         if not shots:
             return ''
@@ -448,6 +452,8 @@ class DebugRun:
             # 工作区也要落盘：失败后点「AI 分析」要回读脚本原文，而那时可能已经
             # 不是内存里那个 DebugRun 了（重启过后只能从 state.json 重建）。
             'workspace': str(self.workspace) if self.workspace else '',
+            # 本次调试开始时间：分析失败截图时用来区分本轮新图和上一轮残留的旧图。
+            'started_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         })
         _atomic_write(self.dir / 'control.json', {'mode': self.mode, 'rev': self.rev,
                                                   'stop': False, 'breaks': []})
