@@ -36,6 +36,7 @@
         <span class="rd-sub">{{ state.test || '（未命名用例）' }}</span>
       </div>
       <span :class="['rd-badge', state.status]">{{ statusText }}</span>
+      <span v-if="elapsedText" class="rd-elapsed" title="本次调试总耗时（含单步/断点等待）">耗时 {{ elapsedText }}</span>
       <span v-if="breakCount" class="rd-badge brk" :title="`断点在第 ${[...breaks].join('、')} 步`">
         ● {{ breakCount }} 个断点
       </span>
@@ -936,8 +937,18 @@ const doneCount = computed(() => (state.value.steps || [])
 
 const STATUS_TEXT = {
   starting: '准备中', running: '运行中', paused: '已暂停', breakpoint: '断点',
-  failed: '失败', done: '已完成', stopped: '已停止', timeout: '执行超时', error: '执行异常',
+  failed: '失败', done: '已通过', stopped: '已停止', timeout: '执行超时', error: '执行异常',
 }
+// 调试总耗时：只在终态有值（后端在进入 done/failed/stopped/timeout/error 时落盘）。
+// 超过 60 秒写成「1m23s」，不四舍五入到小数点——一眼要能看出大概跑了多久。
+const elapsedText = computed(() => {
+  const ms = Number(state.value.elapsed_ms)
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  const sec = ms / 1000
+  if (sec < 60) return `${sec.toFixed(1)}s`
+  const min = Math.floor(sec / 60)
+  return `${min}m${String(Math.round(sec - min * 60)).padStart(2, '0')}s`
+})
 // 前置/后置不占步骤号（它不在用例正文里），失败时 current 还是 0。
 // 不换成这套名字，界面会显示「第 0 步失败」——比没有信息更让人困惑。
 const STAGE_TEXT = {
@@ -1765,6 +1776,7 @@ onBeforeUnmount(() => {
 .rd-badge.done { background: #eaf5ee; color: var(--ok); }
 .rd-badge.warn { background: #fdf3e3; color: #8a5a12; }
 .rd-badge.brk { background: var(--danger-soft); color: var(--danger); }
+.rd-elapsed { font-size: 11.5px; color: var(--muted); white-space: nowrap; flex: none; }
 
 .rd-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
 

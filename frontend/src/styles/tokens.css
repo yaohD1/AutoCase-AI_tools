@@ -29,6 +29,9 @@
   --bg-hover: rgba(0, 0, 0, .035);
   --bg-active: rgba(0, 0, 0, .055);
   --bg-inverse: #15181d;
+  /* 页底微光：顶栏下方一层极淡的提亮，让平涂的灰底有纵深。
+     面积很大、透明度很低，只在 el-main 上铺一次，不跟着卡片滚动。 */
+  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(255, 255, 255, .86), rgba(255, 255, 255, 0) 72%);
 
   /* 文字 */
   --ink: #15181d;          /* 正文、当前值 */
@@ -85,6 +88,9 @@
   /* 投影分三档：弹窗最重、主按钮带品牌色、页面级白卡只有 1px。
      卡片这层只负责把白卡从页底上「提」起来一点点，不参与层级表达。 */
   --shadow-card: 0 1px 2px rgba(16, 24, 40, .05);
+  /* 大块工作面板的抬升：一圈很浅的近影 + 一层向下拉开的长影。
+     只用 --shadow-card 的话，整块面板贴在页底上分不出前后。 */
+  --shadow-shell: 0 1px 2px rgba(16, 24, 40, .05), 0 18px 40px -24px rgba(16, 24, 40, .28);
   --shadow-dialog: 0 40px 90px -44px rgba(16, 24, 40, .45);
   --shadow-primary: 0 1px 2px rgba(0, 113, 227, .2);
   --shadow-primary-hover: 0 3px 10px rgba(0, 113, 227, .26);
@@ -139,6 +145,7 @@
   --bg-hover: rgba(255, 255, 255, .05);
   --bg-active: rgba(255, 255, 255, .085);
   --bg-inverse: #e6eaf2;
+  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(78, 128, 200, .16), rgba(0, 0, 0, 0) 72%);
 
   --ink: #e6eaf2;
   --ink-2: #c3cbd8;
@@ -185,6 +192,7 @@
 
   /* 暗色下卡片不加投影：页底本来就比卡片暗，再加一层黑只会糊成一团 */
   --shadow-card: none;
+  --shadow-shell: 0 22px 46px -28px rgba(0, 0, 0, .85);
   --shadow-dialog: 0 40px 90px -44px rgba(0, 0, 0, .8);
   --shadow-primary: 0 1px 2px rgba(0, 0, 0, .35);
   --shadow-primary-hover: 0 3px 10px rgba(10, 132, 255, .22);

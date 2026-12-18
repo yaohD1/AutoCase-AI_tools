@@ -12,9 +12,11 @@ from flask import Blueprint, Response, current_app, jsonify, request, send_file
 from werkzeug.utils import secure_filename
 
 from app.models import db
+from app.models.project_memory import ProjectMemory
+from app.models.recording_generation import RecordingGeneration
 from app.models.test_run import TestRun
 from app.services import debug_dock, debug_panel
-from app.services.recording import debug_analysis, diagnose, report_html, runner
+from app.services.recording import chromedriver, debug_analysis, diagnose, report_html, runner
 
 testrun_bp = Blueprint('testrun', __name__)
 logger = logging.getLogger(__name__)
@@ -72,6 +74,212 @@ def list_cases():
     })
 
 
+def _cached_drivers(chrome_version=None):
+    """共享缓存里的驱动清单，附「是否匹配当前 Chrome」与「是否正在使用」。"""
+    active = runner.active_driver_versions()
+    chrome_major = chromedriver.major(chrome_version) if chrome_version is not None \
+        else chromedriver.major(chromedriver.chrome_version())
+    out = []
+    for item in chromedriver.list_cached():
+        row = dict(item)
+        row['matches_chrome'] = bool(chrome_major and item.get('major') == chrome_major)
+        row['in_use'] = item.get('version') in active
+        out.append(row)
+    return out
+
+
+def _known_workspaces():
+    """已知工作区候选：工作区根目录下的直接子目录 + 数据库里出现过的绝对路径。"""
+    found = []
+    seen = set()
+
+    def add(value):
+        text = str(value or '').strip()
+        if not text:
+            return
+        key = text.replace('\\', '/').rstrip('/').lower()
+        if key in seen:
+            return
+        seen.add(key)
+        found.append(text)
+
+    configured = (current_app.config.get('AUTOMATION_WORKSPACE_ROOT') or '').strip()
+    if configured:
+        root = Path(configured).expanduser()
+        try:
+            if root.is_dir():
+                for child in sorted(root.iterdir(), key=lambda item: item.name.lower()):
+                    if child.is_dir() and not child.name.startswith('.'):
+                        add(str(child))
+        except OSError:
+            pass
+    try:
+        for model in (TestRun, RecordingGeneration, ProjectMemory):
+            for (value,) in db.session.query(model.workspace).distinct().all():
+                add(value)
+    except Exception:  # noqa: BLE001 - 库读不到时退化为只扫根目录
+        db.session.rollback()
+    return found
+
+
+def _repo_root():
+    """AutoCase 自己的仓库根目录：里面的试跑目录（如 .tmp）不该当成用户项目展示。"""
+    return Path(__file__).resolve().parents[3]
+
+
+def _robot_workspaces():
+    """数据库里记录过的 Robot 项目工作区（跑过用例 / 生成过录制脚本 / 学过画像）。"""
+    found = []
+    seen = set()
+    try:
+        for model in (ProjectMemory, TestRun, RecordingGeneration):
+            rows = db.session.query(model.workspace).filter(
+                model.framework == 'robot-selenium').distinct().all()
+            for (value,) in rows:
+                text = str(value or '').strip()
+                if not text:
+                    continue
+                key = text.replace('\\', '/').rstrip('/').lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(text)
+    except Exception:  # noqa: BLE001 - 库读不到时退化为空列表
+        db.session.rollback()
+    return found
+
+
+def _project_drivers(chrome_version, extra_workspace=None):
+    """各 Robot 项目的驱动对照（只读展示，不修改项目文件）。
+
+    列表 = 自带 tools/chromedriver.exe 的已知工作区 + 数据库里记录过的 Robot 项目
+    + 当前执行页打开的工作区。没有自带驱动的项目也列出来（has_driver=False），
+    这样「不匹配 / 缺少驱动」能在项目这一行直接看到并下载。
+    """
+    chrome_major = chromedriver.major(chrome_version) if chrome_version \
+        else chromedriver.major(chromedriver.chrome_version())
+    repo = _repo_root()
+    candidates = []
+    seen = set()
+
+    def add(value, always=False):
+        text = str(value or '').strip()
+        if not text:
+            return
+        target = Path(text).expanduser()
+        try:
+            resolved = target.resolve()
+        except OSError:
+            return
+        if not resolved.is_dir():
+            return
+        key = str(resolved).replace('\\', '/').rstrip('/').lower()
+        if key in seen:
+            return
+        if not always:
+            try:
+                if resolved == repo or repo in resolved.parents:
+                    return
+            except OSError:
+                pass
+        seen.add(key)
+        candidates.append(str(resolved))
+
+    for workspace in _known_workspaces():
+        try:
+            if chromedriver.project_driver(workspace) is None:
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        add(workspace, always=True)
+    for workspace in _robot_workspaces():
+        add(workspace)
+    if extra_workspace:
+        add(extra_workspace, always=True)
+
+    rows = []
+    for workspace in candidates:
+        try:
+            info = chromedriver.project_driver_info(workspace)
+        except Exception:  # noqa: BLE001 - 单个目录读失败不影响其它项目
+            continue
+        has_driver = bool(info)
+        row = dict(info) if info else {'workspace': workspace, 'path': '', 'version': ''}
+        row['project'] = Path(workspace).name or workspace
+        row['major'] = chromedriver.major(row.get('version')) or ''
+        row['matches_chrome'] = bool(chrome_major and row['major'] == chrome_major)
+        row['has_driver'] = has_driver
+        rows.append(row)
+    rows.sort(key=lambda row: ((row.get('project') or '').lower(), row.get('workspace') or ''))
+    return rows
+
+
+@testrun_bp.route('/automation/drivers', methods=['GET'])
+def list_drivers():
+    """驱动管理：共享缓存里的驱动（可删除）+ 各 Robot 项目的驱动对照（只读）。
+
+    `workspace` 可选：执行测试页跳过来时带上当前项目，保证它出现在列表里。
+    """
+    chrome = chromedriver.chrome_version() or ''
+    chrome_major = chromedriver.major(chrome)
+    active = sorted(runner.active_driver_versions())
+    try:
+        root = str(chromedriver.cache_root())
+    except Exception:  # noqa: BLE001
+        root = ''
+    cached = _cached_drivers(chrome)
+    matched_cache = next((item for item in cached if item.get('matches_chrome')), None)
+    extra_workspace = ''
+    raw_workspace = str(request.args.get('workspace') or '').strip()
+    if raw_workspace:
+        try:
+            extra_workspace = _workspace(raw_workspace)
+        except runner.RunnerError:
+            extra_workspace = ''
+    projects = _project_drivers(chrome, extra_workspace=extra_workspace)
+    for row in projects:
+        if row.get('matches_chrome'):
+            row['use_source'] = 'project'
+            row['use_version'] = row.get('version') or ''
+            row['use_path'] = row.get('path') or ''
+        elif matched_cache:
+            row['use_source'] = 'cache'
+            row['use_version'] = matched_cache.get('version') or ''
+            row['use_path'] = matched_cache.get('path') or ''
+        else:
+            row['use_source'] = 'missing'
+            row['use_version'] = ''
+            row['use_path'] = ''
+    return jsonify({
+        'chrome_version': chrome,
+        'chrome_major': chrome_major or '',
+        'cache_root': root,
+        'drivers': cached,
+        'project_drivers': projects,
+        'matched_cache_version': (matched_cache or {}).get('version') or '',
+        'active_versions': active,
+    }), 200
+
+
+@testrun_bp.route('/automation/drivers/<version>', methods=['DELETE'])
+def delete_driver(version):
+    """删除共享缓存里某个版本的驱动；正在被运行中的任务使用或文件被占用时拒绝。"""
+    text = str(version or '').strip()
+    try:
+        chromedriver.cache_driver_path(text)
+    except RuntimeError as exc:
+        return jsonify({'error': str(exc)}), 400
+    if text in runner.active_driver_versions():
+        return jsonify({'error': '该驱动正在被运行中的任务使用，请等任务结束后再删除'}), 409
+    try:
+        removed = chromedriver.delete_cached(text)
+    except RuntimeError as exc:
+        message = str(exc)
+        status = 404 if '没有这个版本' in message else 409
+        return jsonify({'error': message}), status
+    return jsonify({'ok': True, 'removed_version': removed.get('version') or text}), 200
+
+
 @testrun_bp.route('/automation/testrun/driver', methods=['GET'])
 def driver_status():
     """当前工作区的 Chrome / chromedriver 版本对照。只读、不联网、不写盘。
@@ -85,7 +293,12 @@ def driver_status():
         workspace = _workspace(request.args.get('workspace'))
     except runner.RunnerError as exc:
         return jsonify({'error': str(exc)}), 400
-    return jsonify({'workspace': workspace, 'chrome': detect.chrome_env(workspace)}), 200
+    chrome = detect.chrome_env(workspace)
+    return jsonify({
+        'workspace': workspace,
+        'chrome': chrome,
+        'drivers': _cached_drivers(chrome.get('chrome_version') or ''),
+    }), 200
 
 
 @testrun_bp.route('/automation/testrun/runs', methods=['GET'])
@@ -114,7 +327,8 @@ def start_debug_run():
         run = runner.start(current_app._get_current_object(), _workspace(body.get('workspace')),
                            body.get('cases') or [],
                            framework=(body.get('framework') or '').strip() or None,
-                           debug={'mode': body.get('mode') or 'pause'})
+                           debug={'mode': body.get('mode') or 'pause'},
+                           driver_version=(body.get('driver_version') or '').strip() or None)
     except runner.RunnerError as exc:
         return jsonify({'error': str(exc)}), 400
     except Exception as exc:  # noqa: BLE001
@@ -248,7 +462,8 @@ def create_run():
     try:
         workspace = _workspace(body.get('workspace'))
         run = runner.start(current_app._get_current_object(), workspace, body.get('cases') or [],
-                           framework=(body.get('framework') or '').strip() or None)
+                           framework=(body.get('framework') or '').strip() or None,
+                           driver_version=(body.get('driver_version') or '').strip() or None)
     except runner.RunnerError as exc:
         return jsonify({'error': str(exc)}), 400
     except Exception as exc:  # noqa: BLE001

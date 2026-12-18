@@ -16,9 +16,11 @@
 import io
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -189,6 +191,69 @@ def project_driver(workspace):
     return candidate if candidate.is_file() else None
 
 
+def cache_driver_path(version, root=None):
+    """共享缓存里某个完整版本的驱动路径；版本号不合法直接抛 RuntimeError。
+
+    版本号只认 `数字.数字.数字.数字`，避免拼路径时把 `../` 之类的片段带进来。
+    """
+    text = str(version or '').strip()
+    if not _VERSION_RE.fullmatch(text):
+        raise RuntimeError('驱动版本号格式不正确：%s' % (text or '(空)'))
+    base = Path(root) if root else cache_root()
+    return base / text / DRIVER_NAME
+
+
+def list_cached(root=None):
+    """列出共享缓存里可用的驱动（带 chromedriver.exe 的版本目录），按版本从大到小。"""
+    items = []
+    for folder in _cached_dirs(root or cache_root()):
+        exe = folder / DRIVER_NAME
+        try:
+            if not exe.is_file():
+                continue
+            stat = exe.stat()
+        except OSError:
+            continue
+        try:
+            key = tuple(int(part) for part in folder.name.split('.'))
+        except ValueError:
+            key = (0,)
+        items.append((key, {
+            'version': folder.name,
+            'major': major(folder.name) or '',
+            'path': str(exe),
+            'size': stat.st_size,
+            'modified_at': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_mtime)),
+        }))
+    items.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in items]
+
+
+def delete_cached(version, root=None):
+    """删除共享缓存里某个版本的驱动目录。不存在或删不掉抛 RuntimeError（消息给用户看）。"""
+    exe = cache_driver_path(version, root=root)
+    folder = exe.parent
+    if not folder.is_dir() or not exe.is_file():
+        raise RuntimeError('共享缓存里没有这个版本的驱动：%s' % version)
+    try:
+        shutil.rmtree(str(folder))
+    except OSError as exc:
+        raise RuntimeError('删除驱动失败（可能正被占用）：%s' % str(exc)[:160])
+    return {'version': str(version).strip(), 'path': str(exe)}
+
+
+def project_driver_info(workspace):
+    """项目自带驱动信息（只读展示用）；没有驱动返回 None。"""
+    exe = project_driver(workspace)
+    if exe is None:
+        return None
+    return {
+        'workspace': str(workspace or ''),
+        'path': str(exe),
+        'version': _version_of_file(exe) or '',
+    }
+
+
 def status(workspace=None, chrome=None):
     """当前 Chrome 与项目驱动的版本对照。只读，不联网。
 
@@ -227,13 +292,26 @@ def status(workspace=None, chrome=None):
     }
 
 
-def resolve_driver(workspace=None):
+def resolve_driver(workspace=None, version=None):
     """执行时实际该用的驱动：项目自带优先（主版本匹配）；不匹配才用缓存。
 
+    `version` 是用户临时指定的共享缓存版本：文件存在就用它（source='manual'），
+    不存在/没指定时退回自动匹配。
     返回 {path, version, chrome_version, matched, source}；都没有时 path 为空。
     """
     info = status(workspace)
     chrome_major = major(info['chrome_version'])
+    wanted = str(version or '').strip()
+    if wanted:
+        try:
+            manual = cache_driver_path(wanted)
+        except RuntimeError:
+            manual = None
+        if manual is not None and manual.is_file():
+            return {'path': str(manual), 'version': wanted,
+                    'chrome_version': info['chrome_version'],
+                    'matched': bool(chrome_major and major(wanted) == chrome_major),
+                    'source': 'manual'}
     if info['match'] and info['driver_path']:
         return {'path': info['driver_path'], 'version': info['driver_version'],
                 'chrome_version': info['chrome_version'], 'matched': True,

@@ -556,6 +556,11 @@ class DebugRun:
             # 失败瞬间的页面定位探测（listener 写 probe.json）：命中数/可见性/遮挡。
             # 没失败、没探到或读不到时是 None。
             'probe': _read_probe(self.dir),
+            # 本次调试的起止时间与总耗时（毫秒）：终态时 listener/父进程落盘，
+            # 前端徽标旁边显示「耗时 x.xs」；老状态文件没有就返回 None。
+            'started_at': raw.get('started_at'),
+            'finished_at': raw.get('finished_at'),
+            'elapsed_ms': raw.get('elapsed_ms'),
         }
 
     # ---------- 断点 ----------
@@ -607,6 +612,17 @@ _registry = {}
 _registry_lock = threading.Lock()
 
 
+def _parse_started(value):
+    """把 prepare() 写下的本地时间字符串转成 epoch 秒；解析不出返回 None。"""
+    text = str(value or '').strip()[:19]
+    if not text:
+        return None
+    try:
+        return time.mktime(time.strptime(text, '%Y-%m-%d %H:%M:%S'))
+    except (ValueError, OverflowError):
+        return None
+
+
 def finalize_state(debug_dir, status, error=None, mark_current_failed=False):
     """执行线程已结束（停止/超时/异常退出）但 listener 没写终态时，由父进程补上。
 
@@ -629,6 +645,13 @@ def finalize_state(debug_dir, status, error=None, mark_current_failed=False):
     raw['inside'] = False
     raw['can_into'] = False
     raw['focus'] = 0
+    # 父进程替 listener 补终态时也要补耗时：被停止/超时/异常退出时 listener
+    # 的 close() 没机会写，界面同样需要显示这次跑了多久。
+    now = time.time()
+    raw['finished_at'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))
+    started_ts = _parse_started(raw.get('started_at'))
+    if started_ts is not None:
+        raw['elapsed_ms'] = max(0, int(round((now - started_ts) * 1000)))
     if status in ('stopped', 'timeout', 'error'):
         raw['browser'] = 'closed'
     if mark_current_failed:

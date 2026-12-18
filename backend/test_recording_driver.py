@@ -268,3 +268,113 @@ class EnvWiringTest(unittest.TestCase):
         self.assertIn('chrome', got)
         self.assertEqual(got['chrome']['chrome_version'], '158.0.8127.108')
         self.assertFalse(got['chrome']['match'])
+
+
+class DriverManagementTest(unittest.TestCase):
+    """驱动管理：列出缓存、删除、手动指定版本与 runner 透传。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cache = self.root / 'cache'
+        self.cache.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def add_cached(self, version):
+        folder = self.cache / version
+        folder.mkdir(parents=True, exist_ok=True)
+        exe = folder / chromedriver.DRIVER_NAME
+        exe.write_bytes(b'x' * 16)
+        return exe
+
+    def test_list_cached_sorted_and_filters_invalid(self):
+        self.add_cached('157.0.8103.50')
+        self.add_cached('158.0.8127.107')
+        self.add_cached('158.0.8127.108')
+        (self.cache / 'not-a-version').mkdir()
+        (self.cache / '159.0.1.1').mkdir()
+        items = chromedriver.list_cached(root=self.cache)
+        self.assertEqual([item['version'] for item in items],
+                         ['158.0.8127.108', '158.0.8127.107', '157.0.8103.50'])
+        self.assertEqual(items[0]['major'], '158')
+        self.assertTrue(items[0]['path'].endswith(chromedriver.DRIVER_NAME))
+        self.assertGreater(items[0]['size'], 0)
+        self.assertTrue(items[0]['modified_at'])
+
+    def test_delete_cached_removes_folder_and_rejects_bad_version(self):
+        self.add_cached('158.0.8127.107')
+        removed = chromedriver.delete_cached('158.0.8127.107', root=self.cache)
+        self.assertEqual(removed['version'], '158.0.8127.107')
+        self.assertFalse((self.cache / '158.0.8127.107').exists())
+        with self.assertRaises(RuntimeError) as ctx:
+            chromedriver.delete_cached('../158.0.8127.107', root=self.cache)
+        self.assertIn('格式不正确', str(ctx.exception))
+        with self.assertRaises(RuntimeError) as ctx:
+            chromedriver.delete_cached('158.0.8127.107', root=self.cache)
+        self.assertIn('没有这个版本', str(ctx.exception))
+
+    def test_delete_cached_reports_locked_file(self):
+        self.add_cached('158.0.8127.108')
+        with mock.patch.object(chromedriver.shutil, 'rmtree', side_effect=PermissionError('in use')):
+            with self.assertRaises(RuntimeError) as ctx:
+                chromedriver.delete_cached('158.0.8127.108', root=self.cache)
+        self.assertIn('删除驱动失败', str(ctx.exception))
+
+    def test_cache_driver_path_validates_version(self):
+        path = chromedriver.cache_driver_path('158.0.8127.108', root=self.cache)
+        self.assertEqual(path, self.cache / '158.0.8127.108' / chromedriver.DRIVER_NAME)
+        with self.assertRaises(RuntimeError):
+            chromedriver.cache_driver_path('158', root=self.cache)
+        with self.assertRaises(RuntimeError):
+            chromedriver.cache_driver_path('../../x', root=self.cache)
+
+    def test_project_driver_info_reads_version(self):
+        tools = self.root / 'ws' / 'tools'
+        tools.mkdir(parents=True)
+        exe = tools / chromedriver.DRIVER_NAME
+        exe.write_bytes(b'x')
+        with mock.patch.object(chromedriver, '_version_of_file', return_value='157.0.8103.50'):
+            info = chromedriver.project_driver_info(self.root / 'ws')
+        self.assertEqual(info['version'], '157.0.8103.50')
+        self.assertEqual(info['path'], str(exe))
+        self.assertIsNone(chromedriver.project_driver_info(self.root / 'empty'))
+
+    def test_resolve_driver_manual_version(self):
+        cached = self.add_cached('158.0.8127.107')
+        self.add_cached('157.0.8103.50')
+        with mock.patch.object(chromedriver, 'chrome_version', return_value='158.0.8127.108'), \
+                mock.patch.object(chromedriver, '_version_of_file', return_value=None), \
+                mock.patch.object(chromedriver, 'cache_root', return_value=self.cache):
+            picked = chromedriver.resolve_driver(self.root / 'ws', '158.0.8127.107')
+            self.assertEqual(picked['source'], 'manual')
+            self.assertEqual(picked['path'], str(cached))
+            self.assertTrue(picked['matched'])
+            other = chromedriver.resolve_driver(self.root / 'ws', '157.0.8103.50')
+            self.assertEqual(other['source'], 'manual')
+            self.assertFalse(other['matched'])
+            missing = chromedriver.resolve_driver(self.root / 'ws', '999.0.0.1')
+            # 手动版本不存在时退回自动匹配：本机 Chrome 158 命中同主版本缓存。
+            self.assertEqual(missing['source'], 'cache')
+
+    def test_env_for_puts_manual_driver_first(self):
+        from app.services.recording import runner
+        cached = self.add_cached('157.0.8103.50')
+        picked = {'path': str(cached), 'version': '157.0.8103.50',
+                  'chrome_version': '158.0.8127.108', 'matched': False, 'source': 'manual'}
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'tools').mkdir()
+            with mock.patch.object(chromedriver, 'resolve_driver', return_value=picked) as called:
+                env = runner._env_for(tmp, '157.0.8103.50')
+        called.assert_called_once_with(tmp, '157.0.8103.50')
+        self.assertEqual(env['PATH'].split(os.pathsep)[0], str(cached.parent))
+
+    def test_active_driver_versions_tracks_resolved_cache(self):
+        from app.services.recording import runner
+        handle = runner.RunHandle('r1')
+        handle.resolved_cache_version = '158.0.8127.107'
+        with mock.patch.dict(runner._ACTIVE, {'r1': handle}, clear=True):
+            self.assertEqual(runner.active_driver_versions(), {'158.0.8127.107'})
+        with mock.patch.dict(runner._ACTIVE, {}, clear=True):
+            self.assertEqual(runner.active_driver_versions(), set())

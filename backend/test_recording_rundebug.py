@@ -729,7 +729,10 @@ class ListenerStageTest(unittest.TestCase):
         self.listener.end_test('用例', {'status': 'PASS'})
         self.listener.end_suite('套件', {'status': 'PASS'})
         self.listener.close()
-        self.assertEqual(self._state()['status'], 'done')
+        final = self._state()
+        self.assertEqual(final['status'], 'done')
+        self.assertTrue(final.get('finished_at'))
+        self.assertIsNotNone(final.get('elapsed_ms'))
 
     def test_failure_without_a_step_is_still_failed(self):
         """没有落点的失败（用例级前置、模板、teardown）也不能被收尾写成 done。"""
@@ -1424,6 +1427,17 @@ class FinalizeStateTest(unittest.TestCase):
         self.assertEqual(got['browser'], 'closed')
         self.assertEqual(got['steps'][1]['status'], 'failed')
         self.assertEqual(got['steps'][1]['error'], '执行超时')
+        self.assertTrue(got.get('finished_at'))
+        self.assertIsNotNone(got.get('elapsed_ms'))
+
+    def test_state_snapshot_carries_timing(self):
+        raw = self._raw()
+        raw.update({'status': 'done', 'finished_at': '2026-12-17 18:24:14',
+                    'elapsed_ms': 12345})
+        (self.dbg.dir / 'state.json').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        snapshot = self.dbg.state()
+        self.assertEqual(snapshot['elapsed_ms'], 12345)
+        self.assertEqual(snapshot['finished_at'], '2026-12-17 18:24:14')
 
     def test_terminal_state_is_not_overwritten(self):
         raw = self._raw()

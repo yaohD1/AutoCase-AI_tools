@@ -23,25 +23,42 @@
              检测失败（driver 为空）就整行不出现，不拿一块「检测失败」打扰执行。 -->
         <div v-if="workspace && driver && (driver.chrome_version || driver.driver_version)" class="run-env-line">
           <span class="run-env-proj" :title="workspace">
-            项目 <b>{{ shortWorkspace(workspace) }}</b>
+            <span class="run-env-k">项目</span>
+            <b>{{ shortWorkspace(workspace) }}</b>
           </span>
+          <span class="run-env-sep" aria-hidden="true"></span>
           <span :class="['chip', driver.chrome_version ? 'is-ok' : 'is-warn']"
                 :title="driver.chrome_version || '未检测到本机 Chrome'">
             Chrome {{ driver.chrome_version || '未检测到' }}
           </span>
-          <span :class="['chip', driver.match ? 'is-ok' : 'is-warn']"
+          <span :class="['chip', driverChip.ok ? 'is-ok' : 'is-warn']"
                 :title="driver.reason || driver.driver_path || ''">
-            chromedriver {{ driver.driver_version || '未找到' }}
-            <template v-if="driver.match"> · 已匹配</template>
-            <template v-else-if="driver.source === 'cache'"> · 将用缓存 {{ driver.cached_version }}</template>
-            <template v-else-if="driver.chrome_version"> · 不匹配</template>
+            {{ driverChip.text }}
           </span>
-          <button v-if="driverNeedsDownload" type="button" class="run-env-act"
+          <div v-if="cachedDrivers.length" class="run-env-pick">
+            <el-select
+              v-model="driverChoice"
+              class="run-env-select"
+              size="small"
+              placeholder="自动匹配"
+              :title="'临时选择本次执行使用的共享缓存驱动，不保存；下次打开仍按自动匹配'"
+            >
+              <el-option label="自动匹配（推荐）" value="" />
+              <el-option
+                v-for="item in cachedDrivers"
+                :key="item.version"
+                :value="item.version"
+                :label="`${item.version}${item.matches_chrome ? ' · 匹配' : ' · 不匹配当前 Chrome'}`"
+              />
+            </el-select>
+          </div>
+          <button v-if="driverNeedsDownload" type="button" class="run-env-act run-env-act--primary"
                   :disabled="driverDownloading"
                   title="下载与本机 Chrome 同版本的 chromedriver 到共享缓存（不改项目 tools/）"
                   @click="downloadDriver">
             {{ driverDownloading ? '下载中…' : '下载匹配驱动' }}
           </button>
+          <router-link :to="{ path: '/settings', query: { tab: 'drivers', ...(workspace ? { workspace } : {}) } }" class="run-env-act run-env-link">管理驱动</router-link>
         </div>
       </div>
       <div class="list-head-actions">
@@ -711,6 +728,10 @@ const debugging = ref(false)
 // 当前工作区的 Chrome / chromedriver 版本对照（只读检测）与下载态。
 const driver = ref(null)
 const driverDownloading = ref(false)
+// 共享缓存里的驱动列表（来自 /automation/testrun/driver）。
+const cachedDrivers = ref([])
+// 临时选择的缓存驱动版本：空串 = 自动匹配。只在本次页面内存里，不落盘、不跨次保留。
+const driverChoice = ref('')
 
 const selected = reactive(new Set())
 const expandedFiles = reactive(new Set())
@@ -772,12 +793,46 @@ function pickTab(value) {
 watch(workspace, () => {
   codeFile.value = null
   driver.value = null
+  cachedDrivers.value = []
+  driverChoice.value = ''
   if (workspace.value) loadDriver()
+})
+
+// 当前生效的驱动展示：选了缓存版本就看它，否则看自动匹配结果。
+const selectedDriver = computed(() => {
+  const version = driverChoice.value
+  if (!version) return null
+  return cachedDrivers.value.find(item => item.version === version) || null
+})
+
+const driverChip = computed(() => {
+  const info = driver.value || {}
+  const picked = selectedDriver.value
+  if (picked) {
+    const matched = picked.matches_chrome
+      || (info.chrome_version && String(picked.version || '').split('.')[0] === String(info.chrome_version).split('.')[0])
+    return {
+      ok: !!matched,
+      text: `chromedriver ${picked.version}${matched ? ' · 已匹配' : ' · 不匹配'}`
+    }
+  }
+  if (info.match) {
+    return { ok: true, text: `chromedriver ${info.driver_version || '未找到'} · 已匹配` }
+  }
+  if (info.source === 'cache') {
+    return { ok: true, text: `chromedriver ${info.cached_version || '缓存'} · 将用缓存` }
+  }
+  return {
+    ok: false,
+    text: `chromedriver ${info.driver_version || '未找到'}${info.chrome_version ? ' · 不匹配' : ''}`
+  }
 })
 
 const driverNeedsDownload = computed(() => {
   const info = driver.value
-  return !!(info && info.chrome_version && !info.match && info.source !== 'cache')
+  if (!info || !info.chrome_version) return false
+  if (driverChoice.value) return false
+  return !info.match && info.source !== 'cache'
 })
 
 async function loadDriver() {
@@ -785,8 +840,14 @@ async function loadDriver() {
   try {
     const { data } = await api.getTestRunDriver(workspace.value)
     driver.value = data?.chrome || null
+    cachedDrivers.value = Array.isArray(data?.drivers) ? data.drivers : []
+    // 缓存被清掉或换工作区后，原先选的版本可能已不在列表里。
+    if (driverChoice.value && !cachedDrivers.value.some(item => item.version === driverChoice.value)) {
+      driverChoice.value = ''
+    }
   } catch {
     driver.value = null
+    cachedDrivers.value = []
   }
 }
 
@@ -810,9 +871,34 @@ async function downloadDriver() {
 
 // 点「执行所选用例」/「调试执行」前的版本检查：Robot 项目且驱动与 Chrome 主版本
 // 不一致、又没有可用共享缓存时，先问要不要下载匹配版本；下载完不自动执行。
+// 手动选了缓存驱动但与 Chrome 主版本不一致时，只确认不匹配就允许继续（不触发下载）。
 // 返回 true 表示可以继续发起执行。
 async function ensureDriverReady() {
-  if (framework.value !== 'robot-selenium' || !driverNeedsDownload.value || driverDownloading.value) {
+  if (framework.value !== 'robot-selenium' || driverDownloading.value) {
+    return true
+  }
+  const picked = selectedDriver.value
+  if (picked) {
+    const matched = driverChip.value.ok
+    if (matched) return true
+    try {
+      await ElMessageBox.confirm(
+        `所选驱动 ${picked.version} 与本机 Chrome ${driver.value?.chrome_version || ''} 主版本不一致，`
+          + '执行时可能报 Runtime.evaluate 或会话创建失败。\n\n确定仍用这个版本执行？',
+        '版本不匹配',
+        {
+          type: 'warning',
+          confirmButtonText: '仍然执行',
+          cancelButtonText: '取消',
+          distinguishCancelAndClose: true,
+        }
+      )
+    } catch {
+      return false
+    }
+    return true
+  }
+  if (!driverNeedsDownload.value) {
     return true
   }
   const info = driver.value
@@ -1808,7 +1894,8 @@ async function execute() {
     const { data } = await api.startTestRun({
       workspace: workspace.value,
       framework: framework.value,
-      cases: [...selected]
+      cases: [...selected],
+      ...(driverChoice.value ? { driver_version: driverChoice.value } : {})
     })
     run.value = withDiag(data)
     opened.clear()
@@ -1834,6 +1921,7 @@ async function debugExecute() {
       framework: framework.value,
       cases: [caseId],
       mode: 'pause',
+      ...(driverChoice.value ? { driver_version: driverChoice.value } : {})
     })
     // 调试栏由后端用 --app 起（无壳窗口），不受弹窗拦截，也不用抢用户手势。
     // 失败不拦路：主界面照样跳过去，调试还能在整页里单步。
@@ -1868,18 +1956,28 @@ function errorText(error) {
 
 <style scoped>
 .run-page { height: calc(100dvh - 132px); }
-/* 当前项目 + Chrome/驱动版本对照：和 list-sub 同一行距，不抢标题。 */
+/* 当前项目 + Chrome/驱动版本对照：浅底胶囊条，和环境状态一起收成一行。
+   比散落的裸文字更容易一眼扫完，也不会把标题区的三行字糊在一起。 */
 .run-env-line {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-top: 8px;
+  margin-top: 10px;
+  padding: 4px 8px 4px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  background: var(--bg-card);
   font-size: 12px;
   line-height: 1.5;
   color: var(--muted);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .04);
 }
-.run-env-proj b { color: var(--ink-2); font-weight: 600; }
+.run-env-proj { display: inline-flex; align-items: baseline; gap: 5px; }
+.run-env-k { font-size: 11px; color: var(--faint); }
+.run-env-proj b { color: var(--ink); font-weight: 600; }
+.run-env-sep { width: 1px; height: 12px; background: var(--line-soft); }
+.run-env-pick { display: inline-flex; align-items: center; }
 .run-env-act {
   border: 0;
   background: none;
@@ -1888,9 +1986,23 @@ function errorText(error) {
   font: inherit;
   font-size: 12px;
   cursor: pointer;
+  text-decoration: none;
 }
 .run-env-act:hover { color: var(--accent-hover); }
 .run-env-act:disabled { color: var(--muted); cursor: default; }
+.run-env-act--primary {
+  padding: 1px 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+.run-env-act--primary:hover { background: var(--accent-soft-hover); color: var(--accent-ink); }
+.run-env-act--primary:disabled { border-color: var(--line-soft); background: var(--bg-sunken); }
+.run-env-select { width: 188px; }
+.run-env-select :deep(.el-select__wrapper) { min-height: 24px; font-size: 12px; }
+.run-env-link { text-decoration: none; }
 /* 从「生成脚本」跳过来时的定位条：说明勾了哪个文件，并给一个重扫的出口。
    找不到文件换成警告色——静默退化会让人以为是自己点错了。 */
 .run-focus {
@@ -1933,9 +2045,9 @@ function errorText(error) {
   grid-template-columns: 186px 256px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) auto;
   background: var(--bg-card);
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line-card-soft);
   border-radius: var(--radius-card);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--shadow-shell);
   overflow: hidden;
 }
 
@@ -1967,6 +2079,10 @@ function errorText(error) {
   white-space: nowrap;
 }
 .run-col-count { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--faint); }
+/* 目录栏用比卡片略深的底色：三栏的分工靠面差就分开了，不靠重分隔线。 */
+.run-dirs {
+  background: var(--bg-sunken);
+}
 .run-dirs-body {
   flex: 1;
   min-height: 0;
@@ -2238,7 +2354,12 @@ function errorText(error) {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 2px 0;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 11px;
+  background: var(--bg-card);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .04);
 }
 .run-picked { font-size: 12px; color: var(--muted); }
 .run-picked b { color: var(--ink-2); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -2363,6 +2484,8 @@ function errorText(error) {
 }
 
 /* ---------- 右侧报告 ---------- */
+/* 右侧是「阅读面」：代码/报告本身带深色画布，这块底色再浅一档、和左两栏拉开，
+   页签条放在浅底上，不像浮在深色代码上的补丁。 */
 .run-report {
   grid-column: 3;
   grid-row: 1 / 3;
@@ -2371,6 +2494,7 @@ function errorText(error) {
   min-height: 0;
   padding: 12px 16px 16px;
   overflow-y: auto;
+  background: var(--bg-stage);
 }
 .run-report::-webkit-scrollbar { width: 8px; }
 .run-report::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 4px; }

@@ -33,6 +33,8 @@ import time
 STATE_FILE = 'state.json'
 CONTROL_FILE = 'control.json'
 PROBE_FILE = 'probe.json'
+# 终态：调试页只在状态变了且落在这些值里时补写结束时间/总耗时。
+TERMINAL_STATUSES = ('done', 'failed', 'stopped', 'timeout', 'error')
 # 步骤截图：每步开始前（闸门放行后、真正执行前）截一张「上一步完成后的稳定画面」，
 # 按已完成步号命名，环形保留最近几张。失败步本身仍由 SeleniumLibrary 的失败截图
 # （rf-0/selenium-screenshot-*.png）负责；这里补的是「失败前几步页面长什么样」。
@@ -426,6 +428,17 @@ def _fmt_ms(ts):
     return time.strftime('%H:%M:%S', time.localtime(value))
 
 
+def _parse_started(value):
+    """把 DebugRun.prepare 写下的本地时间字符串转成 epoch 秒；解析不出返回 None。"""
+    text = str(value or '').strip()[:19]
+    if not text:
+        return None
+    try:
+        return time.mktime(time.strptime(text, '%Y-%m-%d %H:%M:%S'))
+    except (ValueError, OverflowError):
+        return None
+
+
 def _norm(name):
     """`BuiltIn.Log` 和源码里的 `Log` 是同一个关键字，比对时要去掉库前缀。"""
     return (name or '').split('.')[-1].strip().lower()
@@ -467,6 +480,10 @@ class RfDebugListener:
         # 这一步在闸门里等了多久（毫秒），算步骤耗时时要从 robot 给的 elapsedtime 里扣掉。
         self.waited_ms = 0
         self.state = self._load_state()
+        # 调试总耗时按墙上时间算：首尾都包含前置/后置/人工单步等待，和运行记录
+        # 的 duration_ms 是同一口径。开始时间由 DebugRun.prepare 落盘（便于重启后
+        # 从 state.json 恢复）；这里缓存一份 epoch 秒，避免每次 _save 都重复解析。
+        self._started_ts = _parse_started(self.state.get('started_at')) or time.time()
         self.total = len(self.state.get('steps') or [])
         # `*** Keywords ***` 的正文：名字 → {lineno, end, calls}。父进程 prepare 时写好，
         # 这里只读一次（一次调试里源码不会变，变了就是 drift，另有一套提示）。
@@ -525,6 +542,16 @@ class RfDebugListener:
         self.state.update(fields)
         self.state['index'] = self.index
         self.state['total'] = self.total
+        status = self.state.get('status')
+        if status in TERMINAL_STATUSES:
+            # 结束时间/总耗时只在终态落盘：失败后点「继续」会先回到 running，
+            # 这时把上一轮的 elapsed 清掉，最终以真正收尾那一刻为准。
+            now = time.time()
+            self.state['finished_at'] = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))
+            self.state['elapsed_ms'] = max(0, int(round((now - self._started_ts) * 1000)))
+        else:
+            self.state.pop('finished_at', None)
+            self.state.pop('elapsed_ms', None)
         try:
             _atomic_write(self._path(STATE_FILE), self.state)
         except OSError:
@@ -1442,7 +1469,7 @@ class RfDebugListener:
         if self.stopped:
             return
         # 这里原来无条件写 done。套件前置挂在登录上时用例体一步都没跑，步骤表全是
-        # pending，界面就显示「已完成」——用户以为跑通了，实际一行都没执行。
+        # pending，界面就显示「已通过」——用户以为跑通了，实际一行都没执行。
         # 失败必须留得下来：前置/后置的失败优先，其次是没有落点的用例级失败。
         if self.suite_error:
             self._save(status='failed', error=self.suite_error, current=self.index,

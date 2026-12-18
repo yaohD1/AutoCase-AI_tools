@@ -188,29 +188,30 @@ def _json_blob(text):
         return None
 
 
-def _env_for(root):
+def _env_for(root, driver_version=None):
     env = dict(os.environ)
     env['FORCE_COLOR'] = '0'
     env['PYTHONIOENCODING'] = 'utf-8'
     # Robot 项目把 chromedriver 放在 tools/，不放进 PATH 就是「driver 找不到」。
     extra = [str(Path(root) / item) for item in RF_EXTRA_PATH if (Path(root) / item).is_dir()]
     # 项目自带的驱动与 Chrome 主版本对不上时，优先用机器级共享缓存里的匹配版本。
-    # 缓存目录排在 tools/ 前面：两者里的文件都叫 chromedriver.exe，PATH 先命中的胜出。
+    # 用户临时指定了缓存版本时用它（source='manual'）；缓存目录排在 tools/ 前面，
+    # 两者里的文件都叫 chromedriver.exe，PATH 先命中的胜出。
     try:
-        picked = chromedriver.resolve_driver(root)
+        picked = chromedriver.resolve_driver(root, driver_version)
     except Exception:  # noqa: BLE001 - 版本检查失败不能挡住执行
         picked = {}
-    if picked.get('path') and picked.get('source') == 'cache':
+    if picked.get('path') and picked.get('source') in ('cache', 'manual'):
         extra.insert(0, str(Path(picked['path']).parent))
     if extra:
         env['PATH'] = os.pathsep.join(extra + [env.get('PATH', '')])
     return env
 
 
-def _driver_info(root):
+def _driver_info(root, driver_version=None):
     """这次执行用的驱动信息，随 env 落进结果里，报告与排障都能看到。"""
     try:
-        return chromedriver.resolve_driver(root)
+        return chromedriver.resolve_driver(root, driver_version)
     except Exception:  # noqa: BLE001
         return {}
 
@@ -794,7 +795,7 @@ def _rf_run(root, handle, selected, artifacts, report, debug=None):
                '--log', 'NONE', '--report', 'NONE']
         for name in names:
             cmd += ['--test', name]
-        proc_env = _env_for(root)
+        proc_env = _env_for(root, handle.driver_version if handle else None)
         if debug is not None:
             # listener 走绝对路径：robot 在目标项目目录下跑，相对路径会解析到那边去。
             cmd += ['--listener', debug.listener_path()]
@@ -835,7 +836,7 @@ def _rf_run(root, handle, selected, artifacts, report, debug=None):
         results.extend(rows)
 
     # 报告/排障用的驱动信息：实际选中的驱动、版本、是否与 Chrome 匹配。
-    info = _driver_info(root)
+    info = _driver_info(root, handle.driver_version if handle else None)
     if info:
         env = dict(env or {})
         env['chromedriver'] = info
@@ -1031,6 +1032,10 @@ class RunHandle:
         self.done = 0
         self.total = 0
         self.lock = threading.Lock()
+        # 用户临时指定的共享缓存驱动版本（空串表示自动匹配）；不落库、不跨次保留。
+        self.driver_version = ''
+        # 本次实际生效的缓存驱动版本（自动命中缓存或手动指定时），删除驱动前据此拦截。
+        self.resolved_cache_version = ''
         # 调试执行时挂一个 rundebug.DebugRun：它持有状态文件和闸门命令。
         self.debug = debug
         # 调试失败后 listener 会把进程停在闸门上保现场（浏览器还开着给人查）。
@@ -1071,6 +1076,18 @@ def progress(run_id):
     with _ACTIVE_LOCK:
         handle = _ACTIVE.get(run_id)
     return handle.snapshot() if handle else None
+
+
+def active_driver_versions():
+    """正在被运行中的任务使用的共享缓存驱动版本集合（删除驱动前要拦一下）。"""
+    with _ACTIVE_LOCK:
+        handles = list(_ACTIVE.values())
+    versions = set()
+    for handle in handles:
+        version = str(getattr(handle, 'resolved_cache_version', '') or '').strip()
+        if version:
+            versions.add(version)
+    return versions
 
 
 def debug_pid(run_id):
@@ -1182,12 +1199,13 @@ def debug_set_breaks(run_id, steps):
     return dbg.set_breaks(steps)
 
 
-def start(app, workspace, selection, framework=None, debug=None):
+def start(app, workspace, selection, framework=None, debug=None, driver_version=None):
     """建立运行记录并起线程。selection 是用例 id 列表。
 
     `debug` 非空时进入调试执行：只跑一条用例，每一步停下来等人点「继续 / 单步」。
     传进来的是 `{'mode': 'pause'|'run'}`——用字典而不是布尔，是为了以后加断点
     之类的参数时不用再改签名。
+    `driver_version` 是用户临时指定的共享缓存驱动版本（空表示自动匹配），只作用于本次运行。
     """
     root = Path(str(workspace or '')).resolve()
     data = discover(str(root))
@@ -1202,6 +1220,14 @@ def start(app, workspace, selection, framework=None, debug=None):
         if len(picked) > 1:
             # 一份 state.json 只装得下一份步骤表，两条用例的步骤会互相覆盖。
             raise RunnerError('调试执行一次只能选一条用例')
+    wanted_driver = str(driver_version or '').strip()
+    if wanted_driver:
+        try:
+            manual = chromedriver.cache_driver_path(wanted_driver)
+        except RuntimeError as exc:
+            raise RunnerError(str(exc))
+        if not manual.is_file():
+            raise RunnerError('所选驱动不存在：%s' % wanted_driver)
 
     with _ACTIVE_LOCK:
         if _ACTIVE:
@@ -1222,6 +1248,13 @@ def start(app, workspace, selection, framework=None, debug=None):
         db.session.commit()
         handle = RunHandle(run.id)
         handle.total = len(picked)
+        handle.driver_version = wanted_driver
+        try:
+            picked_driver = chromedriver.resolve_driver(root, wanted_driver or None)
+        except Exception:  # noqa: BLE001 - 解析失败不挡住执行，后面照常走
+            picked_driver = {}
+        if picked_driver.get('source') in ('cache', 'manual'):
+            handle.resolved_cache_version = str(picked_driver.get('version') or '')
         _ACTIVE[run.id] = handle
 
     if debug is not None:

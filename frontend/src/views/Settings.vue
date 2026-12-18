@@ -3,7 +3,7 @@
     <header class="set-head">
       <div class="eyebrow">工作台 · 配置</div>
       <h1>设置</h1>
-      <p class="set-sub">模型服务和项目迭代都收在这里，改动即时生效。</p>
+      <p class="set-sub">模型服务、项目迭代和浏览器驱动都收在这里，改动即时生效。</p>
     </header>
 
     <div class="set-body">
@@ -110,6 +110,168 @@
               <p>还没有可用的模型服务。</p>
               <p class="table-empty-hint">点右上角「新增服务」，填 Base URL 和 API Key，再往里加模型。</p>
             </div>
+          </div>
+        </section>
+
+        <!-- ---------- 驱动管理：按项目对照本机 Chrome 与驱动，不匹配的行可直接下载 ---------- -->
+        <section v-else-if="activeTab === 'drivers'" class="set-panel">
+          <div class="panel-head">
+            <div class="driver-head-copy">
+              <h2 class="driver-title">驱动管理</h2>
+              <p class="panel-desc">
+                每个 Robot 项目都需要与本机 Chrome 主版本一致的 chromedriver。项目自带的不匹配时，在这一行直接下载匹配版本到共享缓存。
+              </p>
+            </div>
+            <div class="head-acts">
+              <el-button :loading="loadingDrivers" @click="loadDrivers">刷新</el-button>
+            </div>
+          </div>
+
+          <div class="driver-chrome-bar">
+            <span class="driver-chrome-label">本机 Chrome</span>
+            <template v-if="driverChrome">
+              <span class="mono driver-chrome-ver">{{ driverChrome }}</span>
+              <span class="driver-chrome-major">主版本 {{ chromeMajor }}</span>
+            </template>
+            <span v-else class="driver-chrome-missing">未检测到 Chrome</span>
+            <span class="driver-chrome-tip">驱动主版本必须与 Chrome 一致，否则启动浏览器会失败</span>
+          </div>
+
+          <div class="driver-section-head">
+            <div class="driver-section-title">
+              项目驱动对照
+              <span class="driver-section-count">{{ projectDrivers.length }}</span>
+            </div>
+          </div>
+          <div class="flat-table set-table">
+            <el-table
+              :data="projectDrivers"
+              row-key="workspace"
+              v-loading="loadingDrivers"
+              :row-class-name="projectRowClass"
+            >
+              <el-table-column label="项目" min-width="190">
+                <template #default="{ row }">
+                  <span class="cell-main">{{ row.project || '—' }}</span>
+                  <span class="cell-sub" :title="row.workspace">{{ row.workspace }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="项目自带驱动" width="150">
+                <template #default="{ row }">
+                  <span v-if="row.has_driver" class="mono cell-main">{{ row.version || '未知版本' }}</span>
+                  <span v-else class="cell-empty">未内置</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="状态" min-width="250">
+                <template #default="{ row }">
+                  <div class="driver-row-state">
+                    <span v-if="row.matches_chrome" class="driver-tag is-ok">匹配，可直接执行</span>
+                    <span v-else-if="row.use_source === 'cache'" class="driver-tag is-warn">
+                      {{ row.has_driver ? '项目驱动不匹配' : '未内置驱动' }} · 改用缓存 {{ row.use_version }}
+                    </span>
+                    <span v-else class="driver-tag is-warn">
+                      {{ row.has_driver ? '不匹配' : '缺少驱动' }}
+                    </span>
+                    <span v-if="!row.matches_chrome && row.use_source === 'cache'" class="driver-row-note">
+                      <template v-if="row.has_driver">
+                        项目自带 {{ row.version || '驱动' }} 与 Chrome {{ chromeMajor }} 不一致，执行时会自动用已下载的缓存版本
+                      </template>
+                      <template v-else>项目目录 tools/ 下没有驱动，执行时会自动用已下载的缓存版本</template>
+                    </span>
+                    <span v-else-if="row.use_source === 'missing'" class="driver-row-note">
+                      <template v-if="driverChrome">
+                        {{ row.has_driver ? `项目自带 ${row.version || '驱动'} 与 Chrome ${chromeMajor} 不一致` : `项目目录 tools/ 下没有驱动` }}，需要 {{ chromeMajor }}.x 的驱动
+                      </template>
+                      <template v-else>未检测到本机 Chrome，无法确定匹配版本</template>
+                    </span>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="160" align="right">
+                <template #default="{ row }">
+                  <el-button
+                    v-if="row.use_source === 'missing' && driverChrome"
+                    size="small"
+                    type="primary"
+                    plain
+                    :loading="driverDownloading && downloadingProject === row.workspace"
+                    :disabled="driverDownloading && downloadingProject !== row.workspace"
+                    @click="downloadForProject(row)"
+                  >下载匹配驱动</el-button>
+                  <span v-else class="cell-empty">—</span>
+                </template>
+              </el-table-column>
+              <template #empty>
+                <div class="table-empty">
+                  <p>还没有记录过 Robot 项目。</p>
+                  <p class="table-empty-hint">执行或调试过用例的项目会自动出现在这里。</p>
+                </div>
+              </template>
+            </el-table>
+          </div>
+
+          <div class="driver-section-head is-second">
+            <div class="driver-section-title">
+              已下载的缓存驱动
+              <span class="driver-section-count">{{ cachedDrivers.length }}</span>
+            </div>
+            <button type="button" class="driver-link" @click="openDriverDialog">手动下载其他版本</button>
+          </div>
+          <p class="driver-section-note">
+            共享缓存 <span class="mono">{{ driverCacheRoot || '未获取' }}</span>，同一台电脑上的项目共用；删除只影响缓存，不会改动项目目录。
+          </p>
+          <div class="flat-table set-table">
+            <el-table
+              :data="cachedDrivers"
+              row-key="version"
+              v-loading="loadingDrivers"
+              :row-class-name="driverRowClass"
+            >
+              <el-table-column label="版本" min-width="180">
+                <template #default="{ row }">
+                  <span class="mono cell-main">{{ row.version }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="状态" width="220">
+                <template #default="{ row }">
+                  <span v-if="row.matches_chrome" class="driver-tag is-ok">匹配当前 Chrome</span>
+                  <span v-else class="driver-tag is-warn">不匹配当前 Chrome {{ chromeMajor }}</span>
+                  <span v-if="row.in_use" class="driver-tag is-use">使用中</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="大小" width="100">
+                <template #default="{ row }">
+                  <span class="mono num">{{ driverSize(row.size) }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="下载时间" width="170">
+                <template #default="{ row }">
+                  <span class="cell-sub">{{ row.modified_at || '—' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="90" align="right">
+                <template #default="{ row }">
+                  <button
+                    type="button"
+                    class="row-act is-danger"
+                    :disabled="row.in_use"
+                    :title="row.in_use ? '正在被运行中的任务使用，结束后才能删除' : '删除共享缓存里的这个驱动'"
+                    @click="removeDriver(row)"
+                  >删除</button>
+                </template>
+              </el-table-column>
+              <template #empty>
+                <div class="table-empty">
+                  <p>还没有下载过驱动。</p>
+                  <p class="table-empty-hint">
+                    <template v-if="projectDrivers.some(row => row.use_source === 'missing')">
+                      在上方项目行点「下载匹配驱动」即可。
+                    </template>
+                    <template v-else>也可以用右上角「手动下载其他版本」为别的 Chrome 版本准备驱动。</template>
+                  </p>
+                </div>
+              </template>
+            </el-table>
           </div>
         </section>
 
@@ -455,17 +617,160 @@
         <el-button type="primary" @click="createSprintForProject">创建迭代</el-button>
       </template>
     </el-dialog>
+
+    <!-- ---------- 手动下载驱动 ---------- -->
+    <el-dialog v-model="driverDialogOpen" title="手动下载驱动" width="460px" class="form-dialog">
+      <div class="form-block">
+        <p class="driver-dialog-desc">
+          为其他 Chrome 版本提前准备驱动时使用。填 Chrome 的完整版本号（例如 158.0.8127.108），会下载到共享缓存，不会改动项目目录。
+        </p>
+        <div class="form-field">
+          <div class="form-label"><span>Chrome 完整版本号</span></div>
+          <el-input
+            v-model="driverDownloadVersion"
+            class="form-input"
+            placeholder="例如 158.0.8127.108"
+            clearable
+          />
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="driverDialogOpen = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="driverDownloading"
+          :disabled="!driverDownloadVersion.trim()"
+          @click="downloadDriverVersion()"
+        >下载</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
 import api from '../api'
 import { showModelTest } from '../utils/modelTest'
 
-const activeTab = ref('ai')
+const route = useRoute()
+const activeTab = ref(route.query.tab === 'drivers' ? 'drivers' : 'ai')
+
+/* ---------- 驱动管理：项目对照（缺匹配时在项目行直接下载）+ 共享缓存清单 ---------- */
+const loadingDrivers = ref(false)
+const cachedDrivers = ref([])
+const projectDrivers = ref([])
+const driverChrome = ref('')
+const driverCacheRoot = ref('')
+const driverDownloadVersion = ref('')
+const driverDownloading = ref(false)
+const downloadingProject = ref('')
+const driverDialogOpen = ref(false)
+
+const chromeMajor = computed(() => {
+  const match = String(driverChrome.value || '').trim().match(/^(\d+)/)
+  return match ? match[1] : ''
+})
+
+function driverRowClass({ row }) {
+  return row?.matches_chrome ? 'is-match-row' : ''
+}
+
+function projectRowClass({ row }) {
+  if (row?.use_source === 'missing') return 'is-missing-row'
+  if (row?.matches_chrome || row?.use_source === 'cache') return 'is-match-row'
+  return ''
+}
+
+function openDriverDialog() {
+  if (!driverDownloadVersion.value && driverChrome.value) {
+    driverDownloadVersion.value = driverChrome.value
+  }
+  driverDialogOpen.value = true
+}
+
+async function loadDrivers() {
+  loadingDrivers.value = true
+  try {
+    const workspace = typeof route.query.workspace === 'string' ? route.query.workspace.trim() : ''
+    const { data } = await api.getDrivers(workspace)
+    cachedDrivers.value = data?.drivers || []
+    projectDrivers.value = data?.project_drivers || []
+    driverChrome.value = data?.chrome_version || ''
+    driverCacheRoot.value = data?.cache_root || ''
+    if (!driverDownloadVersion.value && driverChrome.value) {
+      driverDownloadVersion.value = driverChrome.value
+    }
+  } catch (error) {
+    ElMessage.error('加载驱动列表失败：' + (error.response?.data?.error || error.message || '未知错误'))
+  } finally {
+    loadingDrivers.value = false
+  }
+}
+
+async function downloadDriverVersion(versionOverride) {
+  const version = String(versionOverride ?? driverDownloadVersion.value).trim()
+  if (!version || driverDownloading.value) return
+  driverDownloading.value = true
+  try {
+    const { data } = await api.downloadRecordingDriver(version)
+    ElMessage.success(`已下载 chromedriver ${data.version || version}`)
+    await loadDrivers()
+    driverDialogOpen.value = false
+  } catch (error) {
+    ElMessage.error(error.response?.data?.error || error.message || '下载驱动失败')
+  } finally {
+    driverDownloading.value = false
+  }
+}
+
+async function downloadForProject(row) {
+  const workspace = row?.workspace || ''
+  if (!workspace || !driverChrome.value || driverDownloading.value) return
+  downloadingProject.value = workspace
+  driverDownloading.value = true
+  try {
+    const { data } = await api.downloadRecordingDriver(driverChrome.value)
+    ElMessage.success(`已下载 chromedriver ${data.version || driverChrome.value}，项目「${row.project || workspace}」现在可以匹配执行`)
+    await loadDrivers()
+  } catch (error) {
+    ElMessage.error(error.response?.data?.error || error.message || '下载驱动失败')
+  } finally {
+    driverDownloading.value = false
+    downloadingProject.value = ''
+  }
+}
+
+async function removeDriver(row) {
+  const version = row?.version || ''
+  if (!version) return
+  try {
+    await ElMessageBox.confirm(
+      `确定删除共享缓存里的 chromedriver ${version}？删除后，用到该版本的项目需要重新下载。`,
+      '删除驱动',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  try {
+    await api.deleteDriver(version)
+    ElMessage.success(`已删除 chromedriver ${version}`)
+    await loadDrivers()
+  } catch (error) {
+    ElMessage.error(error.response?.data?.error || error.message || '删除驱动失败')
+  }
+}
+
+function driverSize(size) {
+  const value = Number(size || 0)
+  if (!value) return '—'
+  if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`
+  if (value >= 1024) return `${(value / 1024).toFixed(0)} KB`
+  return `${value} B`
+}
 
 /* ---------- 模型服务（opencode 配置） ----------
    数据不是数据库，是项目根的 opencode.models.json。opencode 启动时读的是
@@ -523,12 +828,25 @@ const editSprintName = ref('')
 
 const tabs = computed(() => [
   { name: 'ai', label: '模型服务', count: modelCount.value },
-  { name: 'projects', label: '项目与迭代', count: projectList.value.length }
+  { name: 'projects', label: '项目与迭代', count: projectList.value.length },
+  { name: 'drivers', label: '驱动管理', count: cachedDrivers.value.length }
 ])
+
+watch(activeTab, (name) => {
+  if (name === 'drivers' && !cachedDrivers.value.length && !loadingDrivers.value) loadDrivers()
+})
+
+watch(() => route.query.tab, (tab) => {
+  if (tab === 'drivers') {
+    activeTab.value = 'drivers'
+    loadDrivers()
+  }
+})
 
 onMounted(() => {
   loadModels()
   loadProjectData()
+  if (activeTab.value === 'drivers') loadDrivers()
 })
 
 function applyView(data) {
@@ -1728,6 +2046,186 @@ async function confirmDeleteSprint(sprint) {
 .mchip-empty {
   font-size: 12px;
   color: var(--faint);
+}
+
+/* ---------- 驱动管理 ---------- */
+.driver-head-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.driver-title {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: .01em;
+}
+
+/* 顶部 Chrome 版本条：只给参照，不再放下载入口 */
+.driver-chrome-bar {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 10px 14px;
+  margin-bottom: 18px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--bg-sunken);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.driver-chrome-label {
+  color: var(--muted);
+}
+
+.driver-chrome-ver {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: .01em;
+}
+
+.driver-chrome-major {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.driver-chrome-missing {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.driver-chrome-tip {
+  margin-left: auto;
+  color: var(--faint);
+}
+
+.driver-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 10px;
+}
+
+.driver-section-head.is-second {
+  margin-top: 24px;
+}
+
+.driver-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.driver-section-count {
+  margin-left: 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--faint);
+}
+
+.driver-section-note {
+  margin: -4px 0 10px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.driver-link {
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.driver-link:hover {
+  color: var(--accent-hover);
+}
+
+.driver-dialog-desc {
+  margin: 0 0 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.65;
+}
+
+/* 项目行里的状态：标签 + 一句原因 */
+.driver-row-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.driver-row-note {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.cell-empty {
+  font-size: 12px;
+  color: var(--faint);
+}
+
+.driver-tag {
+  display: inline-block;
+  padding: 1px 7px;
+  margin-right: 4px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.driver-tag.is-ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.driver-tag.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.driver-tag.is-use {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 可用的行给一点浅绿底，缺驱动的行给浅黄底，扫一眼就能找到要处理的那行 */
+.set-table :deep(.is-match-row) {
+  --el-table-tr-bg-color: var(--ok-soft);
+}
+
+.set-table :deep(.is-missing-row) {
+  --el-table-tr-bg-color: var(--warn-soft);
+}
+
+.row-act:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+
+.row-act.is-danger:disabled:hover {
+  color: var(--faint);
+}
+
+@media (max-width: 900px) {
+  .driver-chrome-tip {
+    margin-left: 0;
+    flex-basis: 100%;
+  }
 }
 
 </style>

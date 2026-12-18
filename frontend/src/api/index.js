@@ -244,6 +244,16 @@ batchDeleteTestcases(ids) {
   getTestRunDriver(workspace) {
     return api.get('/automation/testrun/driver', { params: { workspace }, timeout: 60000 })
   },
+  // 驱动管理：共享缓存驱动清单 + 各 Robot 项目的驱动对照（workspace 可选，保证当前项目在列表里）
+  getDrivers(workspace) {
+    return api.get('/automation/drivers', {
+      params: workspace ? { workspace } : {},
+      timeout: 60000
+    })
+  },
+  deleteDriver(version) {
+    return api.delete(`/automation/drivers/${encodeURIComponent(version)}`, { timeout: 60000 })
+  },
   listTestRuns(workspace, limit = 20) {
     return api.get('/automation/testrun/runs', { params: { workspace, limit } })
   },

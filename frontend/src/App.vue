@@ -178,7 +178,9 @@ watchEffect(() => {
 }
 
 .el-main {
-  background: var(--bg-page);
+  /* 底色之上再铺一层极淡的顶光：纯灰的平面换成有一点纵深的画布。 */
+  background: var(--page-glow), var(--bg-page);
+  background-attachment: scroll, fixed;
   padding: 28px;
   min-height: calc(100vh - 56px);
   /* 导航线挂在这里的顶边，需要它当定位父级 */

@@ -187,6 +187,15 @@ watch(() => [props.workspace, props.file?.path], () => load(), { immediate: true
   --c-section: #d2a8ff;
   --c-meta: #7ee787;
   --c-line: 21px;
+  /* 把整块代码收成一张独立的深色面板：圆角 + 边框，
+     和外面浅色的报告区之间有一条清楚的边界，而不是一块直接贴上去的黑。
+     文件条保持浅底（它用的是正文色变量），圆角裁切交给 overflow。 */
+  margin-top: 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--bg-card);
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .06);
 }
 
 /* ---------- 文件条 ---------- */
@@ -335,6 +344,7 @@ watch(() => [props.workspace, props.file?.path], () => load(), { immediate: true
   text-align: center;
 }
 .code-hint.is-quiet { background: none; }
+.code-hint.is-quiet .code-hint-sub { color: var(--muted); }
 .code-hint-ico {
   width: 38px;
   height: 38px;
@@ -347,9 +357,10 @@ watch(() => [props.workspace, props.file?.path], () => load(), { immediate: true
   font: 600 12px/1 ui-monospace, monospace;
 }
 .code-hint-ico.is-bad { border-color: var(--danger-line); color: var(--danger); }
-.code-hint-title { margin: 0; font-size: 13px; color: var(--ink-2); }
-.code-hint-sub { margin: 0; font-size: 11.5px; line-height: 1.7; color: var(--faint); }
-.code-hint-sub b { color: var(--ink-2); font-weight: 600; }
+/* 空态压在深色代码底上：正文色在同底色下会灰掉看不清，统一用代码区的浅色字。 */
+.code-hint-title { margin: 0; font-size: 13px; color: var(--bg-code-ink); }
+.code-hint-sub { margin: 0; font-size: 11.5px; line-height: 1.7; color: #778295; }
+.code-hint-sub b { color: var(--bg-code-ink); font-weight: 600; }
 .code-hint-btn {
   margin-top: 10px;
   padding: 4px 12px;
