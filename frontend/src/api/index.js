@@ -307,6 +307,10 @@ batchDeleteTestcases(ids) {
   setDebugBreaks(id, steps) {
     return api.post(`/automation/testrun/debug/${id}/breaks`, { steps })
   },
+  // 在调试现场拾取元素定位：start 开拾取、stop 关。候选结果跟着 getDebugRun 轮询带回
+  debugPick(id, action = 'start') {
+    return api.post(`/automation/testrun/debug/${id}/pick`, { action }, { timeout: 15000 })
+  },
   // 让 AI 分析「这一行为什么挂」。异步：立刻回 202，结果跟着 getDebugRun 的轮询带回来
   analyzeDebugRun(id) {
     return api.post(`/automation/testrun/debug/${id}/analyze`, {}, { timeout: 20000 })

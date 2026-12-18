@@ -94,6 +94,9 @@
                    @click="stepInto">进入</el-button>
         <el-button size="small" :disabled="!(state.focus > 0)" title="回到上一层关键字"
                    @click="stepOut">跳出</el-button>
+        <el-button size="small" :type="pickOn ? 'warning' : 'default'" plain
+                   :loading="pickBusy" :disabled="!canPick" :title="pickHint"
+                   @click="togglePick">{{ pickOn ? '结束拾取' : '拾取元素' }}</el-button>
         <el-button size="small" type="primary" @click="togglePlay">继续</el-button>
       </div>
     </div>
@@ -107,6 +110,9 @@
         <div class="rd-fail-hint">{{ failHint }}</div>
       </div>
       <div class="rd-fail-acts">
+        <el-button size="small" :type="pickOn ? 'warning' : 'default'" plain
+                   :loading="pickBusy" :disabled="!canPick" :title="pickHint"
+                   @click="togglePick">{{ pickOn ? '结束拾取' : '拾取元素' }}</el-button>
         <el-button size="small" type="primary" plain :loading="analyzing || analysisRunning"
                    :title="analysisHint" @click="analyzeFailure">
           <span v-if="!(analyzing || analysisRunning)" class="rd-ai-spark">✦</span>
@@ -368,27 +374,117 @@
              拿用例文件去切资源文件的行号，会切出一段完全无关的代码。 -->
         <section v-if="kwOpen && !editing" class="rd-kw" :style="kwStyle">
           <div class="rd-kw-head">
-            <span class="rd-kw-badge">关键字内</span>
-            <template v-if="frame">
+            <div class="rd-kw-tabs">
+              <button type="button" :class="['rd-kw-badge', 'rd-kw-tab', { 'is-on': bottomTab === 'kw' }]"
+                      @click="bottomTab = 'kw'">关键字内</button>
+              <button type="button" :class="['rd-kw-badge', 'rd-kw-tab', { 'is-on': bottomTab === 'pick' }]"
+                      @click="bottomTab = 'pick'">
+                <span v-if="pickOn" class="rd-pick-dot"></span>拾取定位
+              </button>
+            </div>
+            <template v-if="bottomTab === 'pick'">
+              <span class="rd-kw-path" :title="pickTitle">{{ pickTitle }}</span>
+            </template>
+            <template v-else-if="frame">
               <span class="rd-kw-file" :title="frameFile || '用例文件'">{{ frameFileName }}</span>
               <span class="rd-kw-path" :title="framePath">{{ framePath }}</span>
               <span class="rd-kw-pos">{{ frame.lineno ? `第 ${frame.lineno} 行` : '行号未定位' }}</span>
             </template>
             <span v-else class="rd-kw-path">这一步没有可展示的正文</span>
             <div class="rd-kw-acts">
-              <button v-if="frame && frame.file && frame.file !== state.file" type="button"
-                      class="rd-mini" :disabled="!canEditKeyword" :title="kwEditHint"
-                      @click="startEdit(frame.file)">编辑此关键字</button>
-              <button v-if="kwBackups.length" type="button" class="rd-mini"
-                      :disabled="!canEditKeyword"
-                      title="把上一次保存前的版本放回去" @click="restorePrev(frame.file)">
-                恢复上一版
-              </button>
-              <button type="button" class="rd-mini" :title="kwExpanded ? '还原关键字面板高度' : '展开关键字面板'"
-                      @click="kwExpanded = !kwExpanded">{{ kwExpanded ? '还原' : '展开' }}</button>
+              <template v-if="bottomTab === 'pick'">
+                <button v-if="pickOn" type="button" class="rd-mini" :disabled="pickBusy"
+                        title="取消拾取（浏览器里按 Esc 也可以）" @click="togglePick">结束拾取</button>
+                <button v-else type="button" class="rd-mini" :disabled="!canPick || pickBusy"
+                        :title="pickHint" @click="togglePick">重新拾取</button>
+                <button type="button" class="rd-mini" :title="kwExpanded ? '还原面板高度' : '展开面板'"
+                        @click="kwExpanded = !kwExpanded">{{ kwExpanded ? '还原' : '展开' }}</button>
+              </template>
+              <template v-else>
+                <button v-if="frame && frame.file && frame.file !== state.file" type="button"
+                        class="rd-mini" :disabled="!canEditKeyword" :title="kwEditHint"
+                        @click="startEdit(frame.file)">编辑此关键字</button>
+                <button v-if="kwBackups.length" type="button" class="rd-mini"
+                        :disabled="!canEditKeyword"
+                        title="把上一次保存前的版本放回去" @click="restorePrev(frame.file)">
+                  恢复上一版
+                </button>
+                <button type="button" class="rd-mini" :title="kwExpanded ? '还原关键字面板高度' : '展开关键字面板'"
+                        @click="kwExpanded = !kwExpanded">{{ kwExpanded ? '还原' : '展开' }}</button>
+              </template>
             </div>
           </div>
-          <div ref="kwEl" class="rd-kw-body" @scroll.passive="onUserScroll">
+          <div v-if="bottomTab === 'pick'" class="rd-kw-body rd-pick" @scroll.passive="onUserScroll">
+            <div v-if="!pickView" class="rd-kw-tip">
+              停在某一步（或失败）后点「拾取元素」，再到浏览器里点一下目标元素，这里会列出 Robot/Selenium 可用的定位候选。
+            </div>
+            <div v-else-if="pickView.phase === 'waiting'" class="rd-pick-wait">
+              <div class="rd-pick-wait-title"><span class="rd-pick-dot"></span>正在等你在浏览器里点选目标元素</div>
+              <div class="rd-pick-wait-text">鼠标悬停会高亮，点击即取（默认拦截点击，按住 Alt 可真实点击）；按 Esc 或点「结束拾取」取消。</div>
+            </div>
+            <div v-else-if="pickView.phase === 'cancelled'" class="rd-kw-tip">已取消本次拾取。需要时再点「重新拾取」。</div>
+            <div v-else-if="pickView.phase === 'error'" class="rd-kw-tip is-err">拾取失败：{{ pickView.error || '未知错误' }}</div>
+            <div v-else>
+              <div class="rd-pick-head">
+                <span class="rd-pick-el">
+                  <b>{{ pickElLabel }}</b>
+                  <span v-if="pickElText" class="rd-pick-txt" :title="pickElText">「{{ pickElText }}」</span>
+                </span>
+                <span v-if="pickView.element && pickView.element.visible === false" class="rd-pick-tag warn">元素不可见</span>
+                <span v-else-if="pickView.element && pickView.element.visible" class="rd-pick-tag ok">可见</span>
+                <span v-if="pickView.phase === 'snap'" class="rd-pick-state">正在页面里核对候选…</span>
+              </div>
+              <div v-if="pickView.phase === 'done' && pickView.candidates && pickView.candidates.length" ref="pickEl" class="rd-pick-list">
+                <div v-for="(item, i) in pickView.candidates" :key="i"
+                     :data-key="pickKey(item, i)"
+                     :class="['rd-pick-row', { 'is-best': item.recommended }]">
+                  <template v-if="item.count > 1 && item.indexable">
+                    <button type="button"
+                            :class="['rd-pick-badge', 'rd-pick-seq-btn', pickBadge(item).tone, { 'is-open': openSeqKey === pickKey(item, i) }]"
+                            :title="openSeqKey === pickKey(item, i) ? '收起序号列表' : '展开序号列表，选第几个匹配'"
+                            @click="toggleSeq(item, i)">
+                      {{ pickBadge(item).text }}
+                      <span class="rd-pick-seq-cur">{{ pickIndex(item, i) != null ? `第 ${pickIndex(item, i) + 1} 个` : '选序号' }}</span>
+                      <span class="rd-pick-caret">▾</span>
+                    </button>
+                  </template>
+                  <span v-else :class="['rd-pick-badge', pickBadge(item).tone]" :title="pickBadge(item).tip">{{ pickBadge(item).text }}</span>
+                  <code class="rd-pick-loc" :class="{ 'is-off': item.count > 1 && !item.indexable }" :title="pickNote(item, i)">{{ pickText(item, i) }}</code>
+                  <button v-if="item.count > 1 && !item.indexable" type="button" class="rd-mini"
+                          disabled title="css 选择器带不了序号：换一条 xpath 候选再复制">复制</button>
+                  <button v-else type="button" class="rd-mini" :title="`复制：${pickText(item, i)}`"
+                          :disabled="item.count == null || item.count <= 0 || pickIndex(item, i) == null && item.count > 1"
+                          @click="copyLocator(pickText(item, i))">复制</button>
+                  <div v-if="item.count > 1 && !item.indexable" class="rd-pick-hint">
+                    css 选择器不能带序号，直接复制只会命中第 1 个；换一条 xpath 候选再用。
+                  </div>
+                  <div v-else-if="item.count > 1 && item.indexable && pickIndex(item, i) == null" class="rd-pick-hint">
+                    目标不在这次匹配里，请先在上面的下拉框里选第几个。
+                  </div>
+                  <div v-if="openSeqKey === pickKey(item, i)" class="rd-pick-menu">
+                    <div v-for="opt in item.options" :key="opt.index"
+                         :class="['rd-pick-opt', { 'is-on': pickIndex(item, i) === opt.index }]">
+                      <button type="button" class="rd-pick-opt-main" :title="opt.locator"
+                              @click="chooseSeq(item, i, opt)">
+                        <span class="rd-pick-opt-no">{{ opt.index + 1 }}</span>
+                        <span class="rd-pick-opt-text">{{ opt.label }}</span>
+                        <span v-if="!opt.visible" class="rd-pick-opt-tag">不可见</span>
+                      </button>
+                      <button type="button" class="rd-mini rd-pick-opt-cp"
+                              :title="`复制第 ${opt.index + 1} 个：${opt.locator}`"
+                              @click="copyLocator(opt.locator)">复制</button>
+                    </div>
+                    <div v-if="item.count > (item.options || []).length" class="rd-pick-opt-more">
+                      共 {{ item.count }} 个匹配，这里只列出前 {{ (item.options || []).length }} 个
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div v-else-if="pickView.phase === 'done'" class="rd-kw-tip">页面上没有可用的 Robot 定位候选，换一个更具体的元素再拾取一次。</div>
+              <div v-else-if="pickView.phase === 'snap'" class="rd-kw-tip">已取到元素，稍等片刻…</div>
+            </div>
+          </div>
+          <div v-else ref="kwEl" class="rd-kw-body" @scroll.passive="onUserScroll">
             <!-- 停住时即使没有 frame 也不能整块收起来：这块一消失，用户就不知道
                  自己停在哪了。宁可留一行说明，也不要让版面跳动。 -->
             <div v-if="!frame" class="rd-kw-tip">{{ kwEmptyText }}</div>
@@ -421,7 +517,7 @@ const router = useRouter()
 const EMPTY = { status: 'starting', steps: [], index: 0, total: 0, current: null,
                 error: null, drift: [], browser: null, file: '', test: '', mode: 'pause',
                 breaks: [], frame: null, shot: '', analysis: null,
-                stage: null, warnings: [],
+                stage: null, warnings: [], pick: null,
                 // 「进入某一步内部」：inside 只影响文案和按钮，进度仍按顶层步号走。
                 inside: false, can_into: false, focus: 0 }
 const state = ref({ ...EMPTY })
@@ -493,6 +589,146 @@ const kwExpanded = ref(false)
 const kwStyle = computed(() => (kwExpanded.value
   ? { height: '78%' }
   : { height: '50%' }))
+// 下半栏页签：关键字内 / 拾取定位。拾取开始自动切到「拾取定位」，之后可随时切回。
+const bottomTab = ref('kw')
+const pickBusy = ref(false)
+const pickView = computed(() => state.value.pick || null)
+const pickOn = computed(() => !!(pickView.value && pickView.value.on))
+const canPick = computed(() => ['paused', 'breakpoint', 'failed'].includes(state.value.status)
+  && state.value.browser !== 'closed')
+const pickHint = computed(() => {
+  if (pickOn.value) return '退出拾取（浏览器里按 Esc 也可以）'
+  if (!canPick.value) {
+    if (['paused', 'breakpoint', 'failed'].includes(state.value.status)) return '浏览器已关闭，没有现场可拾取'
+    return '先停住（暂停 / 断点 / 失败）才能拾取'
+  }
+  return '在浏览器里点选一个元素，列出 Robot/Selenium 可用的定位候选（只展示，不改脚本）'
+})
+const pickTitle = computed(() => {
+  const item = pickView.value
+  if (!item) return '还没拾取过'
+  const no = item.step ? `第 ${item.step} 步` : ''
+  const step = no ? (state.value.steps || []).find(s => s.no === item.step) : null
+  const name = step && step.name ? ` · ${step.name}` : ''
+  return no ? `${no}${name}` : '本次调试'
+})
+const pickElLabel = computed(() => {
+  const el = (pickView.value && pickView.value.element) || {}
+  if (!el.tag) return ''
+  let s = el.tag
+  if (el.id) s += `#${el.id}`
+  return s
+})
+const pickElText = computed(() => {
+  const el = (pickView.value && pickView.value.element) || {}
+  const text = String(el.text || '').replace(/\s+/g, ' ').trim()
+  return text.length > 40 ? `${text.slice(0, 40)}…` : text
+})
+// 多命中候选的序号选择：key = `${pickId}:${候选自身序号}`，值为选中的 index。
+// 默认选「目标元素在匹配里的那个序号」（后端 counted.index）；用户改了就用用户的。
+// 只在前端记，不写库——刷新页面后回到默认，而默认本来就是目标本身，不会弄错。
+const pickPicked = ref({})
+function pickKey(item, i) { return `${pickView.value?.id || 0}:${item.desc || i}` }
+function pickIndex(item, i) {
+  const v = pickPicked.value[pickKey(item, i)]
+  return v == null ? item.index : v
+}
+function pickText(item, i) {
+  if (item.count == null || item.count < 0) return item.locator
+  const idx = pickIndex(item, i)
+  if (item.count > 1 && item.indexable) {
+    const opt = (item.options || []).find(o => o.index === idx)
+    return opt ? opt.locator : item.base || item.locator
+  }
+  return item.locator
+}
+function pickNote(item, i) {
+  if (item.count == null || item.count < 0) return '这条定位在页面里执行出错'
+  if (item.count <= 1) return item.locator
+  if (!item.indexable) return 'css 选择器带不了序号：按原样复制只会命中第 1 个，换一条 xpath 更稳'
+  if (pickIndex(item, i) == null) return '目标不在这次匹配里（可能被遮挡或位置漂了），先在下拉框里选第几个'
+  return item.base || item.locator
+}
+const openSeqKey = ref('')
+const pickEl = ref(null)
+function toggleSeq(item, i) {
+  const key = pickKey(item, i)
+  openSeqKey.value = openSeqKey.value === key ? '' : key
+  nextTick(() => {
+    if (openSeqKey.value !== key) return
+    const row = pickEl.value && pickEl.value.querySelector(`[data-key="${key}"]`)
+    const act = row && row.querySelector('.rd-pick-opt.is-on')
+    if (act && act.scrollIntoView) act.scrollIntoView({ block: 'nearest' })
+  })
+}
+function chooseSeq(item, i, option) {
+  pickPicked.value = { ...pickPicked.value, [pickKey(item, i)]: option.index }
+  openSeqKey.value = ''
+}
+function onPickDocClick(e) {
+  if (!openSeqKey.value) return
+  if (pickEl.value && pickEl.value.contains(e.target)) return
+  openSeqKey.value = ''
+}
+// 新的一轮拾取（id 变了）或页面关闭时：收起下拉框、丢掉上一轮选过的序号。
+watch(() => pickView.value && pickView.value.id, () => {
+  openSeqKey.value = ''
+  pickPicked.value = {}
+})
+function pickBadge(item) {
+  const count = item.count
+  const relation = item.relation
+  if (count === 0) return { text: '未命中', tone: 'none', tip: '当前页面上没有匹配到元素' }
+  if (count == null || count < 0) return { text: '数不了', tone: 'none', tip: '这条定位在页面里执行出错' }
+  if (relation === 'other') return { text: '指向别人', tone: 'bad', tip: '命中的元素不是目标本身（也不是它的祖先/后代），写进脚本会点错' }
+  if (relation === 'gone') return { text: '目标已不在', tone: 'none', tip: '目标元素已经从页面上消失' }
+  if (count === 1) {
+    if (item.recommended) return { text: '推荐', tone: 'best', tip: '唯一命中且就是目标，按 SeleniumLibrary 偏好排序第一' }
+    return { text: '唯一', tone: 'ok', tip: '当前页面上只命中 1 个元素' }
+  }
+  if (item.indexable) {
+    return { text: `多 ${count}`, tone: 'warn', tip: '当前页面上命中多个：点开下拉框选第几个（默认选目标元素所在的那个）' }
+  }
+  return { text: `多 ${count}`, tone: 'warn', tip: '当前页面上命中多个，且 css 不能带序号；换一条 xpath 候选更稳' }
+}
+async function copyLocator(text) {
+  const value = String(text || '')
+  if (!value) return
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value)
+    } else {
+      const box = document.createElement('textarea')
+      box.value = value
+      box.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;'
+      document.body.appendChild(box)
+      box.select()
+      document.execCommand('copy')
+      box.remove()
+    }
+    ElMessage.success('已复制定位')
+  } catch (error) {
+    ElMessage.warning('复制失败，请手动选中复制')
+  }
+}
+async function togglePick() {
+  if (!runId.value || pickBusy.value) return
+  const next = pickOn.value ? 'stop' : 'start'
+  pickBusy.value = true
+  try {
+    const { data } = await api.debugPick(runId.value, next)
+    if (data) apply(data)
+    if (next === 'start') {
+      bottomTab.value = 'pick'
+      pickBusy.value = false
+      if (!finished.value) startPoll()
+    }
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    pickBusy.value = false
+  }
+}
 const editLineCount = computed(() => draft.value.split('\n').length)
 // 校验没通过时留在代码区：toast 三秒就没了，用户回头想「刚才是哪行」就没了依据。
 // line 是能定位到的那一行（关键字不存在时按关键字名反查），定位不到就是 0。
@@ -1701,6 +1937,7 @@ onMounted(async () => {
     return
   }
   syncDockTitle()
+  document.addEventListener('click', onPickDocClick, true)
   const data = await refresh()
   if (data) await loadCode()
   startPoll()
@@ -1716,6 +1953,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('click', onPickDocClick, true)
   stopPoll()
   // 调试栏只是一个展示窗口：关掉它不该把还在跑的调试一起掐死，主界面那边还要继续
   // 单步。真正结束调试的入口是主窗口的「退出」，或者调试栏上的「退出拼接」（它会先
@@ -2260,6 +2498,116 @@ onBeforeUnmount(() => {
   color: var(--accent);
   background: var(--accent-soft);
 }
+/* 下半栏页签：关键字内 / 拾取定位。沿用徽标的块状视觉，未选中的退成描边灰。 */
+.rd-kw-tabs { flex: none; display: flex; align-items: center; gap: 4px; }
+.rd-kw-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rd-kw-tab:hover { color: var(--ink-2); }
+.rd-kw-tab.is-on { color: var(--accent); background: var(--accent-soft); }
+.rd-pick-dot {
+  width: 6px; height: 6px; flex: none; border-radius: 50%;
+  background: #ff9f0a; box-shadow: 0 0 0 2px rgba(255, 159, 10, .22);
+}
+.rd-pick { padding: 8px 12px 12px; }
+.rd-pick-wait {
+  padding: 12px 14px;
+  border: 1px dashed var(--line-ctl);
+  border-radius: 8px;
+  background: var(--bg-card);
+}
+.rd-pick-wait-title {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12.5px; font-weight: 600; color: var(--ink);
+}
+.rd-pick-wait-text { margin-top: 4px; font-size: 12px; color: var(--muted); line-height: 1.6; }
+.rd-pick-head {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-bottom: 8px; font-size: 12px; color: var(--ink-2);
+}
+.rd-pick-el { min-width: 0; display: inline-flex; align-items: baseline; gap: 4px; }
+.rd-pick-el b { font-family: var(--mono, ui-monospace, Consolas, monospace); font-weight: 600; color: var(--ink); }
+.rd-pick-txt { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+.rd-pick-tag {
+  flex: none; padding: 0 5px; border-radius: 4px; font-size: 10.5px; line-height: 1.6;
+}
+.rd-pick-tag.ok { color: #1d9e75; background: rgba(29, 158, 117, .12); }
+.rd-pick-tag.warn { color: var(--warn, #b57d00); background: rgba(181, 125, 0, .12); }
+.rd-pick-state { flex: none; color: var(--muted); font-size: 11.5px; }
+.rd-pick-list { display: flex; flex-direction: column; gap: 4px; }
+.rd-pick-row {
+  position: relative;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 4px 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--bg-card);
+}
+.rd-pick-row.is-best { border-color: var(--accent); background: var(--accent-soft); }
+.rd-pick-badge {
+  flex: none; min-width: 42px; text-align: center;
+  padding: 1px 5px; border-radius: 4px;
+  font-size: 10.5px; line-height: 1.6;
+  color: var(--muted); background: var(--bg-sunken);
+}
+.rd-pick-badge.best { color: var(--accent-ink); background: rgba(10, 132, 255, .18); font-weight: 600; }
+.rd-pick-badge.ok { color: #1d9e75; background: rgba(29, 158, 117, .12); }
+.rd-pick-badge.warn { color: var(--warn, #b57d00); background: rgba(181, 125, 0, .12); }
+.rd-pick-badge.bad { color: var(--danger); background: var(--danger-soft); }
+.rd-pick-badge.none { color: var(--faint); }
+/* 多命中的徽标兼作下拉开关：带「第 N 个 ▾」，点开在行下面展开序号列表。 */
+.rd-pick-seq-btn {
+  display: inline-flex; align-items: center; gap: 3px;
+  border: 1px solid transparent; cursor: pointer; font-family: inherit;
+}
+.rd-pick-seq-btn:hover, .rd-pick-seq-btn.is-open { border-color: currentColor; }
+.rd-pick-seq-cur { font-weight: 600; }
+.rd-pick-caret { font-size: 9px; line-height: 1; opacity: .75; }
+.rd-pick-loc {
+  flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 11.5px; color: var(--ink);
+}
+.rd-pick-loc.is-off { color: var(--faint); }
+.rd-pick-hint {
+  flex-basis: 100%; margin: 1px 0 0 48px;
+  font-size: 11px; color: var(--warn, #b57d00); line-height: 1.5;
+}
+.rd-pick-menu {
+  flex-basis: 100%; margin: 2px 0 2px 48px;
+  max-height: 168px; overflow: auto;
+  border: 1px solid var(--line-ctl); border-radius: 6px;
+  background: var(--bg-page);
+  box-shadow: var(--shadow-pop, 0 4px 12px rgba(0, 0, 0, .08));
+}
+.rd-pick-opt { display: flex; align-items: center; gap: 4px; padding: 0 6px 0 0; }
+.rd-pick-opt:hover { background: var(--bg-sunken); }
+.rd-pick-opt.is-on { background: var(--accent-soft); color: var(--ink); }
+.rd-pick-opt-main {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px;
+  padding: 4px 4px 4px 8px; border: 0; background: transparent;
+  color: inherit; font-family: inherit; font-size: 11.5px;
+  text-align: left; cursor: pointer;
+}
+.rd-pick-opt-cp { flex: none; height: 20px; padding: 0 6px; font-size: 10.5px; }
+.rd-pick-opt-no {
+  flex: none; min-width: 16px; text-align: center;
+  padding: 0 3px; border-radius: 3px;
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 10.5px; color: var(--accent-ink); background: var(--accent-soft);
+}
+.rd-pick-opt.is-on .rd-pick-opt-no { background: var(--accent); color: #fff; }
+.rd-pick-opt-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rd-pick-opt-tag { flex: none; font-size: 10px; color: var(--faint); }
+.rd-pick-opt-more { padding: 4px 8px; font-size: 10.5px; color: var(--muted); border-top: 1px solid var(--line-soft); }
 .rd-kw-path {
   flex: 1;
   min-width: 0;

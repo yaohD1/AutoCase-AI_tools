@@ -425,6 +425,17 @@ def debug_undock_window(run_id):
                         'error': '窗口操作失败：%s' % exc}), 200
 
 
+@testrun_bp.route('/automation/testrun/debug/<run_id>/pick', methods=['POST'])
+def pick_debug_run(run_id):
+    """开始 / 结束在调试现场拾取元素定位（只取候选，不改脚本）。"""
+    body = request.get_json(silent=True) or {}
+    action = (body.get('action') or 'start').strip()
+    try:
+        return jsonify(runner.debug_pick(run_id, action))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), 400
+
+
 @testrun_bp.route('/automation/testrun/debug/<run_id>/breaks', methods=['POST'])
 def set_debug_breaks(run_id):
     """整体替换断点集合。前端每次增删都把完整列表发上来，不做增量——

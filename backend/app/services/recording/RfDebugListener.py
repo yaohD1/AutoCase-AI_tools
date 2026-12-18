@@ -33,6 +33,8 @@ import time
 STATE_FILE = 'state.json'
 CONTROL_FILE = 'control.json'
 PROBE_FILE = 'probe.json'
+PICK_FILE = 'pick.json'
+PICK_SPECS_FILE = 'pick_specs.json'
 # 终态：调试页只在状态变了且落在这些值里时补写结束时间/总耗时。
 TERMINAL_STATUSES = ('done', 'failed', 'stopped', 'timeout', 'error')
 # 步骤截图：每步开始前（闸门放行后、真正执行前）截一张「上一步完成后的稳定画面」，
@@ -174,6 +176,137 @@ for (var m = 0; m < nodes.length && m < maxMatches; m++) {
 return {count: nodes.length, matches: matches,
         page: {url: location.href, title: document.title}};
 """
+
+# 调试现场拾取定位：逐条候选在当前页面里数命中数，并判断命中元素与目标的
+# 关系（self / ancestor / descendant / other / gone）。目标由 recorder.js 打的
+# data-autocase-target 标记认出（和录制侧 FIND_INDEX_JS 同一口径）。
+PICK_COUNT_JS = r"""
+var specs = arguments[0];
+var mark = arguments[1];
+var attr = 'data-autocase-target';
+var target = mark ? document.querySelector('[' + attr + '="' + mark + '"]') : null;
+var out = [];
+for (var i = 0; i < specs.length; i++) {
+  var spec = specs[i];
+  var nodes = [];
+  try {
+    if (spec.strategy === 'xpath') {
+      var snap = document.evaluate(spec.value, document, null,
+        XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+      for (var k = 0; k < snap.snapshotLength; k++) {
+        nodes.push(snap.snapshotItem(k));
+      }
+    } else if (spec.strategy === 'css') {
+      nodes = Array.prototype.slice.call(document.querySelectorAll(spec.value));
+    }
+  } catch (e) {
+    out.push({kind: spec.kind, desc: spec.desc, count: -1, error: String(e)});
+    continue;
+  }
+  var count = nodes.length;
+  var relation = null;
+  var index = null;
+  if (mark && !target) {
+    relation = 'gone';
+  } else if (mark) {
+    var at = nodes.indexOf(target);
+    if (at >= 0) { relation = 'self'; index = count > 1 ? at : null; }
+    else {
+      for (var a = 0; a < count; a++) {
+        if (nodes[a].contains && nodes[a].contains(target)) { relation = 'ancestor'; index = a; break; }
+      }
+      if (!relation) {
+        for (var d = 0; d < count; d++) {
+          if (target.contains && target.contains(nodes[d])) { relation = 'descendant'; index = d; break; }
+        }
+      }
+      if (!relation) { relation = 'other'; }
+    }
+  }
+  // 多命中时把前几个匹配压缩成一行摘要，给界面上的序号下拉框看：
+  // 光有「第 3 个」没法选，得知道第 1、2、3 个分别是什么。
+  var items = [];
+  if (count > 1) {
+    for (var m = 0; m < count && m < 12; m++) {
+      var el = nodes[m];
+      var row = el.closest ? el.closest('tr, li, [role=row], [role=listitem], dd, article') : null;
+      items.push({
+        index: m,
+        tag: String(el.tagName || '').toLowerCase(),
+        text: String((el.innerText || el.textContent || '')).replace(/\s+/g, ' ').trim().slice(0, 60),
+        row: row ? String(row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120) : null,
+        visible: !!(el.getClientRects && el.getClientRects().length),
+      });
+    }
+  }
+  out.push({kind: spec.kind, desc: spec.desc, count: count, relation: relation, index: index,
+            items: items});
+}
+return out;
+"""
+
+# 拾取结果的页面摘要：元素长什么样、可不可见。用目标标记找元素，找不到返回 null。
+PICK_DETAIL_JS = r"""
+var mark = arguments[0];
+if (!mark) { return null; }
+var el = document.querySelector('[data-autocase-target="' + mark + '"]');
+if (!el) { return null; }
+var r = el.getBoundingClientRect();
+var st = window.getComputedStyle(el);
+var visible = (r.width > 0 || r.height > 0) && st.visibility !== 'hidden' && st.display !== 'none';
+return {visible: !!visible, width: Math.round(r.width), height: Math.round(r.height)};
+"""
+
+# 注入 recorder.js 时的引导：不装录制面板（HUD），只开拾取层。点击后结果先存到
+# window 上等 Python 侧来取；Esc 或再次关闭拾取时记取消标记。
+PICK_BOOT_JS = r"""
+(function () {
+  window.__AUTOCASE_HUD_PANEL = false;
+  if (window.__autocase_pick_result) { try { delete window.__autocase_pick_result; } catch (e) {} }
+  window.__autocase_pick_cancel = false;
+  window.__pwEmit = function (raw) {
+    var data = null;
+    try { data = JSON.parse(raw); } catch (e) { return; }
+    if (!data || data.type !== 'pick') { return; }
+    window.__autocase_pick_result = data.snap || null;
+    try { window.__pwSetPick(false); } catch (e) {}
+  };
+  window.__pwHudAction = function (action) {
+    if (action === 'pick-off') {
+      window.__autocase_pick_cancel = true;
+      try { window.__pwSetPick(false); } catch (e) {}
+    }
+  };
+})();
+"""
+
+PICK_ON_JS = r"""
+if (typeof window.__pwSetPaused === 'function') { window.__pwSetPaused(true); }
+if (typeof window.__pwSetPick === 'function') { window.__pwSetPick(true); }
+return !!window.__pwRecorderInstalled;
+"""
+
+PICK_OFF_JS = r"""
+try { if (typeof window.__pwSetPick === 'function') { window.__pwSetPick(false); } } catch (e) {}
+return true;
+"""
+
+PICK_FETCH_JS = r"""
+var result = window.__autocase_pick_result || null;
+var cancelled = !!window.__autocase_pick_cancel;
+if (result || cancelled) {
+  window.__autocase_pick_result = null;
+  window.__autocase_pick_cancel = false;
+}
+return {result: result, cancelled: cancelled,
+        installed: !!window.__pwRecorderInstalled && typeof window.__pwSetPick === 'function'};
+"""
+
+PICK_CLEAR_MARK_JS = (
+    "document.querySelectorAll('[data-autocase-target]')"
+    ".forEach(function (el) { el.removeAttribute('data-autocase-target'); }); return true;"
+)
+
 
 # 页面提示观察器：注入一次后持续监听新增的 toast/snackbar/alert 节点，
 # 把出现的文字记在 window 与 localStorage（跨页面跳转仍保留，同源）。
@@ -504,6 +637,12 @@ class RfDebugListener:
         self._toast_hooked = False   # 页面提示观察器只注入一次
         self._toast_url = ''         # 注入观察器时的页面地址：页面跳转后要重新注入
         self._toast_cleared = False  # 每个用例清一次历史提示，避免拿到上一轮残留
+        # 拾取定位状态：当前进入的拾取 id、已注入的 id、已写 snap 的 id、已数完的 id。
+        # 同一个 id 只做一次，避免每 60ms 一轮的闸门循环反复注入/重复写文件。
+        self._pick_active = 0        # 正在等用户点选的拾取 id（0 = 没在拾取）
+        self._pick_done = set()      # 已写回 pick.json 的拾取 id
+        self._pick_specs_id = 0      # 已计数的拾取 id
+        self._pick_js = None         # recorder.js 正文缓存（按需读一次）
         # 关键字时间线：每次进入关键字记 {ts, step, name}，用来把 toast 出现时间
         # 对齐到当时正在执行的顶层步骤/关键字（toast 可能很快就消失，失败时已看不到）。
         self._timeline = []
@@ -694,6 +833,161 @@ class RfDebugListener:
             self._toast_url = url
         except Exception:  # noqa: BLE001 - 页面未就绪/跳转中，下次重试
             return
+
+    # ---------- 页面拾取：注入 recorder.js、取点击结果、计数候选 ----------
+
+    def _pick_recorder_js(self):
+        """recorder.js 正文（和本文件同目录）。读不到返回空串。"""
+        if self._pick_js is not None:
+            return self._pick_js
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'recorder.js')
+        try:
+            with open(path, encoding='utf-8') as fh:
+                self._pick_js = fh.read()
+        except OSError:
+            self._pick_js = ''
+        return self._pick_js
+
+    def _pick_start(self, driver, pick_id):
+        """把 recorder.js 注入页面并打开拾取层。返回是否成功。"""
+        try:
+            driver.execute_script(PICK_BOOT_JS)
+            source = self._pick_recorder_js()
+            if source:
+                driver.execute_script(source)
+            return bool(driver.execute_script(PICK_ON_JS))
+        except Exception:  # noqa: BLE001 - 页面未就绪/跳转中，下一轮再试
+            return False
+
+    def _pick_write(self, data):
+        if not self.dir:
+            return
+        try:
+            _atomic_write(self._path(PICK_FILE), data)
+        except OSError:
+            pass
+
+    def _pick_count_tick(self, driver, pick_id, specs_data):
+        """按父进程给的候选定位在当前页面里数命中数，写回 pick.json。"""
+        if self._pick_specs_id == pick_id:
+            return
+        self._pick_specs_id = pick_id
+        specs = specs_data.get('specs') or []
+        mark = str(specs_data.get('mark') or '')
+        try:
+            counted = driver.execute_script(PICK_COUNT_JS, specs, mark)
+            detail = driver.execute_script(PICK_DETAIL_JS, mark)
+        except Exception as exc:  # noqa: BLE001 - 页面已跳转/关闭
+            counted, detail = [], None
+            self._pick_write({'id': pick_id, 'step': specs_data.get('step'),
+                              'phase': 'error', 'error': str(exc)[:160],
+                              'at': time.strftime('%Y-%m-%d %H:%M:%S')})
+            return
+        try:
+            driver.execute_script(PICK_CLEAR_MARK_JS)
+        except Exception:  # noqa: BLE001
+            pass
+        out = []
+        by_key = {(s.get('kind'), s.get('desc')): s for s in specs}
+        for item in (counted or []):
+            if not isinstance(item, dict):
+                continue
+            base = by_key.get((item.get('kind'), item.get('desc'))) or {}
+            out.append({
+                'kind': item.get('kind'), 'desc': item.get('desc'),
+                'count': item.get('count'), 'index': item.get('index'),
+                'relation': item.get('relation'),
+                'items': item.get('items') or [],
+                'spec': {'kind': base.get('kind') or item.get('kind'),
+                         'desc': base.get('desc') or item.get('desc'),
+                         'method': 'locator',
+                         'args': [('xpath=' + base.get('value', ''))
+                                  if base.get('strategy') == 'xpath'
+                                  else ('css=' + base.get('value', ''))]},
+            })
+        pick = self._read_json(PICK_FILE) or {}
+        snap = pick.get('snap') or {}
+        self._pick_write({'id': pick_id, 'step': specs_data.get('step'),
+                          'phase': 'done', 'snap': snap, 'counted': out,
+                          'visible': (detail or {}).get('visible'),
+                          'at': time.strftime('%Y-%m-%d %H:%M:%S')})
+
+    def _pick_off(self):
+        """收起页面上的拾取层（放行 / 停止时调用）。没有拾取在跑就什么都不做。"""
+        if not self._pick_active:
+            return
+        self._pick_active = 0
+        driver = self._driver()
+        if driver is None:
+            return
+        try:
+            driver.execute_script(PICK_OFF_JS)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _pick_tick(self, ctrl=None):
+        """拾取一轮：处理注入/取结果，并在 snap 后按规格文件计数。返回是否正在拾取。"""
+        ctrl = ctrl if isinstance(ctrl, dict) else self._read_control()
+        spec = ctrl.get('pick') or {}
+        pick_id = int(spec.get('id') or 0)
+        on = bool(spec.get('on'))
+        if not on or not pick_id:
+            self._pick_off()
+            return False
+        driver = self._driver()
+        if driver is None:
+            return True
+        if pick_id not in self._pick_done:
+            if self._pick_active != pick_id:
+                if not self._pick_start(driver, pick_id):
+                    return True
+                self._pick_active = pick_id
+                return True
+            try:
+                got = driver.execute_script(PICK_FETCH_JS)
+            except Exception:  # noqa: BLE001
+                got = None
+            if isinstance(got, dict) and got.get('installed') is False and not got.get('result') \
+                    and not got.get('cancelled'):
+                # 页面在拾取期间跳转过：recorder 已经随旧文档走了，重新注入。
+                self._pick_active = 0
+                return True
+            if isinstance(got, dict):
+                snap = got.get('result')
+                if isinstance(snap, dict):
+                    self._pick_done.add(pick_id)
+                    self._pick_active = 0
+                    self._pick_write({'id': pick_id, 'step': spec.get('step'),
+                                      'phase': 'snap', 'snap': snap,
+                                      'at': time.strftime('%Y-%m-%d %H:%M:%S')})
+                    return True
+                if got.get('cancelled'):
+                    self._pick_done.add(pick_id)
+                    self._pick_active = 0
+                    self._pick_write({'id': pick_id, 'step': spec.get('step'),
+                                      'phase': 'cancelled',
+                                      'at': time.strftime('%Y-%m-%d %H:%M:%S')})
+                    return True
+            return True
+        # 已交卷：等父进程写好候选规格后计数。
+        if self._pick_specs_id != pick_id:
+            try:
+                specs_data = self._read_json(PICK_SPECS_FILE)
+            except Exception:  # noqa: BLE001
+                specs_data = None
+            if isinstance(specs_data, dict) and specs_data.get('id') == pick_id:
+                self._pick_count_tick(driver, pick_id, specs_data)
+        return True
+
+    def _read_json(self, name):
+        path = self._path(name)
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            with open(path, encoding='utf-8') as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return None
 
     def _fetch_toasts(self):
         """取回页面里记录的提示（toast/snackbar）。没有 driver 或没有提示返回 []。"""
@@ -1080,6 +1374,11 @@ class RfDebugListener:
             if rev > self.seen_rev:
                 self.seen_rev = rev
                 if self._apply_control(mode, frame):
+                    # 放行 / 单步：先把页面上的拾取层收掉（父进程同时把 pick.on 置 false）。
+                    try:
+                        self._pick_off()
+                    except Exception:  # noqa: BLE001
+                        pass
                     # 记下「刚刚消费了什么、焦点落在哪」：排查「点了进入却没进去」时，
                     # 状态文件里能看到这一笔，不用去猜是命令没到还是匹配失败。
                     self._save(focus=self.focus)
@@ -1103,6 +1402,11 @@ class RfDebugListener:
                     if paused_frame:
                         fields['frame'] = paused_frame
                     self._save(**fields)
+            # 停住期间处理「拾取元素」：注入拾取层、取点击结果、按候选计数。
+            try:
+                self._pick_tick(ctrl)
+            except Exception:  # noqa: BLE001 - 拾取是辅助能力，出错不能让闸门崩
+                pass
             time.sleep(POLL_SECONDS)
 
     # ---------- Robot 回调 ----------

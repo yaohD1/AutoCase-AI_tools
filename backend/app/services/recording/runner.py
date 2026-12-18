@@ -1199,6 +1199,14 @@ def debug_set_breaks(run_id, steps):
     return dbg.set_breaks(steps)
 
 
+def debug_pick(run_id, action):
+    """开始 / 结束在调试现场拾取元素定位。调试已结束或未运行时返回错误。"""
+    dbg = rundebug.current(run_id)
+    if dbg is None:
+        raise RunnerError('这次调试执行已经结束了')
+    return dbg.pick(action)
+
+
 def start(app, workspace, selection, framework=None, debug=None, driver_version=None):
     """建立运行记录并起线程。selection 是用例 id 列表。
 

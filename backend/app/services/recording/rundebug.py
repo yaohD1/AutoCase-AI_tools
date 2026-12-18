@@ -340,6 +340,170 @@ def _read_probe(folder):
     return data if isinstance(data, dict) else None
 
 
+PICK_FILE = 'pick.json'
+PICK_SPECS_FILE = 'pick_specs.json'
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _rf_specs(snap):
+    """从页面快照生成 Robot/Selenium 候选定位（只取 rf_ 组，按 RF 偏好排序）。"""
+    from app.services.recording.locators import build_specs, pool_for
+    counted = [{'kind': s['kind'], 'desc': s['desc'], 'spec': s}
+               for s in build_specs(snap or {}) if str(s.get('kind') or '').startswith('rf_')]
+    return [item['spec'] for item in pool_for('robot-selenium', counted)]
+
+
+def _write_pick_specs(folder, pick):
+    """父进程看到拾取快照后生成候选定位，交给 listener 在页面里逐条计数。
+
+    pick.json 里只存了 snap（原始快照）；候选的生成/排序用本项目自己的 locators，
+    listener 跑在目标项目环境里 import 不到这些代码，所以由父进程算好写进
+    pick_specs.json，listener 只负责在页面里数命中数。
+    """
+    specs = []
+    for spec in _rf_specs(pick.get('snap') or {}):
+        args = spec.get('args') or []
+        raw = str(args[0]) if args else ''
+        if raw.startswith('xpath='):
+            strategy, value = 'xpath', raw[6:]
+        elif raw.startswith('css='):
+            strategy, value = 'css', raw[4:]
+        else:
+            continue
+        specs.append({'kind': spec.get('kind'), 'desc': spec.get('desc'),
+                      'strategy': strategy, 'value': value})
+    payload = {'id': pick.get('id'), 'step': pick.get('step'), 'specs': specs,
+               'mark': str((pick.get('snap') or {}).get('_mark') or '')}
+    _atomic_write(Path(folder) / PICK_SPECS_FILE, payload)
+
+
+def _pick_item_label(it):
+    """序号下拉框里一行匹配的说明：优先行文本（一排「删除」只有行文本分得清），其次自身文本。"""
+    for field in ('row', 'text'):
+        text = str(it.get(field) or '').strip()
+        if text:
+            return text if len(text) <= 28 else text[:27] + '…'
+    return '<%s>' % (it.get('tag') or '元素')
+
+
+def _pick_view(folder, pick):
+    """给前端的一份拾取视图：元素摘要 + 按 RF 偏好排序的候选 + 推荐那条。
+
+    多命中的候选（count > 1）额外带 items / options：
+    - items：页面上前几个匹配的摘要（第几个、行文本、是否可见）；
+    - options：每个序号对应的「可复制定位」，xpath 用 inline_nth 把序号写进表达式
+      （xpath=(...)[n]），Selenium 直接拿去用；css 带不了序号，indexable=False。
+    默认选中目标元素所在的那个序号（counted.index），所以直接复制就是对的；
+    目标不在匹配里（index 为空）时不给默认值，必须由人在下拉框里选。
+    """
+    from app.services.recording.locators import inline_nth, pick_for, pool_for
+    snap = pick.get('snap') or {}
+    counted = pick.get('counted') or []
+    primary = pick_for('robot-selenium', counted) if counted else None
+    ordered = pool_for('robot-selenium', counted) if counted else []
+    candidates = []
+    for item in ordered:
+        spec = item.get('spec') or {}
+        raw = str((spec.get('args') or [''])[0])
+        if raw.startswith('xpath='):
+            locator = raw
+        elif raw.startswith('css='):
+            locator = raw
+        else:
+            locator = str(item.get('desc') or '')
+        count = item.get('count')
+        index = item.get('index')
+        indexable = False
+        options = []
+        if isinstance(count, int) and count > 1:
+            # 只有 xpath 能把序号写进定位表达式；css 交给调用方按不可索引处理。
+            inline_ok, _ = inline_nth(locator, 0)
+            indexable = inline_ok != locator
+            if indexable:
+                for it in (item.get('items') or [])[:12]:
+                    try:
+                        n = int(it.get('index'))
+                    except (TypeError, ValueError):
+                        continue
+                    options.append({
+                        'index': n, 'label': _pick_item_label(it),
+                        'text': str(it.get('text') or ''), 'visible': it.get('visible') is not False,
+                        'locator': inline_nth(locator, n)[0],
+                        'option': it.get('index'),
+                    })
+        effective = locator
+        if indexable and isinstance(index, int) and index >= 0:
+            effective = inline_nth(locator, index)[0]
+        candidates.append({
+            'kind': item.get('kind'), 'desc': item.get('desc'),
+            'base': locator, 'locator': effective,
+            'count': count, 'index': index, 'indexable': indexable,
+            'options': options,
+            'relation': item.get('relation'), 'volatile': bool(item.get('volatile')),
+            'vendor': bool(item.get('vendor')),
+            'recommended': bool(primary and item.get('desc') == primary.get('desc')),
+        })
+    recommended = next((c for c in candidates if c['recommended']), None)
+    element = {
+        'tag': snap.get('tag') or '', 'id': snap.get('id') or '',
+        'name': snap.get('name') or '', 'text': snap.get('text') or '',
+        'role': snap.get('role') or '', 'visible': pick.get('visible'),
+    }
+    return {
+        'id': pick.get('id'), 'step': pick.get('step'),
+        'phase': pick.get('phase') or 'picked',
+        'error': pick.get('error') or '',
+        'element': element, 'candidates': candidates,
+        'recommended': recommended.get('locator') if recommended else '',
+        'at': pick.get('at') or '',
+    }
+
+
+def _pick_state(folder, on=False, pick_id=None, step=None):
+    """读拾取结果；拿到 snap 阶段就顺手生成 pick_specs.json 让 listener 去计数。
+
+    幂等：同一个 id 的规格只写一次，state() 每 300ms 轮询一次不会反复重写文件。
+    还没点到元素时 pick.json 不存在，返回一个 waiting 视图让前端知道拾取正在进行。
+    旧一轮的 pick.json 不再显示：只认当前这轮（或当前 on 时）的结果。
+    """
+    pick = _read_json(Path(folder) / PICK_FILE)
+    if pick and pick_id and pick.get('id') not in (None, pick_id):
+        # 上一轮拾取的残留结果：这一轮已经重新发起，不能拿旧元素冒充新结果。
+        # pick_id 为 0 表示父进程重启过、只从落盘文件重建：没有「当前轮」，显示最后一次结果。
+        pick = None
+    if not pick:
+        if not on:
+            return None
+        return {'on': True, 'id': pick_id, 'step': step, 'phase': 'waiting',
+                'error': '', 'element': None, 'candidates': [],
+                'recommended': '', 'at': ''}
+    if pick.get('phase') == 'cancelled':
+        # 取消的那一轮没有元素/候选，统一成同一套字段，前端不用到处判空。
+        return {'on': bool(on), 'id': pick.get('id'), 'step': pick.get('step'),
+                'phase': 'cancelled', 'error': '', 'element': None,
+                'candidates': [], 'recommended': '', 'at': pick.get('at') or ''}
+    phase = pick.get('phase') or ''
+    if phase == 'snap' and pick.get('snap'):
+        specs_path = Path(folder) / PICK_SPECS_FILE
+        specs = _read_json(specs_path)
+        if not specs or specs.get('id') != pick.get('id'):
+            try:
+                _write_pick_specs(folder, pick)
+            except OSError:
+                pass
+    view = _pick_view(folder, pick)
+    view['on'] = bool(on)
+    return view
+
+
 # output.xml 只在跑完时写一次，但前端每 300ms 轮询一次；每次都解析一个可能几 MB 的
 # 文件毫无意义，按 (mtime, size) 缓存一份。
 _WARN_CACHE = {}
@@ -418,6 +582,10 @@ class DebugRun:
         self.error = None
         # 断点步骤号（1-based）。空集合 = 一路跑到底。
         self.breaks = set()
+        # 拾取定位：递增 id（每次拾取一轮一个新 id，listener 按 id 去重）+ 当前是否在拾取。
+        self.pick_id = 0
+        self.pick_on = False
+        self.pick_step = None
 
     # ---------- 准备 ----------
 
@@ -456,7 +624,8 @@ class DebugRun:
             'started_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         })
         _atomic_write(self.dir / 'control.json', {'mode': self.mode, 'rev': self.rev,
-                                                  'stop': False, 'breaks': []})
+                                                  'stop': False, 'breaks': [],
+                                                  'pick': {'id': 0, 'on': False, 'step': None}})
         return self
 
     def _write_control(self, stop=False):
@@ -471,6 +640,7 @@ class DebugRun:
             'stop': stop,
             # 断点按步骤号升序，读出来的人和日志都好对。
             'breaks': sorted(self.breaks),
+            'pick': {'id': self.pick_id, 'on': self.pick_on, 'step': self.pick_step},
         })
 
     def listener_path(self):
@@ -512,6 +682,22 @@ class DebugRun:
             actual = item.get('actual')
             if actual and _norm(actual) != _norm(item.get('name')):
                 drift.append(item.get('no'))
+        pick = _pick_state(self.dir, on=self.pick_on, pick_id=self.pick_id,
+                           step=self.pick_step)
+        if pick and self.pick_on and pick.get('phase') in ('done', 'cancelled', 'error'):
+            # 这一轮已经有结果（点中了 / 取消了 / 出错了）：拾取自动收尾，
+            # 不然界面上还挂着「结束拾取」，浏览器里却早就不在拾取模式了。
+            self.pick_on = False
+            pick['on'] = False
+            try:
+                self._write_control()
+            except OSError:
+                pass
+        elif pick and not self.pick_on and pick.get('id') == self.pick_id:
+            # 显式结束拾取（点「结束拾取」或放行）后：结果还在（有元素/候选就保留），
+            # 但不该再显示成「等点选」；只有 waiting 这种半截态才清掉。
+            if pick.get('phase') == 'waiting':
+                pick = None
         return {
             'run_id': self.run_id,
             'status': raw.get('status') or 'starting',
@@ -561,7 +747,30 @@ class DebugRun:
             'started_at': raw.get('started_at'),
             'finished_at': raw.get('finished_at'),
             'elapsed_ms': raw.get('elapsed_ms'),
+            # 拾取定位：waiting（等点选）/ snap（已点，等计数）/ done（有候选）/
+            # cancelled / error；没拾取过是 None。父进程在这里按需生成 pick_specs.json。
+            'pick': pick,
         }
+
+    # ---------- 拾取定位 ----------
+
+    def pick(self, action='start'):
+        """开始 / 结束拾取。不动 rev：拾取不是放行命令，不该让暂停中的执行跑起来。"""
+        if action == 'start':
+            self.pick_id += 1
+            self.pick_on = True
+            self.pick_step = self._read_state().get('current')
+            for name in (PICK_FILE, PICK_SPECS_FILE):
+                try:
+                    (self.dir / name).unlink()
+                except OSError:
+                    pass
+        elif action == 'stop':
+            self.pick_on = False
+        else:
+            raise DebugError('不认识的拾取命令：%s' % action)
+        self._write_control()
+        return self.state()
 
     # ---------- 断点 ----------
 
@@ -595,6 +804,8 @@ class DebugRun:
             raise DebugError('不认识的调试命令：%s' % action)
         self.mode = mapping[action]
         self.rev += 1
+        # 放行 / 单步时自动退出拾取：脚本一跑起来，页面上的拾取层就失效了。
+        self.pick_on = False
         self._write_control()
         return self.state()
 

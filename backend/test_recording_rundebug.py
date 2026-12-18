@@ -2203,6 +2203,307 @@ class ToastCaptureTest(unittest.TestCase):
         self.assertEqual(packet['probe']['toasts'][0]['step_no'], 1)
 
 
+class PickProtocolTest(unittest.TestCase):
+    """调试页「拾取元素」：control.json 的 pick 字段、pick.json 状态机、候选生成。"""
+
+    SNAP = {
+        'tag': 'button', 'id': 'search-btn', 'text': '查询', 'name': '查询',
+        'role': 'button', 'aria_label': '查询', 'placeholder': None, 'testid': None,
+        'label': None, 'attr_name': None, 'class_raw': 'el-button primary', 'css': '#search-btn',
+        '_mark': 'ac1234',
+    }
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-pick-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'case.robot').write_text(ROBOT_CASE, encoding='utf-8')
+
+    def _dbg(self):
+        return rundebug.DebugRun('p1', self.dir, {'file': 'case.robot', 'title': '调试目标用例'},
+                                 self.dir / 'run').prepare(mode='pause')
+
+    def _control(self, dbg):
+        return json.loads((dbg.dir / 'control.json').read_text(encoding='utf-8'))
+
+    def test_pick_start_and_stop_write_control_without_bumping_rev(self):
+        dbg = self._dbg()
+        before = self._control(dbg)['rev']
+        dbg.pick('start')
+        ctrl = self._control(dbg)
+        self.assertEqual(ctrl['pick']['on'], True)
+        self.assertEqual(ctrl['pick']['id'], 1)
+        self.assertEqual(ctrl['rev'], before, '拾取不是放行命令，不能动 rev')
+        self.assertEqual(dbg.state()['pick']['phase'], 'waiting')
+        dbg.pick('stop')
+        self.assertEqual(self._control(dbg)['pick']['on'], False)
+        self.assertFalse((dbg.state().get('pick') or {}).get('on'))
+
+    def test_step_turns_pick_off(self):
+        dbg = self._dbg()
+        dbg.pick('start')
+        dbg.control('step')
+        ctrl = self._control(dbg)
+        self.assertFalse(ctrl['pick']['on'])
+        self.assertEqual(ctrl['rev'], 2)
+        self.assertFalse((dbg.state().get('pick') or {}).get('on'))
+
+    def test_unknown_pick_action_rejected(self):
+        dbg = self._dbg()
+        with self.assertRaises(rundebug.DebugError):
+            dbg.pick('whatever')
+
+    def test_snap_generates_specs_once_and_done_returns_ranked_candidates(self):
+        dbg = self._dbg()
+        dbg.pick('start')
+        # listener 写回点击快照。
+        (dbg.dir / 'pick.json').write_text(json.dumps({
+            'id': 1, 'step': 1, 'phase': 'snap', 'snap': self.SNAP,
+            'at': '2026-01-01 00:00:00'}, ensure_ascii=False), encoding='utf-8')
+        state = dbg.state()
+        self.assertEqual(state['pick']['phase'], 'snap')
+        specs = json.loads((dbg.dir / 'pick_specs.json').read_text(encoding='utf-8'))
+        self.assertEqual(specs['id'], 1)
+        self.assertEqual(specs['mark'], 'ac1234')
+        kinds = [s['kind'] for s in specs['specs']]
+        self.assertIn('rf_id', kinds)
+        self.assertTrue(all(k.startswith('rf_') for k in kinds), kinds)
+        # 幂等：再读一次不改规格文件。
+        mtime = (dbg.dir / 'pick_specs.json').stat().st_mtime_ns
+        dbg.state()
+        self.assertEqual((dbg.dir / 'pick_specs.json').stat().st_mtime_ns, mtime)
+        # listener 计数写回。
+        counted = [
+            {'kind': 'rf_id', 'desc': 'rf id:search-btn', 'count': 1, 'relation': 'self',
+             'spec': {'kind': 'rf_id', 'desc': 'rf id:search-btn', 'method': 'locator',
+                      'args': ["xpath=//*[@id='search-btn']"]}},
+            {'kind': 'rf_xpath', 'desc': "rf xpath://button[normalize-space(.)='查询']",
+             'count': 2, 'relation': 'self', 'index': 0,
+             'spec': {'kind': 'rf_xpath', 'desc': 'x', 'method': 'locator',
+                      'args': ["xpath=//button[normalize-space(.)='查询']"]}},
+        ]
+        (dbg.dir / 'pick.json').write_text(json.dumps({
+            'id': 1, 'step': 1, 'phase': 'done', 'snap': self.SNAP, 'counted': counted,
+            'visible': True, 'at': '2026-01-01 00:00:00'}, ensure_ascii=False), encoding='utf-8')
+        state = dbg.state()
+        view = state['pick']
+        self.assertEqual(view['phase'], 'done')
+        self.assertFalse(view['on'], '有结果后自动收尾')
+        self.assertEqual(view['element']['tag'], 'button')
+        self.assertTrue(view['element']['visible'])
+        self.assertEqual(len(view['candidates']), 2)
+        best = [c for c in view['candidates'] if c['recommended']]
+        self.assertEqual(len(best), 1)
+        self.assertEqual(best[0]['locator'], "xpath=//*[@id='search-btn']")
+        self.assertEqual(view['recommended'], "xpath=//*[@id='search-btn']")
+        multi = next(c for c in view['candidates'] if not c['recommended'])
+        self.assertEqual(multi['count'], 2)
+        self.assertEqual(multi['index'], 0)
+
+    def test_multi_match_exposes_seq_options_and_inline_nth(self):
+        """多命中候选：带序号下拉选项（第几个/描述/可复制定位），默认定位内联成 (...)[n]。"""
+        dbg = self._dbg()
+        dbg.pick('start')
+        counted = [
+            {'kind': 'rf_id', 'desc': 'rf id:search-btn', 'count': 1, 'relation': 'self',
+             'spec': {'kind': 'rf_id', 'desc': 'rf id:search-btn', 'method': 'locator',
+                      'args': ["xpath=//*[@id='search-btn']"]}},
+            {'kind': 'rf_xpath', 'desc': "rf xpath://a[@role='link'][normalize-space(.)='设备看板']",
+             'count': 54, 'relation': 'self', 'index': 2,
+             'items': [
+                 {'index': 0, 'tag': 'a', 'text': '设备看板', 'row': '首页 设备看板', 'visible': True},
+                 {'index': 1, 'tag': 'a', 'text': '设备看板', 'row': '运维 设备看板', 'visible': True},
+                 {'index': 2, 'tag': 'a', 'text': '设备看板', 'row': '监控 设备看板', 'visible': True},
+             ],
+             'spec': {'kind': 'rf_xpath', 'desc': 'x', 'method': 'locator',
+                      'args': ["xpath=//a[@role='link'][normalize-space(.)='设备看板']"]}},
+        ]
+        (dbg.dir / 'pick.json').write_text(json.dumps({
+            'id': 1, 'step': 1, 'phase': 'done', 'snap': self.SNAP, 'counted': counted,
+            'visible': True}, ensure_ascii=False), encoding='utf-8')
+        view = dbg.state()['pick']
+        self.assertEqual(view['recommended'], "xpath=//*[@id='search-btn']")
+        multi = next(c for c in view['candidates'] if c['kind'] == 'rf_xpath')
+        self.assertTrue(multi['indexable'])
+        self.assertEqual(multi['base'], "xpath=//a[@role='link'][normalize-space(.)='设备看板']")
+        self.assertEqual(multi['locator'],
+                         "xpath=(//a[@role='link'][normalize-space(.)='设备看板'])[3]",
+                         '默认定位要内联成目标所在的那个序号')
+        opts = multi['options']
+        self.assertEqual([o['index'] for o in opts], [0, 1, 2])
+        self.assertEqual(opts[2]['label'], '监控 设备看板')
+        self.assertEqual(opts[2]['locator'],
+                         "xpath=(//a[@role='link'][normalize-space(.)='设备看板'])[3]")
+        self.assertEqual(opts[0]['locator'],
+                         "xpath=(//a[@role='link'][normalize-space(.)='设备看板'])[1]")
+
+    def test_css_multi_match_not_indexable_and_no_default(self):
+        """css 多命中：不能内联序号，indexable=False；index 为空时不给可直接复制的定位。"""
+        dbg = self._dbg()
+        dbg.pick('start')
+        counted = [
+            {'kind': 'rf_css', 'desc': 'rf css:.row-del', 'count': 2, 'relation': 'other',
+             'index': None, 'items': [{'index': 0, 'tag': 'button', 'text': '删除'},
+                                      {'index': 1, 'tag': 'button', 'text': '删除'}],
+             'spec': {'kind': 'rf_css', 'desc': 'rf css:.row-del', 'method': 'locator',
+                      'args': ['css=.row-del']}},
+        ]
+        (dbg.dir / 'pick.json').write_text(json.dumps({
+            'id': 1, 'step': 1, 'phase': 'done', 'snap': self.SNAP, 'counted': counted,
+            'visible': True}, ensure_ascii=False), encoding='utf-8')
+        view = dbg.state()['pick']
+        item = view['candidates'][0]
+        self.assertFalse(item['indexable'])
+        self.assertEqual(item['options'], [])
+        self.assertEqual(item['locator'], 'css=.row-del')
+
+    def test_old_pick_result_hidden_after_new_round(self):
+        dbg = self._dbg()
+        dbg.pick('start')
+        (dbg.dir / 'pick.json').write_text(json.dumps({
+            'id': 1, 'step': 1, 'phase': 'done', 'snap': self.SNAP, 'counted': [],
+            'at': '2026-01-01 00:00:00'}, ensure_ascii=False), encoding='utf-8')
+        dbg.pick('start')
+        state = dbg.state()
+        self.assertEqual(state['pick']['phase'], 'waiting')
+        self.assertEqual(state['pick']['candidates'], [])
+
+    def test_cancelled_phase_passed_through(self):
+        dbg = self._dbg()
+        dbg.pick('start')
+        (dbg.dir / 'pick.json').write_text(json.dumps({
+            'id': 1, 'step': 1, 'phase': 'cancelled'}, ensure_ascii=False), encoding='utf-8')
+        state = dbg.state()
+        self.assertEqual(state['pick']['phase'], 'cancelled')
+        self.assertFalse(state['pick']['on'])
+
+
+class ListenerPickTest(unittest.TestCase):
+    """listener 侧拾取状态机：注入一次、点击写 snap、Esc 写 cancelled、按规格计数。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-pick-listen-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'state.json').write_text(json.dumps({
+            'status': 'paused', 'index': 0, 'total': 1, 'steps': [],
+            'error': None}, ensure_ascii=False), encoding='utf-8')
+        os.environ['AUTOCASE_DEBUG_DIR'] = str(self.dir)
+        self.addCleanup(os.environ.pop, 'AUTOCASE_DEBUG_DIR', None)
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_pick', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.module = module
+        self.listener = module.RfDebugListener()
+
+    def _ctrl(self, **pick):
+        return {'mode': 'pause', 'rev': 1, 'stop': False, 'breaks': [], 'pick': pick}
+
+    def _driver(self, script):
+        calls = []
+
+        def execute_script(source, *args):
+            calls.append((source, args))
+            return script(source, args)
+        driver = type('Driver', (), {})()
+        driver.execute_script = execute_script
+        driver.calls = calls
+        return driver
+
+    def _pick(self):
+        return json.loads((self.dir / 'pick.json').read_text(encoding='utf-8'))
+
+    def test_injects_once_then_writes_snap_on_click(self):
+        state = {'installed': False, 'result': None}
+
+        def script(source, args):
+            if 'function (raw)' in source:
+                state['installed'] = True
+                return None
+            if 'installed:' in source:
+                return {'result': state['result'], 'cancelled': False,
+                        'installed': state['installed']}
+            return True
+        driver = self._driver(script)
+        self.listener._driver = lambda: driver
+        ctrl = self._ctrl(id=7, on=True, step=2)
+        self.assertTrue(self.listener._pick_tick(ctrl))
+        self.assertTrue(state['installed'])
+        self.assertEqual(self.listener._pick_active, 7)
+        n = len(driver.calls)
+        # 第二轮：没有点击，不再注入，只取结果。
+        self.listener._pick_tick(ctrl)
+        self.assertEqual(len(driver.calls), n + 1)
+        self.assertFalse((self.dir / 'pick.json').exists())
+        # 用户点中。
+        state['result'] = {'tag': 'button', 'id': 'ok', '_mark': 'm1'}
+        self.listener._pick_tick(ctrl)
+        data = self._pick()
+        self.assertEqual(data['phase'], 'snap')
+        self.assertEqual(data['id'], 7)
+        self.assertEqual(data['step'], 2)
+        self.assertEqual(data['snap']['id'], 'ok')
+        # 再轮询不重复写。
+        mtime = (self.dir / 'pick.json').stat().st_mtime_ns
+        self.listener._pick_tick(ctrl)
+        self.assertEqual((self.dir / 'pick.json').stat().st_mtime_ns, mtime)
+
+    def test_cancel_writes_cancelled(self):
+        state = {'installed': True, 'result': None, 'cancelled': False}
+
+        def script(source, args):
+            if 'installed:' in source:
+                return {'result': state['result'], 'cancelled': state['cancelled'],
+                        'installed': state['installed']}
+            return True
+        driver = self._driver(script)
+        self.listener._driver = lambda: driver
+        self.listener._pick_active = 3
+        ctrl = self._ctrl(id=3, on=True, step=1)
+        state['cancelled'] = True
+        self.listener._pick_tick(ctrl)
+        self.assertEqual(self._pick()['phase'], 'cancelled')
+
+    def test_off_removes_pick_layer(self):
+        driver = self._driver(lambda source, args: True)
+        self.listener._driver = lambda: driver
+        self.listener._pick_active = 5
+        self.listener._pick_tick(self._ctrl(id=5, on=False))
+        self.assertEqual(self.listener._pick_active, 0)
+        self.assertIn('__pwSetPick(false)', driver.calls[-1][0])
+
+    def test_count_tick_writes_done_with_counted(self):
+        driver = self._driver(lambda source, args: [])
+        driver.calls = []
+
+        def script(source, *args):
+            driver.calls.append((source, args))
+            if 'var specs = arguments[0]' in source:
+                return [{'kind': 'rf_id', 'desc': 'rf id:ok', 'count': 1,
+                         'relation': 'self', 'index': None}]
+            if 'getComputedStyle' in source:
+                return {'visible': True, 'width': 80, 'height': 30}
+            return True
+        driver.execute_script = script
+        self.listener._driver = lambda: driver
+        self.listener._pick_active = 0
+        (self.dir / 'pick.json').write_text(json.dumps({
+            'id': 4, 'step': 1, 'phase': 'snap', 'snap': {'tag': 'button', 'id': 'ok'},
+            'at': 'x'}, ensure_ascii=False), encoding='utf-8')
+        (self.dir / 'pick_specs.json').write_text(json.dumps({
+            'id': 4, 'step': 1, 'mark': 'm1',
+            'specs': [{'kind': 'rf_id', 'desc': 'rf id:ok', 'strategy': 'xpath',
+                       'value': "//*[@id='ok']"}]}, ensure_ascii=False), encoding='utf-8')
+        ctrl = self._ctrl(id=4, on=True, step=1)
+        self.listener._pick_done.add(4)
+        self.listener._pick_tick(ctrl)
+        data = self._pick()
+        self.assertEqual(data['phase'], 'done')
+        self.assertEqual(data['counted'][0]['count'], 1)
+        self.assertEqual(data['counted'][0]['spec']['args'], ["xpath=//*[@id='ok']"])
+        self.assertTrue(data['visible'])
+        self.assertEqual(self.listener._pick_specs_id, 4)
+
+
 if __name__ == '__main__':
     unittest.main()
 
