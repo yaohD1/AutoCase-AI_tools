@@ -122,9 +122,10 @@
              靠 :key 换新节点让 CSS 动画重播，不用计时器收尾。 -->
         <div v-if="!panelMode && navTick" :key="navTick" class="nav-line"></div>
         <router-view v-slot="{ Component }">
-          <!-- 只定义了 enter（见 motion.css）：离开是瞬时的，
-               所以 out-in 不会把跳转拖慢，只是保证两页不叠在一起。 -->
-          <transition name="page" mode="out-in">
+          <!-- 只定义了 enter（见 motion.css），离开本来就是瞬时的，不要加 mode="out-in"：
+               out-in 会等待旧页的离开钩子，和 keep-alive 缓存一起遇到调试页这种固定层根节点时，
+               返回后路由虽已切换、afterLeave 却可能不回调，新页面就再也不挂载（整块空白）。 -->
+          <transition name="page">
             <keep-alive>
               <component :is="Component" :key="pageKey" />
             </keep-alive>

@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app.services.recording import rundebug  # noqa: E402
 from app.services.recording import debug_analysis  # noqa: E402
 from app.services.recording import runner  # noqa: E402
+from app.services.recording import debug_context  # noqa: E402
 
 ROBOT_CASE = """*** Settings ***
 Library    String
@@ -722,6 +723,61 @@ class ListenerStageTest(unittest.TestCase):
         self.assertEqual(final['stage'], 'suite_setup')
         self.assertIn('登录', final['error'])
 
+    def test_setup_trace_keeps_swallowed_child_failures(self):
+        """前置外层 PASS，也要留下被 Run Keyword And Ignore Error 吞掉的真实失败。"""
+        self.listener.keywords = {
+            '打开浏览器并登录网管2': {
+                'name': '打开浏览器并登录网管2', 'lineno': 41, 'end': 50,
+                'file': '页面对象层/登录/公共的前置后置.resource',
+                'calls': [{'name': '拖动滑块完成拼图', 'lineno': 47}],
+            },
+            '拖动滑块完成拼图': {
+                'name': '拖动滑块完成拼图', 'lineno': 44, 'end': 48,
+                'file': '页面对象层/登录/登录页面操作.resource',
+                'calls': [{'name': 'Run Keyword And Ignore Error', 'lineno': 46}],
+            },
+            '计算距离并拖动滑块': {
+                'name': '计算距离并拖动滑块', 'lineno': 37, 'end': 42,
+                'file': '页面对象层/登录/登录页面操作.resource',
+                'calls': [{'name': 'Match Gaps', 'lineno': 40}],
+            },
+        }
+        self.listener.start_keyword('打开浏览器并登录网管2', {'type': 'Setup'})
+        self.listener.start_keyword('拖动滑块完成拼图', {'type': 'Keyword'})
+        self.listener.start_keyword('Run Keyword And Ignore Error', {'type': 'Keyword'})
+        for _ in range(2):
+            self.listener.start_keyword('计算距离并拖动滑块', {'type': 'Keyword'})
+            self.listener.start_keyword('Match Gaps', {'type': 'Keyword'})
+            self.listener.log_message({
+                'level': 'FAIL', 'message': "No keyword with name 'Match Gaps' found.",
+            })
+            self.listener.end_keyword('Match Gaps', {'type': 'Keyword', 'status': 'FAIL'})
+            self.listener.end_keyword('计算距离并拖动滑块',
+                                      {'type': 'Keyword', 'status': 'FAIL'})
+        self.listener.end_keyword('Run Keyword And Ignore Error',
+                                  {'type': 'Keyword', 'status': 'PASS'})
+        self.listener.end_keyword('拖动滑块完成拼图', {'type': 'Keyword', 'status': 'PASS'})
+        self.listener.end_keyword('打开浏览器并登录网管2',
+                                  {'type': 'Setup', 'status': 'PASS'})
+
+        trace = self._state().get('stage_trace') or []
+        self.assertEqual(len(trace), 1)
+        block = trace[0]
+        self.assertEqual(block['stage'], 'suite_setup')
+        self.assertEqual(block['name'], '打开浏览器并登录网管2')
+        self.assertEqual(block['status'], 'PASS', '外层 Robot 结果确实是 PASS')
+        match = next(item for item in block['issues'] if item['keyword'] == 'Match Gaps')
+        self.assertEqual(match['count'], 2, '循环里的同一失败要聚合，不能无限膨胀')
+        self.assertTrue(match['ignored'])
+        self.assertIn("No keyword with name 'Match Gaps'", match['message'])
+        self.assertEqual(match['file'], '页面对象层/登录/登录页面操作.resource')
+        self.assertEqual(match['line'], 40)
+        self.assertIn('Run Keyword And Ignore Error', match['path'])
+
+        # 进入测试正文会清空当前 stage，但不能清掉刚记录的前置摘要。
+        self.listener.start_test('用例', {})
+        self.assertEqual(len(self._state().get('stage_trace') or []), 1)
+
     def test_clean_run_is_still_done(self):
         self.listener.start_keyword('打开浏览器并登录网管2', {'type': 'Setup'})
         self.listener.end_keyword('打开浏览器并登录网管2',
@@ -885,6 +941,85 @@ class LiveStageTest(unittest.TestCase):
         self.assertEqual(final['status'], 'failed', '前置失败被收尾写成了 done')
         self.assertEqual(final['stage'], 'suite_setup')
         self.assertIn('登录', final['error'])
+
+
+STAGE_SWALLOW_ROBOT = """*** Settings ***
+Suite Setup    打开浏览器并登录
+Resource    helpers.resource
+
+*** Test Cases ***
+删除服务器信息
+    Fail    Element with locator '//div[text()="日常运维"]' not found.
+"""
+
+STAGE_SWALLOW_HELPERS = """*** Keywords ***
+打开浏览器并登录
+    Run Keyword And Ignore Error    拖动滑块完成拼图
+    Log    登录完成
+
+拖动滑块完成拼图
+    Run Keyword And Ignore Error    计算距离并拖动滑块
+
+计算距离并拖动滑块
+    ${distance}=    Match Gaps    full    gap
+"""
+
+
+@unittest.skipUnless(RF_PYTHON, '没有可用的 robot 解释器，跳过真跑用例')
+class LiveStageTraceTest(unittest.TestCase):
+    """真跑 Robot：前置整体 PASS，但内部 Match Gaps 失败被 ignore 掉。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-live-trace-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'case.robot').write_text(STAGE_SWALLOW_ROBOT, encoding='utf-8')
+        (self.dir / 'helpers.resource').write_text(STAGE_SWALLOW_HELPERS, encoding='utf-8')
+        self.dbg = rundebug.DebugRun('t-live-trace', self.dir,
+                                     {'file': 'case.robot', 'title': '删除服务器信息'},
+                                     self.dir / 'run').prepare(mode='pause')
+        env = dict(os.environ)
+        env.update(self.dbg.env())
+        self.proc = subprocess.Popen(
+            [RF_PYTHON, '-m', 'robot', '--listener', self.dbg.listener_path(),
+             '--outputdir', str(self.dir / 'out'), '--output', 'output.xml',
+             '--log', 'NONE', '--report', 'NONE',
+             '--test', '删除服务器信息', str(self.dir / 'case.robot')],
+            cwd=str(self.dir), env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self._kill)
+
+    def _kill(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(10)
+
+    def _wait(self, check, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.dbg.state()
+            if check(state):
+                return state
+            time.sleep(0.05)
+        self.fail('等不到期望的状态：%s' % self.dbg.state())
+
+    def test_swallowed_setup_failure_is_in_stage_trace(self):
+        # 准备阶段默认停在第一步前；先放行，让用例走到故意失败的那一步。
+        self.dbg.control('continue')
+        state = self._wait(lambda item: item['status'] == 'failed')
+        # DebugRun.state() 是给前端的白名单快照；stage_trace 只在原始 state.json 里给 AI 用。
+        raw = json.loads((self.dbg.dir / 'state.json').read_text(encoding='utf-8'))
+        trace = raw.get('stage_trace') or []
+        block = next(item for item in trace if item['stage'] == 'suite_setup')
+        self.assertEqual(block['status'], 'PASS')
+        match = next(item for item in block['issues'] if item['keyword'] == 'Match Gaps')
+        self.assertTrue(match['ignored'])
+        self.assertIn("No keyword with name 'Match Gaps'", match['message'])
+        self.assertIn('Run Keyword And Ignore Error', match['path'])
+        self.assertTrue(match['file'].endswith('helpers.resource'))
+        self.assertEqual(match['line'], 10)
+
+        self.dbg.control('continue')
+        self.assertIsNotNone(self.proc.wait(30))
 
 
 @unittest.skipUnless(RF_PYTHON, '没有可用的 robot 解释器，跳过真跑用例')
@@ -1172,6 +1307,93 @@ class DebugAnalysisTest(unittest.TestCase):
         packet = debug_analysis._packet(self.debug_dir, state)
         self.assertIsNone(packet['failed_step']['no'])
         self.assertIn('Suite Setup', packet['failed_step']['name'])
+
+    def test_packet_carries_stage_trace_with_swallowed_issue(self):
+        (self.dir / 'pages').mkdir(exist_ok=True)
+        (self.dir / 'pages' / 'login.resource').write_text(
+            '*** Keywords ***\n计算距离并拖动滑块\n    ${distance}=    Match Gaps    a    b\n',
+            encoding='utf-8')
+        trace = [{
+            'stage': 'suite_setup', 'name': '打开浏览器并登录', 'status': 'PASS', 'ms': 120,
+            'issues': [{
+                'keyword': 'Match Gaps', 'status': 'FAIL',
+                'message': "No keyword with name 'Match Gaps' found.",
+                'file': 'pages/login.resource', 'line': 3,
+                'path': ['打开浏览器并登录', 'Run Keyword And Ignore Error', 'Match Gaps'],
+                'ignored': True, 'count': 50,
+            }],
+        }]
+        packet = debug_analysis._packet(self.debug_dir, self._state(stage_trace=trace))
+        block = packet['stage_trace'][0]
+        self.assertEqual(block['status'], 'PASS')
+        issue = block['issues'][0]
+        self.assertTrue(issue['ignored'])
+        self.assertEqual(issue['count'], 50)
+        self.assertEqual(issue['line'], 3)
+        self.assertIn('Match Gaps', issue['line_text'])
+        # 前置文件必须进入可写清单并带原文，模型才写得出可执行 patch（前端才有「执行修改」按钮）。
+        self.assertIn('pages/login.resource', packet['writable_files'])
+        stage_file = packet['stage_files'][0]
+        self.assertEqual('pages/login.resource', stage_file['file'])
+        excerpt = '\n'.join(stage_file.get('excerpts') or [])
+        self.assertIn('    ${distance}=    Match Gaps    a    b', excerpt)
+
+    def test_packet_stage_files_keep_indent_and_probe_stage_library(self):
+        """前置文件的原文要保留 `\\` 缩进，库也要探测：否则 AI 只能给文字建议。"""
+        from unittest import mock
+
+        (self.dir / 'pages').mkdir(exist_ok=True)
+        (self.dir / 'pages' / 'login.resource').write_text(
+            '*** Settings ***\n'
+            'Library    MissingLib\n'
+            '\n'
+            '*** Keywords ***\n'
+            '拖动滑块完成拼图\n'
+            '    :FOR    ${index}    IN RANGE    50\n'
+            '    \\    Run Keyword And Ignore Error    计算距离并拖动滑块\n'
+            '    \\    Exit For Loop If    ${index} > 0\n',
+            encoding='utf-8')
+        trace = [{
+            'stage': 'suite_setup', 'name': '打开浏览器并登录', 'status': 'PASS', 'ms': 120,
+            'issues': [{
+                'keyword': '计算距离并拖动滑块', 'status': 'FAIL',
+                'message': "No keyword with name 'Match Gaps' found.",
+                'file': 'pages/login.resource', 'line': 7,
+                'path': ['打开浏览器并登录', 'Run Keyword And Ignore Error', '计算距离并拖动滑块'],
+                'ignored': True, 'count': 50,
+            }],
+        }]
+        probed = [{'name': 'MissingLib', 'line': 2, 'ok': False,
+                   'error': "No module named 'MissingLib'"}]
+        with mock.patch.object(debug_context, 'library_imports', return_value=probed):
+            packet = debug_analysis._packet(self.debug_dir, self._state(stage_trace=trace))
+        self.assertIn('pages/login.resource', packet['writable_files'])
+        stage_file = packet['stage_files'][0]
+        self.assertEqual('pages/login.resource', stage_file['file'])
+        self.assertEqual('MissingLib', stage_file['imports'][0]['target'])
+        excerpt = '\n'.join(stage_file.get('excerpts') or [])
+        self.assertIn('    \\    Run Keyword And Ignore Error    计算距离并拖动滑块', excerpt)
+        self.assertEqual('pages/login.resource', packet['stage_library_imports'][0]['file'])
+        self.assertFalse(packet['stage_library_imports'][0]['ok'])
+        asked = [item.get('asked') for item in packet.get('keyword_lookup') or []]
+        self.assertIn('Match Gaps', asked)
+
+    def test_packet_lists_local_libraries_for_action_fixes(self):
+        """工作区 libs/ 里的库要让模型看见，才可能给出 copy_file / install_library 动作。"""
+        lib = self.dir / 'libs' / 'MyTestLibrary2'
+        lib.mkdir(parents=True)
+        (lib / '__init__.py').write_text('class MyTestLibrary2:\n    pass\n', encoding='utf-8')
+        (lib / 'sliding.py').write_text('X = 1\n', encoding='utf-8')
+        packet = debug_analysis._packet(self.debug_dir, self._state())
+        self.assertIn({'path': 'libs/MyTestLibrary2', 'name': 'MyTestLibrary2', 'kind': 'dir'},
+                      packet.get('local_libraries') or [])
+
+    def test_prompt_requires_stage_trace_for_precondition_failures(self):
+        self.assertIn('stage_trace', debug_analysis.SYSTEM_PROMPT)
+        self.assertIn('ignored=true', debug_analysis.SYSTEM_PROMPT)
+        self.assertIn('stage_files', debug_analysis.SYSTEM_PROMPT)
+        self.assertIn('stage_library_imports', debug_analysis.SYSTEM_PROMPT)
+        self.assertIn('writable_files', debug_analysis.SYSTEM_PROMPT)
 
     def test_location_points_to_keyword_file(self):
         """第 2 段「错在哪一行」：资源文件的目录、文件名、行号、那行代码都要给全。"""
@@ -2577,6 +2799,19 @@ class PatchNormalizeTest(unittest.TestCase):
         ])
         self.assertNotIn('patch', fixes[0])
 
+    def test_backslash_continuation_before_is_kept(self):
+        """FOR 循环里的 `\\` 续行前缀是原文的一部分，patch 校验不能把它吃掉。"""
+        before = '    \\    Run Keyword And Ignore Error    计算距离并拖动滑块'
+        after = '    \\    计算距离并拖动滑块'
+        fixes = self._fixes([
+            {'label': '别吞掉登录失败', 'advice': '第 46 行直接调用',
+             'patch': {'file': '页面对象层/登录/登录页面操作.resource', 'edits': [
+                 {'kind': 'replace', 'line': 46, 'before': before, 'after': after}]}},
+        ])
+        edit = fixes[0]['patch']['edits'][0]
+        self.assertEqual(before, edit['before'])
+        self.assertEqual(after, edit['after'])
+
     def test_oversize_text_drops_patch(self):
         long_before = 'x' * (debug_analysis.LIMIT_PATCH_CHARS + 10)
         fixes = self._fixes([
@@ -2585,6 +2820,63 @@ class PatchNormalizeTest(unittest.TestCase):
                  {'kind': 'replace', 'line': 1, 'before': long_before, 'after': 'y'}]}},
         ])
         self.assertNotIn('patch', fixes[0])
+
+
+class ActionNormalizeTest(unittest.TestCase):
+    """动作型改法：copy_file / install_library 的白名单校验。"""
+
+    def _fixes(self, fixes):
+        return debug_analysis._normalize({'fixes': fixes})['fixes']
+
+    def test_copy_file_kept(self):
+        fixes = self._fixes([{
+            'label': '把库复制进 venv', 'advice': '复制 MyTestLibrary2',
+            'action': {'kind': 'copy_file', 'from': 'libs/MyTestLibrary2',
+                       'to': 'venv/Lib/site-packages/MyTestLibrary2'}}])
+        self.assertEqual('copy_file', fixes[0]['action']['kind'])
+        self.assertEqual('libs/MyTestLibrary2', fixes[0]['action']['from'])
+        self.assertEqual('venv/Lib/site-packages/MyTestLibrary2', fixes[0]['action']['to'])
+        self.assertNotIn('patch', fixes[0])
+
+    def test_install_library_kept(self):
+        fixes = self._fixes([{
+            'label': '安装库', 'advice': 'pip install',
+            'action': {'kind': 'install_library', 'name': 'MyTestLibrary2', 'version': '0.1.0'}}])
+        self.assertEqual('install_library', fixes[0]['action']['kind'])
+        self.assertEqual('MyTestLibrary2', fixes[0]['action']['name'])
+        self.assertEqual('0.1.0', fixes[0]['action']['version'])
+
+    def test_install_library_local_source_kept(self):
+        fixes = self._fixes([{
+            'label': '本地安装', 'advice': '用本地目录安装',
+            'action': {'kind': 'install_library', 'source': 'libs/MyTestLibrary2'}}])
+        self.assertEqual('libs/MyTestLibrary2', fixes[0]['action']['source'])
+
+    def test_invalid_actions_dropped(self):
+        bad = [
+            {'kind': 'copy_file', 'from': '../x', 'to': 'venv/Lib/site-packages/x'},
+            {'kind': 'copy_file', 'from': 'libs/x', 'to': '/tmp/x'},
+            {'kind': 'copy_file', 'from': 'venv/Lib/site-packages/x', 'to': 'libs/x'},
+            {'kind': 'copy_file', 'from': 'libs/x', 'to': 'libs/x/inside'},
+            {'kind': 'copy_file', 'from': 'libs/x', 'to': 'libs/x'},
+            {'kind': 'install_library', 'name': 'bad name; rm -rf'},
+            {'kind': 'install_library', 'name': 'x', 'version': '1.0; rm'},
+            {'kind': 'run_command', 'cmd': 'whoami'},
+        ]
+        for action in bad:
+            fixes = self._fixes([{'label': '建议', 'advice': '说明', 'action': action}])
+            self.assertNotIn('action', fixes[0], action)
+            self.assertEqual('建议', fixes[0]['label'])
+
+    def test_patch_wins_when_both_given(self):
+        fixes = self._fixes([{
+            'label': '两样都给', 'advice': '说明',
+            'patch': {'file': 'x.resource', 'edits': [
+                {'kind': 'replace', 'line': 1, 'before': 'a', 'after': 'b'}]},
+            'action': {'kind': 'copy_file', 'from': 'libs/a', 'to': 'venv/a'},
+        }])
+        self.assertIn('patch', fixes[0])
+        self.assertNotIn('action', fixes[0])
 
 
 class ApplyFixTest(unittest.TestCase):
@@ -2700,6 +2992,20 @@ class ApplyFixTest(unittest.TestCase):
         self.assertEqual('    Sleep    1', lines[-1])
         self.assertEqual('*** Keywords ***', lines[3])
 
+    def test_apply_fix_to_stage_file_in_writable_list(self):
+        """前置阶段文件进了 writable_files 后，AI 改法就能按序号执行。"""
+        rel = '页面对象层/登录/登录页面操作.resource'
+        target = self.root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('*** Keywords ***\n打开\n    Log    a\n', encoding='utf-8')
+        fixes = [{'label': '改前置文件', 'advice': '改第 3 行',
+                  'patch': {'file': rel, 'edits': [
+                      {'kind': 'replace', 'line': 3, 'before': '    Log    a',
+                       'after': '    Log    b'}]}}]
+        self._write_analysis(fixes, writable=[rel])
+        runner.debug_apply_fix(self.run_id, 0)
+        self.assertIn('Log    b', target.read_text(encoding='utf-8'))
+
     def test_revert_restores_and_marks_reverted(self):
         runner.debug_apply_fix(self.run_id, 0)
         data = runner.debug_revert_fix(self.run_id, 0)
@@ -2728,6 +3034,160 @@ class ApplyFixTest(unittest.TestCase):
 
     def _analysis_fixes(self):
         return json.loads((self.debug_dir / 'analysis.json').read_text(encoding='utf-8'))['fixes']
+
+
+class ActionApplyTest(unittest.TestCase):
+    """动作型改法（copy_file / install_library）：真的复制/安装，能撤销，越界就拒绝。"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='rd-action-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.run_id = 'r-action-1'
+        self.artifacts = Path(tempfile.mkdtemp(prefix='rd-action-art-'))
+        self.addCleanup(shutil.rmtree, self.artifacts, True)
+        self.debug_dir = self.artifacts / self.run_id / 'debug'
+        self.debug_dir.mkdir(parents=True)
+        (self.debug_dir / 'state.json').write_text(json.dumps({
+            'status': 'failed', 'workspace': str(self.root),
+            'file': '用例.robot', 'current': 1}, ensure_ascii=False), encoding='utf-8')
+        orig = runner._artifacts_root
+        runner._artifacts_root = lambda: self.artifacts
+        self.addCleanup(lambda: setattr(runner, '_artifacts_root', orig))
+
+    def _write_analysis(self, fixes):
+        data = {'status': 'done', 'fixes': fixes, 'writable_files': []}
+        (self.debug_dir / 'analysis.json').write_text(
+            json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        return data
+
+    def _copy_fix(self):
+        return {'label': '把本地库复制进 venv', 'advice': '复制 MyTestLibrary2',
+                'action': {'kind': 'copy_file', 'from': 'libs/MyTestLibrary2',
+                           'to': 'venv/Lib/site-packages/MyTestLibrary2'}}
+
+    def test_copy_file_dir_and_revert_deletes_new_target(self):
+        src = self.root / 'libs' / 'MyTestLibrary2'
+        src.mkdir(parents=True)
+        (src / '__init__.py').write_text('class MyTestLibrary2:\n    pass\n', encoding='utf-8')
+        (src / 'sliding.py').write_text('X = 1\n', encoding='utf-8')
+        dst = self.root / 'venv' / 'Lib' / 'site-packages' / 'MyTestLibrary2'
+        self._write_analysis([self._copy_fix()])
+        data = runner.debug_apply_fix(self.run_id, 0)
+        self.assertTrue((dst / '__init__.py').is_file())
+        self.assertTrue((dst / 'sliding.py').is_file())
+        applied = data['analysis']['fixes'][0]['applied']
+        self.assertEqual('copy_file', applied['kind'])
+        self.assertEqual('venv/Lib/site-packages/MyTestLibrary2', applied['path'])
+        runner.debug_revert_fix(self.run_id, 0)
+        self.assertFalse(dst.exists())
+
+    def test_copy_file_overwrites_with_backup_and_restores(self):
+        src = self.root / 'libs' / 'pkg'
+        src.mkdir(parents=True)
+        (src / '__init__.py').write_text('VALUE = 2\n', encoding='utf-8')
+        dst = self.root / 'venv' / 'Lib' / 'site-packages' / 'pkg'
+        dst.mkdir(parents=True)
+        (dst / '__init__.py').write_text('VALUE = 1\n', encoding='utf-8')
+        self._write_analysis([{
+            'label': '覆盖旧库', 'advice': '覆盖',
+            'action': {'kind': 'copy_file', 'from': 'libs/pkg',
+                       'to': 'venv/Lib/site-packages/pkg'}}])
+        data = runner.debug_apply_fix(self.run_id, 0)
+        self.assertIn('VALUE = 2', (dst / '__init__.py').read_text(encoding='utf-8'))
+        applied = data['analysis']['fixes'][0]['applied']
+        self.assertTrue(applied['backup'])
+        runner.debug_revert_fix(self.run_id, 0)
+        self.assertIn('VALUE = 1', (dst / '__init__.py').read_text(encoding='utf-8'))
+
+    def test_copy_file_rejects_outside_and_venv_source(self):
+        (self.root / 'libs').mkdir()
+        (self.root / 'libs' / 'a.py').write_text('x = 1\n', encoding='utf-8')
+        (self.root / 'venv' / 'Lib' / 'site-packages').mkdir(parents=True)
+        cases = [
+            {'kind': 'copy_file', 'from': '../outside', 'to': 'venv/x'},
+            {'kind': 'copy_file', 'from': 'libs/a.py', 'to': '../outside/x'},
+            {'kind': 'copy_file', 'from': 'venv/Lib/site-packages', 'to': 'libs/x'},
+            {'kind': 'copy_file', 'from': 'libs', 'to': 'libs/a.py'},
+        ]
+        for action in cases:
+            self._write_analysis([{'label': 'x', 'advice': 'y', 'action': action}])
+            with self.assertRaises(runner.RunnerError, msg=action):
+                runner.debug_apply_fix(self.run_id, 0)
+
+    def test_install_library_success_and_revert(self):
+        from unittest import mock
+
+        fake_python = self.root / 'venv' / 'Scripts' / 'python.exe'
+        fake_python.parent.mkdir(parents=True)
+        fake_python.write_text('', encoding='utf-8')
+        self._write_analysis([{
+            'label': '安装 MyTestLibrary2', 'advice': 'pip install',
+            'action': {'kind': 'install_library', 'name': 'MyTestLibrary2', 'version': '0.1.0'}}])
+        state = {'installed': False}
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            if 'list' in args:
+                rows = [{'name': 'MyTestLibrary2', 'version': '0.1.0'}] if state['installed'] else []
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps(rows), stderr='')
+            if 'install' in args:
+                state['installed'] = True
+                return subprocess.CompletedProcess(
+                    args, 0, stdout='Successfully installed MyTestLibrary2-0.1.0', stderr='')
+            if 'uninstall' in args:
+                state['installed'] = False
+                return subprocess.CompletedProcess(args, 0, stdout='Successfully uninstalled', stderr='')
+            return subprocess.CompletedProcess(args, 1, stdout='', stderr='unexpected')
+
+        with mock.patch.object(runner.detect, 'find_python',
+                               return_value=(str(fake_python), 'workspace:venv/Scripts/python.exe')), \
+                mock.patch.object(runner.subprocess, 'run', side_effect=fake_run):
+            data = runner.debug_apply_fix(self.run_id, 0)
+            applied = data['analysis']['fixes'][0]['applied']
+            self.assertEqual('install_library', applied['kind'])
+            self.assertEqual(['mytestlibrary2'], applied['installed'])
+            self.assertFalse(applied['preexisting'])
+            self.assertTrue(any('install' in ' '.join(c) for c in calls))
+            runner.debug_revert_fix(self.run_id, 0)
+        self.assertFalse(state['installed'])
+        self.assertTrue(any('uninstall' in ' '.join(c) for c in calls))
+
+    def test_install_library_failure_not_marked_applied(self):
+        from unittest import mock
+
+        fake_python = self.root / 'venv' / 'Scripts' / 'python.exe'
+        fake_python.parent.mkdir(parents=True)
+        fake_python.write_text('', encoding='utf-8')
+        self._write_analysis([{
+            'label': '安装不存在库', 'advice': 'pip install',
+            'action': {'kind': 'install_library', 'name': 'NoSuchLibraryXYZ'}}])
+
+        def fake_run(args, **kwargs):
+            if 'list' in args:
+                return subprocess.CompletedProcess(args, 0, stdout='[]', stderr='')
+            return subprocess.CompletedProcess(args, 1, stdout='', stderr='No matching distribution found')
+
+        with mock.patch.object(runner.detect, 'find_python',
+                               return_value=(str(fake_python), 'workspace:venv/Scripts/python.exe')), \
+                mock.patch.object(runner.subprocess, 'run', side_effect=fake_run):
+            with self.assertRaises(runner.RunnerError) as ctx:
+                runner.debug_apply_fix(self.run_id, 0)
+        self.assertIn('pip install 失败', str(ctx.exception))
+        saved = json.loads((self.debug_dir / 'analysis.json').read_text(encoding='utf-8'))
+        self.assertNotIn('applied', saved['fixes'][0])
+
+    def test_install_library_requires_workspace_venv(self):
+        from unittest import mock
+
+        self._write_analysis([{
+            'label': '安装库', 'advice': 'pip install',
+            'action': {'kind': 'install_library', 'name': 'MyTestLibrary2'}}])
+        with mock.patch.object(runner.detect, 'find_python',
+                               return_value=('C:/Python39/python.exe', 'PATH')):
+            with self.assertRaises(runner.RunnerError) as ctx:
+                runner.debug_apply_fix(self.run_id, 0)
+        self.assertIn('工作区自己的虚拟环境', str(ctx.exception))
 
 
 if __name__ == '__main__':

@@ -17,6 +17,8 @@
    `*** Keywords ***` 里的当前行高亮出来，「这一步里面跑到哪一行」才看得见。
 4. 步骤失败时同样阻塞，且**不返回**——用例没结束，`Suite Teardown    Close Browser`
    就不会执行，浏览器窗口留着给人查现场。这是这个功能最主要的价值。
+5. 前置/后置执行期间聚合记录内部失败（含被 Run Keyword And Ignore Error 吞掉的子调用），
+   结束阶段时写入 `state.stage_trace`，供失败后的 AI 分析追查「前置为什么没成功」。
 
 为什么用文件而不是 HTTP：Flask 那个进程正在等 robot 结束，listener 又反过来请求它，
 一旦哪边单线程就是死锁。文件是单向的，没有这种耦合，代价只是 60ms 的轮询延迟。
@@ -55,6 +57,13 @@ FAILURE_SHOT_FILE = 'failure.png'
 TOAST_MAX = 20
 # 调试期间每进入一个关键字记一笔时间线，用来把 toast 的时间戳对应到当时步骤/关键字。
 TIMELINE_MAX = 500
+# 前置/后置调用摘要：只留最近几个阶段、每个阶段最多几类失败，避免 state.json 被循环刷爆。
+STAGE_TRACE_MAX_BLOCKS = 4
+STAGE_TRACE_MAX_ISSUES = 20
+STAGE_TRACE_PATH_ITEMS = 12
+STAGE_TRACE_MESSAGE_CHARS = 300
+# 这些 BuiltIn 关键字会把子调用的失败吞掉、让外层继续跑；摘要里标出来，AI 才知道不是没发生。
+STAGE_SWALLOWERS = ('run keyword and ignore error', 'run keyword and return status')
 # 60ms 足够跟上人手点击，又不至于把 CPU 烧起来（一次调试通常几十步）。
 POLL_SECONDS = 0.06
 # 单步之间不应该有可见的停顿：用户点「单步」就是要「走一步然后停」。
@@ -585,6 +594,14 @@ def _short(name):
     return (name or '').split('.')[-1].strip()
 
 
+def _elapsed_ms(attrs):
+    """Robot listener 的 elapsedtime 可能是数字或字符串，统一成非负整数毫秒。"""
+    try:
+        return max(0, int(float((attrs or {}).get('elapsedtime'))))
+    except (TypeError, ValueError):
+        return None
+
+
 class RfDebugListener:
     ROBOT_LISTENER_API_VERSION = 2
 
@@ -603,9 +620,14 @@ class RfDebugListener:
         # 前置/后置（`Suite Setup` / `[Setup]` 这类）不是「第几步」，但失败最要命：
         # 套件前置挂了，用例体一步都不会执行，步骤表全是 pending，光看步骤表会以为
         # 一切正常。所以这里单独记一份，收尾时用它决定写 done 还是 failed。
-        self.stage = None            # 'setup' / 'teardown'：当前跑的是哪一侧
+        self.stage = None            # 'suite_setup' / 'test_setup' 等当前阶段
         self.suite_error = ''        # 前置/后置失败的原话（带「套件前置失败：」前缀）
         self.suite_stage = None      # 失败发生在哪一侧，收尾时回填给界面
+        # 当前前置/后置的调用摘要。顶层阶段开始时重置，结束时追加到 state.stage_trace。
+        # 即使 Robot 判定前置 PASS，里面被 Run Keyword And Ignore Error 吞掉的失败也要留下。
+        self._stage_name = ''
+        self._stage_issues = []
+        self._stage_started = 0.0
         self.in_test = False         # 已进入用例（用来区分套件级和用例级的前置）
         self.result = ''             # robot 给的整体结果：PASS / FAIL / SKIP
         self.result_message = ''     # 用例/套件级失败原因
@@ -1425,6 +1447,12 @@ class RfDebugListener:
         self.focus = 0
         self._frame_parent.clear()
         self.stage = None
+        self._stage_name = ''
+        self._stage_issues = []
+        self._stage_started = 0.0
+        # 前置里被 ignore 的失败原文只属于 stage_trace，不能串到测试步骤的失败原因里。
+        self.last_error = ''
+        # stage_trace 不清：Suite Setup 的摘要要留给后面的失败步骤分析用。
         self._save(test=name, frame=None, stage=None)
 
     def start_keyword(self, name, attrs):
@@ -1479,6 +1507,11 @@ class RfDebugListener:
         # 但要记下「现在跑的是前置」，否则它失败时没有任何地方能承接这条信息。
         if self.depth == 1 and kind in ('Setup', 'Teardown'):
             self.stage = ('test_' if self.in_test else 'suite_') + kind.lower()
+            self._stage_name = _short(name)
+            self._stage_issues = []
+            self._stage_started = time.monotonic()
+            # 新的阶段不要继承上一阶段的失败原文，否则被忽略的旧错误会串进来。
+            self.last_error = ''
             # 前置的正文常在资源文件里（`打开浏览器及登录北京网管页面`）。这里就把
             # frame 挂上：停在「等前置跑完」的那一刻，下半栏也能看到它现在跑到哪一行。
             self._save(stage=self.stage, frame=self._frame_of(frame, self_owner=True))
@@ -1642,6 +1675,8 @@ class RfDebugListener:
         try:
             if (attrs.get('status') or '').upper() == 'FAIL':
                 self._remember_failure(name)
+                if self.stage:
+                    self._remember_stage_issue(name, attrs)
             self._end_keyword(name, attrs)
         finally:
             if self.stack:
@@ -1723,6 +1758,90 @@ class RfDebugListener:
                     return
                 self._save(status='running', error=None)
 
+    def _stage_trace_path(self):
+        """当前调用链，去掉空名并截到最近几层；控制结构保留，方便看出循环/忽略包裹。"""
+        names = []
+        for item in self.stack:
+            short = _short(item.get('name') or '')
+            if short:
+                names.append(short[:120])
+        return names[-STAGE_TRACE_PATH_ITEMS:]
+
+    def _remember_stage_issue(self, name, attrs):
+        """记下前置/后置内部的一次失败，即使外层把它 ignore 掉、最终阶段是 PASS。
+
+        同一个关键字/位置/错误重复出现（例如拼图循环 50 次）时只累加 count，
+        否则一个循环就能把 state.json 和 AI 提示词撑爆。
+        """
+        if not self.stage or not self.stack:
+            return
+        frame = self.stack[-1]
+        lineno = frame.get('line')
+        rel = ''
+        owner = None
+        for item in reversed(self.stack):
+            body = item.get('body')
+            if body:
+                owner = item
+                break
+        if owner:
+            body = owner.get('body') or {}
+            rel = body.get('file') or ''
+            if not lineno:
+                # 顶层 Setup 自身失败时 frame.line 为空，用关键字定义行兜底；
+                # 嵌套库关键字没有正文时，用最近有正文的调用行兜底。
+                lineno = (body.get('lineno') if owner is frame else owner.get('line'))
+        elif frame:
+            rel = self.state.get('file') or ''
+
+        message = str(self.last_error or (attrs or {}).get('message') or '').strip()
+        message = message[:STAGE_TRACE_MESSAGE_CHARS]
+        path = self._stage_trace_path()
+        ignored = any(
+            _norm(item.get('name') or '') in STAGE_SWALLOWERS
+            for item in self.stack[:-1]
+        )
+        key = (_norm(name), rel, lineno, message)
+        for issue in self._stage_issues:
+            if issue.get('_key') == key:
+                issue['count'] = int(issue.get('count') or 1) + 1
+                issue['ignored'] = bool(issue.get('ignored') or ignored)
+                if not issue.get('path') and path:
+                    issue['path'] = path
+                return
+        if len(self._stage_issues) >= STAGE_TRACE_MAX_ISSUES:
+            return
+        self._stage_issues.append({
+            '_key': key,
+            'keyword': _short(name),
+            'status': 'FAIL',
+            'message': message,
+            'file': rel,
+            'line': lineno or None,
+            'path': path,
+            'ignored': ignored,
+            'count': 1,
+        })
+
+    def _record_stage_trace(self, stage, attrs, elapsed_ms=None):
+        """把当前阶段摘要追加到 state.stage_trace，并清空内存中的临时收集器。"""
+        issues = []
+        for raw in self._stage_issues:
+            issues.append({k: v for k, v in raw.items() if k != '_key'})
+        block = {
+            'stage': stage,
+            'name': self._stage_name,
+            'status': str((attrs or {}).get('status') or '').upper(),
+            'ms': elapsed_ms,
+            'issues': issues,
+        }
+        trace = list(self.state.get('stage_trace') or [])
+        trace.append(block)
+        self.state['stage_trace'] = trace[-STAGE_TRACE_MAX_BLOCKS:]
+        self._stage_name = ''
+        self._stage_issues = []
+        self._stage_started = 0.0
+
     def _finish_stage(self, kind, attrs):
         """前置/后置跑完。失败时留在现场——这一步挂了，用例体一步都不会执行。
 
@@ -1731,7 +1850,13 @@ class RfDebugListener:
         """
         stage = self.stage or ('suite_' + kind.lower())
         self.stage = None
+        elapsed_ms = _elapsed_ms(attrs)
+        if elapsed_ms is None and self._stage_started:
+            elapsed_ms = max(0, int((time.monotonic() - self._stage_started) * 1000))
+        self._record_stage_trace(stage, attrs, elapsed_ms)
         if attrs.get('status') == 'PASS':
+            # PASS 也要落盘：外层过了，但 issues 里可能有被 ignore 掉的真实失败。
+            self._save(stage_trace=self.state.get('stage_trace') or [])
             return
         self.suite_stage = stage
         self.suite_error = self.last_error or attrs.get('message') or '这一步执行失败'

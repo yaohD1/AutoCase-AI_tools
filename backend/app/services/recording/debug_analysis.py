@@ -9,6 +9,8 @@
 
 结果落在 `debug/analysis.json`，由 `/debug/<run_id>` 一起带给前端——那个接口
 本来就是每秒轮询的，分析进度顺着同一条通道走，不用再开一个轮询。
+前置/后置的执行摘要来自 `state.json` 的 `stage_trace`：即使 Robot 判定前置 PASS，
+被 `Run Keyword And Ignore Error` 吞掉的子调用失败也会交给模型，避免只靠截图猜。
 """
 import json
 import logging
@@ -19,7 +21,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from app.services.recording import debug_context
+from app.services.recording import debug_context, detect
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,16 @@ logger = logging.getLogger(__name__)
 MAX_CONTEXT_LINES = 60
 MAX_KEYWORD_LINES = 200
 MAX_STEPS = 14
+# 前置/后置调用摘要进入提示词的上限：保留最近几个阶段、每阶段最多几类失败。
+STAGE_TRACE_MAX_BLOCKS = 4
+STAGE_TRACE_MAX_ISSUES = 16
+STAGE_TRACE_LINE_CHARS = 240
+# 前置/后置失败文件的上下文上限：每个文件最多给几段、每段向失败行前后扩多少行。
+# 修复前置失败常常要改登录/公共资源文件，而这些文件不在当前出错文件的依赖链上，
+# 不给原文模型只能写「建议」，给不了可执行的 patch。
+STAGE_FILE_MAX_FILES = 3
+STAGE_FILE_MAX_RANGES = 3
+STAGE_FILE_RADIUS = 10
 # 失败前最多带几张「步骤完成后」的截图：再多图会把注意力分散，总图数 = 3 + 1 张失败图。
 PREV_STEP_SHOTS = 3
 # 一次 20～60 秒（带截图更慢），HTTP 请求扛不住，所以异步 + 轮询。
@@ -48,6 +60,13 @@ LIMIT_ADVICE = 90          # 方向说明 / 改法细节
 LIMIT_PATCH_CHARS = 2000   # before / after 各自最多多少字符
 LIMIT_PATCH_LINES = 20     # before / after 各自最多多少行
 LIMIT_PATCH_EDITS = 12     # 一条改法最多几处编辑
+
+# 动作型改法（不只是行替换）：把工作区里已有的库复制进 venv，或在项目自己的 venv 里 pip 安装。
+# 两种动作都由 runner 执行并记录结果，必须能校验、能撤销，不能变成任意命令执行。
+ACTION_KINDS = ('copy_file', 'install_library')
+# 工作区内可被 copy_file/install_library 引用的本地库目录（给模型看，也限制来源）。
+LOCAL_LIBRARY_DIRS = ('libs', 'lib', 'vendor', 'deps')
+LOCAL_LIBRARY_MAX = 20
 
 # 前置/后置不占步骤号（它们不在用例正文里），失败时 current 是 0。
 # 喂给模型的名字要写成人话，别让它拿着「第 0 步」猜。
@@ -74,10 +93,20 @@ SYSTEM_PROMPT = (
     '只要 toasts 里有，就是页面确实弹过这条提示。它与截图不一致（截图是干净的）时，\n'
     '业务是否失败以 toasts 为准；若出现明确业务报错（如「网元名称不可重复」），必须\n'
     '原文引用并把根因归到出现它的 step_no/keyword（即使该步状态是 ok）。\n'
+    '`stage_trace` 是前置/后置的调用摘要：每个块含 stage / name / status / issues；\n'
+    'issues 里的 keyword / message / file / line / path / ignored / count 记录了实际失败过的\n'
+    '子调用。即使外层 status=PASS，只要 issues 里有 ignored=true 的 FAIL，就说明前置内部\n'
+    '有失败被 Run Keyword And Ignore Error 等吞掉了；这不是「前置正常」。\n'
+    '`stage_files` 是 stage_trace 里 issue 所在文件的事实与原文片段：每条 {file, imports, settings, \n'
+    'variables, defined_keywords, excerpts}；excerpts 带行号并保留原始缩进（包括 `\\` 续行前缀，\n'
+    '行号前缀不是原文）；写 patch 的 before 必须与行号后面的原文逐字一致（行尾空白可忽略）。stage_trace 里失败的\n'
+    '文件已经包含在 writable_files 里。\n'
     '`keyword_file` 出现时，出错行和关键字全文都来自那个文件（资源文件），不是用例文件。\n'
     '另外还会给：file_imports（出错文件的 Library / Resource / Variables 导入，带行号）、\n'
     'library_imports（这些 Library 在**运行时**能不能加载：每条 {name, line, ok, error}，\n'
     'error 就是 Robot 的真实导入报错，例如 ModuleNotFoundError；缺席表示没探测，不等于可用）、\n'
+    'stage_library_imports（stage_files 里各文件导入的 Library 能否加载：每条 {file, name, line, ok, error}，\n'
+    'error 是 Robot 的真实导入报错；前置/后置里「关键字找不到」常常是这里 ok=false，而不是没写 Library）、\n'
     'file_settings / file_variables（该文件 Settings 段、Variables 段原文）、\n'
     'defined_keywords（该文件自己定义的关键字名与行号）、\n'
     'keyword_lookup（按报错/出错行里的关键字名在整个工作区检索的结果：每个 term 的\n'
@@ -94,6 +123,8 @@ SYSTEM_PROMPT = (
     '定位的修改要改定义行，不是调用行。\n'
     '`writable_files` 是允许你在 patch.file 里写的文件清单（相对工作区路径），\n'
     'patch.file 必须原样取自这份清单。\n'
+    '`workspace_python` 是运行测试的工作区 Python（{path, source, site_packages?}）；`local_libraries` 是工作区\n'
+    'libs/ 等目录里已有的本地库文件/包（{path, name, kind}），没有这个字段就是没扫到。\n'
     '\n'
     '读者是写这条用例的测试工程师，界面就在失败现场旁边。多写一个字都是噪音。\n'
     '\n'
@@ -131,11 +162,24 @@ SYSTEM_PROMPT = (
     '   ④ 关键字定义在别的资源文件但当前文件没导入 → 补 Resource 导入。\n'
     '   ⑤ 以上都不是、检索也查不到精确命中 → 才说框架里没有，并优先引用 similar_keywords\n'
     '      里最接近的现成写法。\n'
-    '   不要凭印象断言某个库/关键字「不存在」，以 library_imports 和 keyword_lookup 为准；\n'
+    '   若关键字是 stage_trace 里的失败（前置/后置被吞掉的），先看 stage_library_imports：\n'
+    '   stage 文件里写了 Library 但 ok=false → 就是该库没装/加载失败，不是忘写导入；\n'
+    '   keyword_lookup.library_imported_by_failing_file 只针对当前出错文件，不适用于 stage 文件。\n'
+    '   不要凭印象断言某个库/关键字「不存在」，以 library_imports、stage_library_imports 和 keyword_lookup 为准；\n'
     '   同一份材料重复分析时结论必须一致，不要换一种猜法。\n'
     '6. 只依据材料。材料里没有页面 DOM 时，不要编造 XPath/CSS；判定为定位失效就写\n'
     '   「重新录制这一步的定位」。\n'
-    '7. 只输出 JSON，不要输出 JSON 以外的任何内容。\n'
+    '7. 若失败步骤表现为「页面还停在登录页 / 未跳转 / 菜单不存在 / 前置页面没准备好」，\n'
+    '   或截图、probe 与当前步骤不一致，先看 stage_trace 的 suite_setup / test_setup：\n'
+    '   issues 里 ignored=true 的 FAIL 不能因为外层 status=PASS 就忽略；它才是前置实际失败的证据。\n'
+    '   若 issue 指向缺失关键字、导入错误或断言失败，cause 必须点名该 keyword 和「被忽略/未抛出」，\n'
+    '   fixes 优先修它；不要只说「检查登录」。只有 stage_trace 没有相关 issue 时，才按截图/probe 推断。\n'
+    '   若 issue 指向的文件在 writable_files 中、stage_files 的 excerpts 足以确定改法（例如去掉包住\n'
+    '   失败调用的 Run Keyword And Ignore Error、修改某一行、补上已有依据的导入），必须给出 patch，\n'
+    '   不能只写文字建议；材料不足以确定时（例如缺失关键字在项目和 libspec 里都查不到、不知道该\n'
+    '   导入哪个库，或 stage_library_imports 显示库 ok=false 且项目里没有该库文件）不要编造 Library\n'
+    '   路径或 patch，只给建议；但「去掉吞错的 Run Keyword And Ignore Error」这类确定改法仍应给 patch。\n'
+    '8. 只输出 JSON，不要输出 JSON 以外的任何内容。\n'
     '\n'
     '字段（按这个顺序理解，长度是硬上限）：\n'
     '  error_meaning: 第 1 段「报错翻译」。把 error 原文翻成一句人话，不超过 80 字。\n'
@@ -144,12 +188,14 @@ SYSTEM_PROMPT = (
     '    先点明真正的失败原因（例如「新增网元点了确定但重名，页面提示『网元名称不可重复』，\n'
     '    弹窗没关挡住了左侧菜单」），再补一句证据即可。不要复述步骤流程（「第N步之后…流程进入…」）、\n'
     '    不要描述报错本身、不要列排查过程。材料不足时直接说「从现有材料只能确定到这里」，不要编。\n'
-    '  fixes: 第 4 段「推荐的改法」。1~2 条，按「最可能先试」排序，每项 {label, advice, patch?}：\n'
+    '  fixes: 第 4 段「推荐的改法」。1~2 条，按「最可能先试」排序，每项 {label, advice, patch?, action?}：\n'
     '    label 是一个动作（不超过 30 字，动词开头，例如「把 ${一级菜单日常运维} 的定义换成新定位」）；\n'
     '    advice 说清改哪个文件、第几行、改成什么、为什么（不超过 90 字）；\n'
     '    patch 只在能确定「文件 + 行 + 替换文本」时给出，否则整个字段省略，只给 label/advice：\n'
     '      {file, edits: [{kind, line, end_line?, before?, after, anchor?}]}\n'
     '      · file 必须原样取自 writable_files；一个 patch 只改一个文件，要改多个文件就拆多条 fix；\n'
+    '      · 改 stage_trace 里的文件时，file 用 stage_files 里该文件的 file（它已在 writable_files 中），\n'
+    '        before 从 excerpts 抄行号后面的原文（不含行号前缀），保留前导缩进和 `\\` 续行前缀；\n'
     '      · kind="replace"：把第 line 行到 end_line 行（end_line 缺省 = line）替换成 after；\n'
     '        before 必填，是这几行的原文（保留缩进、单元格间空格原样），多行用 \\n 连接，\n'
     '        必须和材料里给出的原文逐字一致；after 是替换后的完整行（保留缩进），空串表示删除这几行；\n'
@@ -161,6 +207,20 @@ SYSTEM_PROMPT = (
     '        写回时 file 用 variable_defs 的 file、before 用该行原文、after 保留缩进与引号风格；\n'
     '      · 材料里没有真实 DOM 时不要编造 XPath/CSS 写进 patch；\n'
     '        材料不足（只能建议重新拾取/重新录制/加等待）就不给 patch。\n'
+    '    action 是环境/文件动作，和 patch 互斥（同一条 fix 只给其中一个），只在能确定时给出：\n'
+    '      · {kind: "copy_file", from: "libs/MyTestLibrary2", to: "venv/Lib/site-packages/MyTestLibrary2"}：\n'
+    '        把工作区内已有的库文件/目录复制到工作区内目标位置。from/to 都是工作区相对路径；\n'
+    '        from 不能是 venv/.venv，to 必须在工作区内，且两者不能互相包含。\n'
+    '        本地库是纯 Python 包/目录（没有 setup.py / wheel）时优先用 copy_file 复制到\n'
+    '        workspace_python.site_packages + "/<包名>"（没有 site_packages 字段时才按平台猜，\n'
+    '        不确定路径就用 install_library 的 source）。\n'
+    '      · {kind: "install_library", name: "包名", version: "可选版本", source: "可选本地路径"}：\n'
+    '        用工作区 venv 的 Python 执行 pip install。source 非空时是工作区内的本地目录/wheel\n'
+    '        （要求有 setup.py / pyproject.toml / .whl）；否则 name 是合法包名（可带 version）。\n'
+    '        只有 local_libraries 里确实有对应库、或能确定包名时才给，不要编造包名/路径。\n'
+    '      · 缺库类问题（library_imports / stage_library_imports 有 ok=false，或 keyword_lookup 的\n'
+    '        library_unavailable=true）：优先给 action 修环境；同时可以另给一条 patch 去掉吞错的\n'
+    '        Run Keyword And Ignore Error，让失败不再被掩盖。没有确定依据就 patch/action 都不给，只留建议。\n'
     '  category: 定位失效 / 元素状态 / 等待时序 / 环境不可达 / 前置条件缺失 / 断言过期 / 脚本实现错误 / 测试数据问题 / 其它\n'
     '    若上一步截图显示业务报错（重名/校验失败等），按性质归到「测试数据问题」或「前置条件缺失」。\n'
     '  verdict: script（要改脚本）/ env（环境或站点）/ data（测试数据）/ unknown\n'
@@ -387,6 +447,146 @@ def _ask(packet, model, images):
 
 # ---------------------------------------------------------------- 现场
 
+def _packet_stage_trace(state, workspace):
+    """把 listener 记录的前置/后置摘要压成适合提示词的大小。
+
+    重点是保留被 ``Run Keyword And Ignore Error`` 吞掉的 FAIL：外层 status 可以是 PASS，
+    但 issue 仍带着原始错误、调用链和重复次数，模型才能区分「前置没执行」与「前置内部失败」。
+    """
+    raw = state.get('stage_trace')
+    if not isinstance(raw, list) or not raw:
+        return []
+    out = []
+    source_cache = {}
+    for block in raw[-STAGE_TRACE_MAX_BLOCKS:]:
+        if not isinstance(block, dict):
+            continue
+        issues = []
+        raw_issues = block.get('issues')
+        if not isinstance(raw_issues, list):
+            raw_issues = []
+        for raw_issue in raw_issues[:STAGE_TRACE_MAX_ISSUES]:
+            if not isinstance(raw_issue, dict):
+                continue
+            file = str(raw_issue.get('file') or '').replace('\\', '/').strip()
+            line = _int(raw_issue.get('line')) or None
+            raw_path = raw_issue.get('path')
+            if not isinstance(raw_path, list):
+                raw_path = []
+            path = [str(item)[:120] for item in raw_path[-12:] if str(item).strip()]
+            issue = {
+                'keyword': str(raw_issue.get('keyword') or '').strip()[:160],
+                'status': str(raw_issue.get('status') or 'FAIL').upper(),
+                'message': str(raw_issue.get('message') or '').strip()[:300],
+                'file': file,
+                'line': line,
+                'path': path,
+                'ignored': bool(raw_issue.get('ignored')),
+                'count': max(1, _int(raw_issue.get('count')) or 1),
+            }
+            if workspace and file and line:
+                if file not in source_cache:
+                    source_cache[file] = _read_script(workspace, file).splitlines()
+                rows = source_cache[file]
+                if 0 < line <= len(rows):
+                    issue['line_text'] = rows[line - 1].strip()[:STAGE_TRACE_LINE_CHARS]
+            issues.append(issue)
+        out.append({
+            'stage': str(block.get('stage') or '').strip(),
+            'name': str(block.get('name') or '').strip()[:160],
+            'status': str(block.get('status') or '').upper(),
+            'ms': _int(block.get('ms')) if block.get('ms') is not None else None,
+            'issues': issues,
+        })
+    return out
+
+
+def _stage_ranges(lines, marks):
+    """把 stage issue 的行号扩成带上下文的区间；相邻/重叠的合并，最多留几段。"""
+    total = len(lines)
+    ranges = []
+    for line in sorted({_int(item) for item in marks if _int(item) > 0}):
+        start = max(1, line - STAGE_FILE_RADIUS)
+        end = min(total, line + STAGE_FILE_RADIUS)
+        if ranges and start <= ranges[-1][1] + 1:
+            prev = ranges[-1]
+            ranges[-1] = (prev[0], max(prev[1], end), prev[2] + [line])
+        else:
+            ranges.append((start, end, [line]))
+    return ranges[:STAGE_FILE_MAX_RANGES]
+
+
+def _packet_stage_files(stage_trace, workspace):
+    """stage_trace 涉及文件的原文与事实，让模型能对前置/后置失败给出可执行 patch。
+
+    之前只给 stage_trace 的 file/line 和 strip 过的单行，文件本身又不在 writable_files
+    里：模型即使定位到登录资源里的 Match Gaps，也只能写文字建议，前端自然没有「执行修改」
+    按钮。这里把失败行附近保留原始缩进的片段、Settings 段和已定义关键字一起给它。
+    """
+    if not workspace or not stage_trace:
+        return []
+    root = Path(workspace).resolve()
+    wanted = {}
+    order = []
+    for block in stage_trace or []:
+        for issue in block.get('issues') or []:
+            file = str(issue.get('file') or '').replace('\\', '/').strip()
+            if not file:
+                continue
+            if file not in wanted:
+                wanted[file] = []
+                order.append(file)
+            line = _int(issue.get('line'))
+            if line > 0 and line not in wanted[file]:
+                wanted[file].append(line)
+    out = []
+    for file in order:
+        if len(out) >= STAGE_FILE_MAX_FILES:
+            break
+        try:
+            path = (root / file).resolve()
+            if path == root or root not in path.parents or not path.is_file():
+                continue
+        except OSError:
+            continue
+        lines = _read_script(workspace, file).splitlines()
+        if not lines:
+            continue
+        facts = debug_context.file_facts(lines)
+        item = {'file': file}
+        for key in ('imports', 'settings', 'variables', 'defined_keywords'):
+            if facts.get(key):
+                item[key] = facts[key]
+        excerpts = []
+        for start, end, marks in _stage_ranges(lines, wanted.get(file) or []):
+            text = _excerpt(lines, start, end, marks[0] if len(marks) == 1 else 0)
+            if text:
+                excerpts.append(text)
+        if excerpts:
+            item['excerpts'] = excerpts
+        out.append(item)
+    return out
+
+
+def _stage_lookup_terms(stage_trace, limit=1):
+    """从 stage_trace 里挑最该检索的关键字：优先报错原文点名的缺失关键字。"""
+    missing = []
+    others = []
+    for block in stage_trace or []:
+        for issue in block.get('issues') or []:
+            if str(issue.get('status') or '').upper() != 'FAIL':
+                continue
+            message = str(issue.get('message') or '')
+            match = debug_context.NO_KEYWORD_RE.search(message)
+            name = str((match.group(1) if match else issue.get('keyword')) or '').strip()
+            if not name:
+                continue
+            bucket = missing if match else others
+            if debug_context.norm_kw(name) not in {debug_context.norm_kw(x) for x in bucket}:
+                bucket.append(name)
+    return (missing + others)[:limit]
+
+
 def _packet(folder, state, images=None):
     """组装这一行的现场。取不到的材料只是缺席，不阻断。
 
@@ -459,6 +659,16 @@ def _packet(folder, state, images=None):
         if start and end and end >= start:
             packet['keyword'] = _excerpt(lines, start, end, lineno,
                                          title=frame.get('kw') or '')
+    # 前置/后置摘要：除了 stage_trace，还要给失败文件的原文并加入可写清单，
+    # 否则模型能定位到前置里的 Match Gaps，也只能给文字建议、出不了「执行修改」按钮。
+    stage_trace = _packet_stage_trace(state, workspace)
+    stage_files = _packet_stage_files(stage_trace, workspace)
+    stage_terms = _stage_lookup_terms(stage_trace)
+    if stage_trace:
+        packet['stage_trace'] = stage_trace
+    if stage_files:
+        packet['stage_files'] = stage_files
+
     # 库到底装没装：把文件里每条 Library 丢给项目自己的 Python 试加载一次。
     # libspec 只是 libdoc 导出的文档，带着它不等于这个环境装了库——上次就是漏了这一步，
     # 模型只能从「libspec 有 + 文件里写了 Library」推成「版本/路径不一致」，而真相是
@@ -471,14 +681,36 @@ def _packet(folder, state, images=None):
             logger.warning('库导入探测失败，分析继续', exc_info=True)
     if libs:
         packet['library_imports'] = libs
+    # 前置/后置文件里的 Library 也要探测：前置失败常常是某个库没装（libspec 里有、
+    # 文件里也写了 Library，但运行环境加载不了），而它不在当前出错文件的 imports 里。
+    stage_libs = []
+    for item in stage_files:
+        imports = item.get('imports') or []
+        if not workspace or not imports:
+            continue
+        try:
+            probed = debug_context.library_imports(workspace, imports)
+        except Exception:  # noqa: BLE001
+            logger.warning('前置文件的库导入探测失败，分析继续', exc_info=True)
+            continue
+        for row in probed or []:
+            if not isinstance(row, dict):
+                continue
+            entry = dict(row)
+            entry['file'] = item.get('file') or ''
+            stage_libs.append(entry)
+    if stage_libs:
+        packet['stage_library_imports'] = stage_libs
+    # 当前出错文件的探测结果放后面，同名库以它为准；stage 独有的库（如缺失的 MyTestLibrary2）仍保留。
+    all_libs = list(stage_libs) + list(libs)
 
     # 关键字的定义/调用检索：出错行和报错里提到的关键字名在整个工作区查一遍。
     # 取不到只是缺一份材料，绝不能因此让整个分析失败。
-    terms = debug_context.lookup_terms(error, line_text)
+    terms = debug_context.lookup_terms(error, line_text, extra_terms=stage_terms)
     if workspace and terms:
         try:
             lookup = debug_context.keyword_lookup(
-                workspace, source_file, facts.get('imports') or [], terms, lib_status=libs)
+                workspace, source_file, facts.get('imports') or [], terms, lib_status=all_libs)
             if lookup:
                 packet['keyword_lookup'] = lookup
         except Exception:  # noqa: BLE001
@@ -499,9 +731,26 @@ def _packet(folder, state, images=None):
     if workspace:
         try:
             packet['writable_files'] = writable_files(
-                workspace, source_file, file, facts.get('imports') or [], var_defs)
+                workspace, source_file, file, facts.get('imports') or [], var_defs,
+                extra_files=[item['file'] for item in stage_files])
         except Exception:  # noqa: BLE001
             logger.warning('可写文件清单生成失败，分析继续', exc_info=True)
+        try:
+            python, basis = detect.find_python(workspace)
+            if python:
+                info = {'path': python, 'source': basis}
+                site_packages = _site_packages_rel(workspace)
+                if site_packages:
+                    info['site_packages'] = site_packages
+                packet['workspace_python'] = info
+        except Exception:  # noqa: BLE001
+            logger.warning('工作区 Python 探测失败，分析继续', exc_info=True)
+        try:
+            local_libs = _local_libraries(workspace)
+            if local_libs:
+                packet['local_libraries'] = local_libs
+        except Exception:  # noqa: BLE001
+            logger.warning('本地库扫描失败，分析继续', exc_info=True)
     packet['steps'] = steps
     if not error and 'line' not in packet:
         raise AnalyzeError('这次失败没有留下错误信息，无从分析')
@@ -524,11 +773,12 @@ def _packet(folder, state, images=None):
     return packet
 
 
-def writable_files(workspace, source_file, case_file, imports, var_defs=None):
+def writable_files(workspace, source_file, case_file, imports, var_defs=None, extra_files=None):
     """允许 AI 改法 patch.file 指向的文件清单（相对工作区的规范路径）。
 
     范围：用例文件 + 出错文件 + Resource 链 + Variables 导入的 .py/.yaml +
-    variable_defs 命中的文件；只收工作区内真实存在的文件，去重保序。
+    variable_defs 命中的文件 + stage_trace 里前置/后置失败的文件及其依赖链；
+    只收工作区内真实存在的文件，去重保序。
     这份清单既给模型看（写进 packet），也落进 analysis.json 供执行时校验。
     """
     if not workspace:
@@ -542,6 +792,16 @@ def writable_files(workspace, source_file, case_file, imports, var_defs=None):
             candidates.append(rel)
     candidates.extend(debug_context.resource_chain(workspace, source_file, imports))
     candidates.extend(debug_context.variable_files(workspace, source_file, imports))
+    # 前置/后置失败的文件常常不在当前出错文件的依赖链上（如 Suite Setup 的登录资源），
+    # 但改法就落在那里；连同它自己的 Resource 链和变量文件一起纳入可写范围。
+    for rel in extra_files or []:
+        text = str(rel or '').replace('\\', '/').strip()
+        if (not text or text.startswith('/') or '..' in text.split('/')
+                or re.match(r'^[A-Za-z]:', text)):
+            continue
+        candidates.append(text)
+        candidates.extend(debug_context.resource_chain(workspace, text))
+        candidates.extend(debug_context.variable_files(workspace, text))
     for item in var_defs or []:
         if isinstance(item, dict) and item.get('file'):
             candidates.append(item['file'])
@@ -561,6 +821,70 @@ def writable_files(workspace, source_file, case_file, imports, var_defs=None):
             out.append(text)
         except OSError:
             continue
+    return out
+
+
+def _site_packages_rel(workspace):
+    """工作区 venv 的 site-packages 相对路径（Windows / Linux 布局都认），找不到返回空串。"""
+    if not workspace:
+        return ''
+    root = Path(workspace).resolve()
+    for name in ('venv', '.venv'):
+        base = root / name
+        if not base.is_dir():
+            continue
+        candidates = [base / 'Lib' / 'site-packages']
+        try:
+            candidates.extend(sorted(base.glob('lib/python*/site-packages')))
+        except OSError:
+            pass
+        for candidate in candidates:
+            if not candidate.is_dir():
+                continue
+            try:
+                return candidate.relative_to(root).as_posix()
+            except ValueError:
+                continue
+    return ''
+
+
+def _local_libraries(workspace):
+    """工作区内可复制的本地库（libs/ 等目录的顶层文件/包），给 AI 的 copy/install 动作提供依据。"""
+    if not workspace:
+        return []
+    root = Path(workspace).resolve()
+    if not root.is_dir():
+        return []
+    out = []
+    for folder in LOCAL_LIBRARY_DIRS:
+        base = root / folder
+        if not base.is_dir():
+            continue
+        try:
+            items = sorted(base.iterdir(), key=lambda item: item.name.lower())
+        except OSError:
+            continue
+        for item in items:
+            if item.name.startswith('.') or item.name == '__pycache__':
+                continue
+            if item.is_dir():
+                try:
+                    if not any(item.glob('*.py')):
+                        continue
+                except OSError:
+                    continue
+                kind = 'dir'
+            elif item.suffix.lower() in ('.py', '.whl'):
+                kind = 'file'
+            else:
+                continue
+            out.append({
+                'path': '%s/%s' % (folder, item.name),
+                'name': item.stem if kind == 'file' else item.name,
+                'kind': kind,
+            })
+            if len(out) >= LOCAL_LIBRARY_MAX:
+                return out
     return out
 
 
@@ -1008,9 +1332,52 @@ def _normalize(reply, error=''):
         patch = _clean_patch(fix.get('patch'))
         if patch:
             out['patch'] = patch
+        else:
+            action = _clean_action(fix.get('action'))
+            if action:
+                out['action'] = action
         fixes.append(out)
     item['fixes'] = fixes
     return item
+
+
+def _clean_rel_path(value):
+    """工作区相对路径：统一 `/`，挡绝对路径、盘符、`..`、NUL；空/非法返回空串。"""
+    text = str(value or '').strip().replace('\\', '/')
+    if not text or text.startswith('/') or '..' in text.split('/') or len(text) > 400:
+        return ''
+    if re.match(r'^[A-Za-z]:', text) or '\x00' in text:
+        return ''
+    return text.rstrip('/')
+
+
+def _clean_action(action):
+    """校验动作型改法（copy_file / install_library）；不合法返回 None（fix 退化为纯建议）。"""
+    if not isinstance(action, dict):
+        return None
+    kind = str(action.get('kind') or '').strip().lower()
+    if kind == 'copy_file':
+        src = _clean_rel_path(action.get('from') or action.get('source'))
+        dst = _clean_rel_path(action.get('to') or action.get('target'))
+        if not src or not dst or src == dst:
+            return None
+        if src in ('venv', '.venv') or src.startswith(('venv/', '.venv/')):
+            return None
+        if dst.startswith(src + '/') or src.startswith(dst + '/'):
+            return None
+        return {'kind': 'copy_file', 'from': src, 'to': dst}
+    if kind == 'install_library':
+        source = _clean_rel_path(action.get('source') or action.get('path'))
+        name = str(action.get('name') or action.get('package') or '').strip()
+        version = str(action.get('version') or '').strip()
+        if source:
+            return {'kind': 'install_library', 'source': source, 'name': name, 'version': ''}
+        if not re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]+\])?$', name):
+            return None
+        if version and not re.match(r'^[A-Za-z0-9][A-Za-z0-9._!+\-]*$', version):
+            return None
+        return {'kind': 'install_library', 'name': name, 'version': version, 'source': ''}
+    return None
 
 
 def _clean_patch(patch):

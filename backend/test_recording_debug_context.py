@@ -97,6 +97,13 @@ class LookupTermsTest(unittest.TestCase):
         self.assertEqual([], debug_context.lookup_terms('', '${只看赋值}='))
         self.assertEqual([], debug_context.lookup_terms('', 'FOR'))
 
+    def test_stage_terms_are_looked_up_before_the_failing_line_call(self):
+        """前置里被吞掉的缺失关键字（Match Gaps）比当前出错行的 Click Element 更该查。"""
+        terms = debug_context.lookup_terms(
+            "Element with locator 'xpath=//按钮' not found.",
+            '    Click Element    ${按钮}', extra_terms=['Match Gaps'])
+        self.assertEqual(['Match Gaps', 'Click Element'], terms)
+
 
 class _Workspace(unittest.TestCase):
     def setUp(self):

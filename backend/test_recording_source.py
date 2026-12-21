@@ -342,6 +342,55 @@ class SaveSourceTest(SourceWriteBase):
         leftovers = list((self.ws / '用例').glob('*%s*' % runner.PROBE_MARK))
         self.assertEqual(leftovers, [])
 
+    def test_preexisting_library_error_does_not_block_save(self):
+        """原文件里的库加载失败（环境缺库）不能挡住对其它行的修改。
+
+        例如登录资源里 `Library MyTestLibrary2` 没装，dryrun 会报 Importing test library
+        failed；AI 改法去掉吞错的 Run Keyword And Ignore Error 时不应因此写不进去。
+        """
+        path = self.write('用例/公共.resource', '*** Keywords ***\n打开\n    Log    a\n')
+        calls = []
+        original = runner._rf_dryrun
+        message = ("Error in file 'x.resource': Importing test library 'MissingLib' failed: "
+                   "ModuleNotFoundError: No module named 'MissingLib'")
+
+        def fake(root, probe):
+            calls.append(probe)
+            return False, message, 0.01
+
+        runner._rf_dryrun = fake
+        try:
+            data = self.save('用例/公共.resource', '*** Keywords ***\n打开\n    Log    b\n')
+        finally:
+            runner._rf_dryrun = original
+        self.assertIn('Log    b', path.read_text(encoding='utf-8'))
+        self.assertTrue(data['checked']['ok'])
+        self.assertIn('原有的库加载错误', data['checked']['note'])
+        self.assertEqual(2, len(calls), '先校验新内容，失败后再用原文做基线')
+
+    def test_new_library_error_is_rejected(self):
+        """原来没有库错误、修改后新增了错误 Library：必须拒绝且不写盘。"""
+        path = self.write('用例/公共.resource', '*** Keywords ***\n打开\n    Log    a\n')
+        before = path.read_bytes()
+        calls = []
+        original = runner._rf_dryrun
+
+        def fake(root, probe):
+            calls.append(probe)
+            if len(calls) == 1:
+                return False, ("Error in file 'x.resource': Importing test library 'BadLib' "
+                               "failed: No module named 'BadLib'"), 0.01
+            return True, '', 0.01
+
+        runner._rf_dryrun = fake
+        try:
+            with self.assertRaises(runner.RunnerError) as ctx:
+                self.save('用例/公共.resource', '*** Keywords ***\n打开\n    Library    BadLib\n')
+        finally:
+            runner._rf_dryrun = original
+        self.assertIn('BadLib', str(ctx.exception))
+        self.assertEqual(path.read_bytes(), before)
+
     def test_validation_message_hides_probe_name(self):
         """校验报错里的临时副本名要换回真实文件名，用户才认得出来。"""
         self.write('用例/公共.resource', '*** Keywords ***\n打开\n    Log    a\n')

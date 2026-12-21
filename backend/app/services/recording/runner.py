@@ -1742,6 +1742,27 @@ def _write_backup(root, relative, target, raw):
         return ''
 
 
+_LIB_IMPORT_ERROR_RE = re.compile(
+    r"Importing test library ['\"]([^'\"]+)['\"] failed", re.IGNORECASE)
+
+
+def _split_library_errors(message):
+    """把 dryrun 的错误摘要分成「库加载失败（库名集合）」和「其余错误条目」。
+
+    库加载失败是运行环境缺库，不是脚本语法错误：原文件里本来就有的这类错误
+    不该挡住对同一文件其它行的修改（例如 AI 改法去掉吞错的 Run Keyword And Ignore Error）。
+    """
+    names = set()
+    rest = []
+    for part in [item.strip() for item in str(message or '').split(' / ') if item.strip()]:
+        match = _LIB_IMPORT_ERROR_RE.search(part)
+        if match:
+            names.add(match.group(1).strip().lower())
+        else:
+            rest.append(part)
+    return names, rest
+
+
 def _rf_dryrun(root, path):
     """用项目自己的解释器把一份脚本解析一遍，不执行任何关键字。
 
@@ -1955,9 +1976,10 @@ def save_source(workspace, rel, text, expect_mtime=None, validate=True, suffixes
     elif validate and suffix in ('.robot', '.resource'):
         # 校验：同目录同后缀的临时副本，robot 才肯把它当脚本解析。
         probe = target.with_name('%s.%s%s' % (target.stem, PROBE_MARK, target.suffix))
-        try:
+
+        def _check(payload):
             try:
-                probe.write_bytes(data)
+                probe.write_bytes(payload)
             except OSError as exc:
                 raise RunnerError('没能在脚本目录里建校验副本：%s' % exc)
             ok, message, elapsed = _rf_dryrun(root, probe)
@@ -1968,9 +1990,24 @@ def save_source(workspace, rel, text, expect_mtime=None, validate=True, suffixes
                           '%s%s%s' % (target.stem, PROBE_MARK, target.suffix)):
                 if alias != target.name:
                     message = message.replace(alias, target.name)
+            return ok, message, elapsed
+
+        try:
+            ok, message, elapsed = _check(data)
             checked = {'ok': ok, 'ms': int(elapsed * 1000), 'note': message}
             if not ok:
-                raise RunnerError('语法校验没通过，文件没有改动：%s' % message)
+                new_libs, other_errors = _split_library_errors(message)
+                # 原文件本来就有的库加载失败（环境缺库）不是这次改坏的：只有修改后
+                # 新增的库错误或任何语法错误才拦截，否则缺库会让 AI 改法永远写不进去。
+                if new_libs and not other_errors:
+                    base_ok, base_message, _base_elapsed = _check(raw)
+                    base_libs, _base_other = _split_library_errors(base_message)
+                    if not base_ok and new_libs <= base_libs:
+                        checked = {'ok': True, 'ms': int(elapsed * 1000),
+                                   'note': '文件原有的库加载错误（本次未新增）：%s' % message}
+                        ok = True
+                if not ok:
+                    raise RunnerError('语法校验没通过，文件没有改动：%s' % message)
         finally:
             try:
                 probe.unlink()
@@ -2041,6 +2078,11 @@ def restore_source(workspace, rel, name=None, suffixes=WRITE_SUFFIXES):
 
 # AI 改法执行通道额外允许改的文件类型：变量文件（.py/.yaml）也算。
 PATCH_SUFFIXES = WRITE_SUFFIXES + ('.py', '.yaml', '.yml')
+# 动作型改法（copy_file / install_library）的执行上限与超时。
+COPY_MAX_FILES = 200
+COPY_MAX_BYTES = 20 * 1024 * 1024
+PIP_TIMEOUT = 180
+PIP_OUTPUT_CHARS = 4000
 
 
 def _debug_folder(run_id):
@@ -2154,8 +2196,256 @@ def _load_debug_analysis(run_id):
     return folder, data
 
 
+def _workspace_rel(value):
+    """工作区相对路径校验：返回规范 `/` 路径；越界/非法返回空串。"""
+    text = str(value or '').strip().replace('\\', '/')
+    if not text or text.startswith('/') or '..' in text.split('/') or len(text) > 400:
+        return ''
+    if re.match(r'^[A-Za-z]:', text) or '\x00' in text:
+        return ''
+    return text.rstrip('/')
+
+
+def _inside(root, path):
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved != root and root in resolved.parents
+
+
+def _backup_target(root, rel, target):
+    """备份将被覆盖的文件/目录到 .autocase/backups/<rel>.<时间戳>.bak，返回相对路径。"""
+    folder = _backup_dir(root, Path(rel))
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    dest = folder / ('%s.%s.bak' % (target.name, stamp))
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if target.is_dir():
+            shutil.copytree(target, dest, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        else:
+            shutil.copy2(target, dest)
+    except OSError:
+        logger.warning('备份目标失败：%s', target, exc_info=True)
+        return ''
+    return _posix(dest.relative_to(root))
+
+
+def _restore_target(root, rel, target, backup_rel):
+    """把 copy_file 改动的目标恢复到执行前：有备份就还原，没有就删除新建的目标。"""
+    if backup_rel:
+        backup = (root / backup_rel).resolve()
+        if not _inside(root, backup) or not backup.exists():
+            raise RunnerNotFound('备份已经不在了，无法撤销：%s' % backup_rel)
+        if target.exists():
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if backup.is_dir():
+            shutil.copytree(backup, target)
+        else:
+            shutil.copy2(backup, target)
+        return {'path': rel, 'restored': True}
+    if target.exists():
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+    return {'path': rel, 'restored': False}
+
+
+def copy_workspace_path(workspace, action):
+    """执行 copy_file：把工作区内已有文件/目录复制到工作区内目标（如 libs → venv site-packages）。"""
+    root = Path(workspace).resolve()
+    src_rel = _workspace_rel(action.get('from'))
+    dst_rel = _workspace_rel(action.get('to'))
+    if not src_rel or not dst_rel:
+        raise RunnerError('复制动作的源/目标路径不合法')
+    src = (root / src_rel).resolve()
+    dst = (root / dst_rel).resolve()
+    if not _inside(root, src):
+        raise RunnerError('复制源不在工作区内：%s' % src_rel)
+    if not _inside(root, dst):
+        raise RunnerError('复制目标不在工作区内：%s' % dst_rel)
+    if src_rel in ('venv', '.venv') or src_rel.startswith(('venv/', '.venv/')):
+        raise RunnerError('不能复制 venv 环境自身')
+    if src == dst or src in dst.parents or dst in src.parents:
+        raise RunnerError('复制源和目标不能互相包含')
+    if not src.exists():
+        raise RunnerNotFound('复制源不存在：%s' % src_rel)
+    files = []
+    if src.is_dir():
+        for item in src.rglob('*'):
+            if '__pycache__' in item.parts or item.suffix.lower() == '.pyc':
+                continue
+            if item.is_file():
+                files.append(item)
+        if len(files) > COPY_MAX_FILES:
+            raise RunnerError('要复制的目录文件太多（%d 个，上限 %d）' % (len(files), COPY_MAX_FILES))
+        total = sum(item.stat().st_size for item in files)
+        if total > COPY_MAX_BYTES:
+            raise RunnerError('要复制的目录太大（%.1f MB，上限 %.1f MB）' % (
+                total / 1024.0 / 1024.0, COPY_MAX_BYTES / 1024.0 / 1024.0))
+    backup = ''
+    if dst.exists():
+        backup = _backup_target(root, dst_rel, dst)
+        if not backup:
+            raise RunnerError('目标已存在，但备份失败，不能覆盖：%s' % dst_rel)
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            if dst.exists() and not dst.is_dir():
+                dst.unlink()
+            shutil.copytree(src, dst, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        else:
+            if dst.exists() and dst.is_dir():
+                shutil.rmtree(dst)
+            shutil.copy2(src, dst)
+    except OSError as exc:
+        if backup:
+            try:
+                _restore_target(root, dst_rel, dst, backup)
+            except Exception:  # noqa: BLE001
+                logger.warning('复制失败后恢复备份也失败', exc_info=True)
+        raise RunnerError('复制失败：%s' % exc)
+    return {
+        'kind': 'copy_file', 'from': src_rel, 'to': dst_rel, 'path': dst_rel,
+        'mtime': dst.stat().st_mtime, 'backup': backup,
+        'backup_name': Path(backup).name if backup else '',
+        'files': len(files) if src.is_dir() else 1,
+        'checked': {'ok': True, 'note': '已复制 %s → %s' % (src_rel, dst_rel)},
+    }
+
+
+def _pip_distributions(python, timeout=60):
+    """pip list --format=json → {包名小写: 版本}；读不到返回 {}。"""
+    try:
+        proc = subprocess.run(
+            [python, '-m', 'pip', 'list', '--format=json', '--disable-pip-version-check'],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    text = (proc.stdout or '').strip()
+    start = text.find('[')
+    if start < 0:
+        return {}
+    try:
+        rows = json.loads(text[start:])
+    except ValueError:
+        return {}
+    out = {}
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and row.get('name'):
+            out[str(row['name']).lower()] = str(row.get('version') or '')
+    return out
+
+
+def install_workspace_library(workspace, action):
+    """执行 install_library：用工作区自己的 venv 跑 pip install，记录新增/升级的包以便撤销。"""
+    root = Path(workspace).resolve()
+    python, basis = detect.find_python(workspace)
+    if not python or not str(basis or '').startswith('workspace:'):
+        raise RunnerError('没有找到工作区自己的虚拟环境（venv/.venv），不能把库安装到全局 Python')
+    source = _workspace_rel(action.get('source'))
+    name = str(action.get('name') or '').strip()
+    version = str(action.get('version') or '').strip()
+    if source:
+        src = (root / source).resolve()
+        if not _inside(root, src) or not src.exists():
+            raise RunnerNotFound('本地安装源不存在或不在工作区内：%s' % source)
+        spec = str(src)
+        label = source
+    else:
+        if not re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]+\])?$', name):
+            raise RunnerError('要安装的包名不合法：%s' % name)
+        if version and not re.match(r'^[A-Za-z0-9][A-Za-z0-9._!+\-]*$', version):
+            raise RunnerError('版本号不合法：%s' % version)
+        spec = name + ('==' + version if version else '')
+        label = spec
+    before = _pip_distributions(python)
+    args = [python, '-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', spec]
+    try:
+        proc = subprocess.run(args, cwd=str(root), capture_output=True, text=True,
+                              encoding='utf-8', errors='replace', timeout=PIP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RunnerError('pip install 超时（%d 秒）' % PIP_TIMEOUT)
+    except OSError as exc:
+        raise RunnerError('pip install 启动失败：%s' % exc)
+    stdout = (proc.stdout or '')[-PIP_OUTPUT_CHARS:]
+    stderr = (proc.stderr or '')[-PIP_OUTPUT_CHARS:]
+    if proc.returncode != 0:
+        tail = (stderr or stdout or '').strip().splitlines()
+        raise RunnerError('pip install 失败：%s' % (' / '.join(tail[-3:])[:300] or ('退出码 %d' % proc.returncode)))
+    after = _pip_distributions(python)
+    new_names = [key for key in after if key not in before]
+    changed = [key for key in after if key in before and after[key] != before[key]]
+    installed = new_names + changed
+    preexisting = any(key in before for key in installed)
+    return {
+        'kind': 'install_library', 'name': name, 'version': version, 'source': source,
+        'label': label, 'python': python, 'python_source': basis,
+        'installed': installed, 'preexisting': preexisting,
+        'stdout': stdout, 'stderr': stderr,
+        'path': '', 'mtime': None, 'backup': '', 'backup_name': '',
+        'checked': {'ok': True, 'note': '已安装 %s' % (', '.join(installed) or label)},
+    }
+
+
+def _revert_copy_file(workspace, applied):
+    root = Path(workspace).resolve()
+    rel = _workspace_rel(applied.get('path') or applied.get('to'))
+    if not rel:
+        raise RunnerError('复制改法没有记录目标路径，无法撤销')
+    target = (root / rel).resolve()
+    if not _inside(root, target):
+        raise RunnerError('复制目标不在工作区内，无法撤销')
+    expect = applied.get('mtime')
+    if target.exists() and not target.is_dir() and expect is not None:
+        try:
+            same = abs(float(expect) - target.stat().st_mtime) < 0.001
+        except (TypeError, ValueError, OSError):
+            same = False
+        if not same:
+            raise RunnerConflict('目标在执行之后又被改过，不能自动撤销；请手工恢复')
+    result = _restore_target(root, rel, target, applied.get('backup') or '')
+    result['mtime'] = target.stat().st_mtime if target.exists() else None
+    return result
+
+
+def _revert_install_library(workspace, applied):
+    python = str(applied.get('python') or '')
+    source = str(applied.get('python_source') or '')
+    if not python or not Path(python).is_file() or not source.startswith('workspace:'):
+        python, source = detect.find_python(workspace)
+    if not python or not str(source or '').startswith('workspace:'):
+        raise RunnerError('找不到工作区自己的虚拟环境，无法卸载库')
+    if applied.get('preexisting'):
+        raise RunnerConflict('这个库在安装前就存在（本次是升级/重装），不能自动卸载；请手动恢复原版本')
+    installed = [str(name) for name in (applied.get('installed') or []) if str(name).strip()]
+    if not installed:
+        raise RunnerConflict('没有记录到本次新增的包，不能自动卸载；请手动处理')
+    for name in installed:
+        try:
+            proc = subprocess.run(
+                [python, '-m', 'pip', 'uninstall', '-y', '--disable-pip-version-check', name],
+                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=PIP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise RunnerError('卸载 %s 超时（%d 秒）' % (name, PIP_TIMEOUT))
+        except OSError as exc:
+            raise RunnerError('卸载 %s 启动失败：%s' % (name, exc))
+        if proc.returncode != 0:
+            tail = (proc.stderr or proc.stdout or '').strip().splitlines()
+            raise RunnerError('卸载 %s 失败：%s' % (name, ' / '.join(tail[-3:])[:300] or proc.returncode))
+    return {'uninstalled': installed, 'mtime': None}
+
+
 def debug_apply_fix(run_id, index):
-    """执行 AI 分析里的第 index 条改法：校验 → 写文件（备份+语法校验）→ 标记 applied。"""
+    """执行 AI 分析里的第 index 条改法：行级 patch / copy_file / install_library。"""
     from app.services.recording import debug_analysis
 
     if debug_running(run_id):
@@ -2169,7 +2459,7 @@ def debug_apply_fix(run_id, index):
     if idx < 0 or idx >= len(fixes):
         raise RunnerNotFound('找不到这条改法')
     fix = fixes[idx]
-    if not isinstance(fix, dict) or not fix.get('patch'):
+    if not isinstance(fix, dict) or not (fix.get('patch') or fix.get('action')):
         raise RunnerError('这条改法只是建议，没有可以自动执行的修改')
     if fix.get('applied') and not fix.get('reverted'):
         raise RunnerConflict('这条改法已经执行过了')
@@ -2182,20 +2472,56 @@ def debug_apply_fix(run_id, index):
     workspace = state.get('workspace') or ''
     if not workspace:
         raise RunnerError('这次调试没有记录工作区路径，无法写回脚本')
-    allowed = set(data.get('writable_files') or [])
-    patch_file = str((fix.get('patch') or {}).get('file') or '').replace('\\', '/')
-    if not allowed or patch_file not in allowed:
-        raise RunnerError('这条改法要改的文件不在本次分析的可写清单里，不能执行：%s' % patch_file)
-    result = apply_patch(workspace, fix.get('patch'))
-    fix['applied'] = {
-        'at': datetime.utcnow().isoformat(timespec='seconds'),
-        'path': result.get('path') or patch_file,
-        'mtime': result.get('mtime'),
-        'backup': result.get('backup') or '',
-        'backup_name': Path(result.get('backup') or '').name,
-        'lines': result.get('lines'),
-        'checked': result.get('checked') or {},
-    }
+    patch = fix.get('patch')
+    if patch:
+        allowed = set(data.get('writable_files') or [])
+        patch_file = str((patch or {}).get('file') or '').replace('\\', '/')
+        if not allowed or patch_file not in allowed:
+            raise RunnerError('这条改法要改的文件不在本次分析的可写清单里，不能执行：%s' % patch_file)
+        result = apply_patch(workspace, patch)
+        applied = {
+            'at': datetime.utcnow().isoformat(timespec='seconds'),
+            'kind': 'patch',
+            'path': result.get('path') or patch_file,
+            'mtime': result.get('mtime'),
+            'backup': result.get('backup') or '',
+            'backup_name': Path(result.get('backup') or '').name,
+            'lines': result.get('lines'),
+            'checked': result.get('checked') or {},
+        }
+    else:
+        action = debug_analysis._clean_action(fix.get('action'))
+        if not action:
+            raise RunnerError('这条改法的动作内容不合法，不能执行')
+        if action['kind'] == 'copy_file':
+            result = copy_workspace_path(workspace, action)
+        elif action['kind'] == 'install_library':
+            result = install_workspace_library(workspace, action)
+        else:
+            raise RunnerError('不支持的改法类型：%s' % action.get('kind'))
+        applied = {
+            'at': datetime.utcnow().isoformat(timespec='seconds'),
+            'kind': action['kind'],
+            'path': result.get('path') or '',
+            'mtime': result.get('mtime'),
+            'backup': result.get('backup') or '',
+            'backup_name': result.get('backup_name') or '',
+            'lines': result.get('files'),
+            'checked': result.get('checked') or {},
+            'action': action,
+            'from': result.get('from') or '',
+            'to': result.get('to') or '',
+            'name': result.get('name') or '',
+            'version': result.get('version') or '',
+            'source': result.get('source') or '',
+            'python': result.get('python') or '',
+            'python_source': result.get('python_source') or '',
+            'installed': result.get('installed') or [],
+            'preexisting': bool(result.get('preexisting')),
+            'stdout': result.get('stdout') or '',
+            'stderr': result.get('stderr') or '',
+        }
+    fix['applied'] = applied
     fix.pop('reverted', None)
     data['fixes'] = fixes
     debug_analysis.write_analysis(folder, data)
@@ -2203,7 +2529,7 @@ def debug_apply_fix(run_id, index):
 
 
 def debug_revert_fix(run_id, index):
-    """撤销一条已经执行的 AI 改法：按备份还原文件，并在分析结果里记 reverted。"""
+    """撤销一条已经执行的 AI 改法：patch 按备份还原；copy_file 恢复/删除；install_library 卸载。"""
     from app.services.recording import debug_analysis
 
     if debug_running(run_id):
@@ -2229,29 +2555,35 @@ def debug_revert_fix(run_id, index):
     workspace = state.get('workspace') or ''
     if not workspace:
         raise RunnerError('这次调试没有记录工作区路径，无法还原脚本')
-    path = applied.get('path') or ''
-    root, _text, _relative, target, _suffix = _source_target(
-        workspace, path, PATCH_SUFFIXES, '修改')
-    # 执行之后又被改过（手工编辑/重新分析覆盖）：不能盲目还原，否则会盖掉新内容。
-    try:
-        current = target.stat().st_mtime
-    except OSError:
-        raise RunnerNotFound('要还原的文件已经不在了：%s' % path)
-    expect = applied.get('mtime')
-    if expect is not None:
+    kind = str(applied.get('kind') or '').strip()
+    if kind == 'copy_file':
+        result = _revert_copy_file(workspace, applied)
+    elif kind == 'install_library':
+        result = _revert_install_library(workspace, applied)
+    else:
+        path = applied.get('path') or ''
+        root, _text, _relative, target, _suffix = _source_target(
+            workspace, path, PATCH_SUFFIXES, '修改')
+        # 执行之后又被改过（手工编辑/重新分析覆盖）：不能盲目还原，否则会盖掉新内容。
         try:
-            same = abs(float(expect) - current) < 0.001
-        except (TypeError, ValueError):
-            same = False
-        if not same:
-            raise RunnerConflict('文件在执行之后又被改过，不能自动撤销；请到编辑器里手工恢复')
-    name = applied.get('backup_name') or ''
-    if not name:
-        raise RunnerError('这条改法没有留下备份记录，无法撤销')
-    result = restore_source(workspace, path, name=name, suffixes=PATCH_SUFFIXES)
+            current = target.stat().st_mtime
+        except OSError:
+            raise RunnerNotFound('要还原的文件已经不在了：%s' % path)
+        expect = applied.get('mtime')
+        if expect is not None:
+            try:
+                same = abs(float(expect) - current) < 0.001
+            except (TypeError, ValueError):
+                same = False
+            if not same:
+                raise RunnerConflict('文件在执行之后又被改过，不能自动撤销；请到编辑器里手工恢复')
+        name = applied.get('backup_name') or ''
+        if not name:
+            raise RunnerError('这条改法没有留下备份记录，无法撤销')
+        result = restore_source(workspace, path, name=name, suffixes=PATCH_SUFFIXES)
     fix['reverted'] = {
         'at': datetime.utcnow().isoformat(timespec='seconds'),
-        'mtime': result.get('mtime'),
+        'mtime': (result or {}).get('mtime'),
     }
     data['fixes'] = fixes
     debug_analysis.write_analysis(folder, data)

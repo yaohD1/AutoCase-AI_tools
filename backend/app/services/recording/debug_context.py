@@ -156,16 +156,27 @@ def _call_of_line(line):
     return name
 
 
-def lookup_terms(error, line_text):
-    """要检索的关键字名：先从报错里取（最精确），再补出错行里调用的那个。"""
+def lookup_terms(error, line_text, extra_terms=None):
+    """要检索的关键字名：报错里点名的 → 前置/后置失败的关键字 → 出错行调用的。
+
+    extra_terms 来自 stage_trace：当前失败只是表面现象时（例如页面还停在登录页），
+    真正缺失的关键字在 Suite Setup 里被 ignore 掉了，只查当前出错行的 Click Element
+    会让模型拿不到「这个关键字在项目/库里到底有没有定义」的事实。
+    """
     terms = []
+
+    def add(name):
+        text = str(name or '').strip()
+        if text and norm_kw(text) not in {norm_kw(t) for t in terms}:
+            terms.append(text)
+
     for match in NO_KEYWORD_RE.finditer(error or ''):
-        name = match.group(1).strip()
-        if name and norm_kw(name) not in {norm_kw(t) for t in terms}:
-            terms.append(name)
+        add(match.group(1))
+    for name in extra_terms or []:
+        add(name)
     call = _call_of_line(line_text)
-    if call and norm_kw(call) not in {norm_kw(t) for t in terms}:
-        terms.append(call)
+    if call:
+        add(call)
     return terms[:MAX_LOOKUP_TERMS]
 
 

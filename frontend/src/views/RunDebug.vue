@@ -212,9 +212,12 @@
                   <b v-if="fix.label" class="rd-ai-fix-label">{{ fix.label }}</b>
                   <span v-if="fix.advice" class="rd-ai-sep">·</span>
                   <span v-if="fix.advice" class="rd-ai-fix-advice">{{ fix.advice }}</span>
+                  <span v-if="!fix.patch && !fix.action" class="rd-ai-advice-only"
+                        title="这条改法需要人工处理（例如重新录制定位），没有可直接执行的脚本或环境修改">仅建议</span>
                 </div>
                 <!-- 结构化改法：写清改哪个文件、第几行、改成什么，能确定才给「执行」按钮。
-                     纯方向建议（没有 patch）没有按钮，只显示上面那行文字。 -->
+                     动作型改法（copy_file / install_library）显示源→目标或包名，同样可执行/撤销；
+                     纯方向建议（没有 patch/action）没有按钮，只显示文字和「仅建议」标记。 -->
                 <div v-if="fix.patch" class="rd-ai-patch">
                   <div class="rd-ai-patch-head">
                     <span class="rd-ai-patch-file" :title="fix.patch.file">{{ fix.patch.file }}</span>
@@ -242,6 +245,23 @@
                       <code class="rd-ai-diff-src">{{ line }}</code>
                     </div>
                   </div>
+                </div>
+                <div v-else-if="fix.action" class="rd-ai-patch rd-ai-action">
+                  <div class="rd-ai-patch-head">
+                    <span class="rd-ai-patch-pos">{{ fix.action.kind === 'copy_file' ? '复制文件' : '安装库' }}</span>
+                    <span class="rd-ai-patch-file" :title="actionSummary(fix.action)">{{ actionSummary(fix.action) }}</span>
+                    <span v-if="fix.applied && fix.reverted" class="rd-ai-patch-state is-reverted">已撤销</span>
+                    <span v-else-if="fix.applied" class="rd-ai-patch-state is-done">已执行</span>
+                    <div class="rd-ai-patch-acts">
+                      <button v-if="fix.applied && !fix.reverted" type="button" class="rd-mini"
+                              :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
+                              @click="revertFix(i)">撤销</button>
+                      <button v-else-if="!fix.applied" type="button" class="rd-mini is-primary"
+                              :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
+                              @click="applyFix(i, fix)">{{ applyingFix === i ? '执行中…' : '执行修改' }}</button>
+                    </div>
+                  </div>
+                  <div class="rd-ai-action-body">{{ actionDetail(fix.action) }}</div>
                 </div>
               </div>
             </div>
@@ -1222,9 +1242,31 @@ function patchPosition(patch) {
   }
   return parts.length <= 2 ? parts.join('、') : `${parts[0]} 等 ${parts.length} 处`
 }
+// 动作型改法（copy_file / install_library）的摘要文案。
+function actionSummary(action) {
+  if (!action) return ''
+  if (action.kind === 'copy_file') return `${action.from} → ${action.to}`
+  if (action.kind === 'install_library') {
+    if (action.source) return action.source
+    return `${action.name}${action.version ? `==${action.version}` : ''}`
+  }
+  return action.kind || ''
+}
+function actionDetail(action) {
+  if (!action) return ''
+  if (action.kind === 'copy_file') {
+    return `把工作区里的 ${action.from} 复制到 ${action.to}（覆盖前自动备份，可撤销）`
+  }
+  if (action.kind === 'install_library') {
+    return `用工作区 venv 执行 pip install ${actionSummary(action)}（失败不会标记成功；可撤销时自动卸载）`
+  }
+  return ''
+}
 // 执行/撤销后刷新代码视图：改的是用例文件刷新 codeLines，改的是资源文件清缓存重拉。
 async function refreshAfterFix(file) {
   if (!file) return
+  // venv / site-packages 里的文件不在当前代码视图里，不用刷新。
+  if (file.startsWith('venv/') || file.startsWith('.venv/') || file.includes('/site-packages/')) return
   if (file === state.value.file) {
     await loadCode()
   } else {
@@ -1235,6 +1277,10 @@ async function refreshAfterFix(file) {
   }
 }
 function applyFixSummary(fix) {
+  if (fix.action) {
+    if (fix.action.kind === 'copy_file') return `复制文件：\n${fix.action.from} → ${fix.action.to}`
+    return `安装库（工作区 venv）：\n${actionSummary(fix.action)}`
+  }
   const patch = fix.patch || {}
   const lines = (patch.edits || []).map(edit => (
     edit.kind === 'insert'
@@ -1255,10 +1301,13 @@ async function applyFix(index, fix) {
     ElMessage.warning('当前有未保存的编辑草稿，先保存或取消编辑再执行')
     return
   }
+  const confirmText = fix.action
+    ? `将执行：\n${applyFixSummary(fix)}\n\n执行前会自动备份（安装库会记录新增包，便于撤销）。`
+    : `将修改文件：\n${applyFixSummary(fix)}\n\n执行前会自动备份；改坏了可以撤销。`
   try {
     await ElMessageBox.confirm(
-      `将修改文件：\n${applyFixSummary(fix)}\n\n执行前会自动备份；改坏了可以撤销。`,
-      '执行 AI 改法',
+      confirmText,
+      fix.action ? '执行 AI 环境修改' : '执行 AI 改法',
       { type: 'warning', confirmButtonText: '执行修改', cancelButtonText: '取消' }
     )
   } catch {
@@ -1268,7 +1317,7 @@ async function applyFix(index, fix) {
   try {
     const { data } = await api.applyDebugFix(runId.value, index)
     if (data && data.analysis) state.value = { ...state.value, analysis: data.analysis }
-    const target = (fix.patch && fix.patch.file) || ''
+    const target = (fix.patch && fix.patch.file) || (fix.action && fix.action.to) || ''
     // 正在编辑的就是这个文件：磁盘已被改，编辑草稿作废，退出编辑态并重新加载。
     if (editing.value && editFile.value === target) {
       editing.value = false
@@ -1277,8 +1326,17 @@ async function applyFix(index, fix) {
       editOrig.value = ''
     }
     await refreshAfterFix(target)
-    ElMessage.success(`已修改 ${baseName(target)}，重新开始调试后生效`)
-    const restartNow = await askRestartAfterSave('已按 AI 改法修改并校验通过。现在重新开始调试以应用修改吗？')
+    if (fix.action) {
+      ElMessage.success(fix.action.kind === 'copy_file'
+        ? `已复制到 ${fix.action.to}，重新开始调试后生效`
+        : `已安装 ${actionSummary(fix.action)}，重新开始调试后生效`)
+    } else {
+      ElMessage.success(`已修改 ${baseName(target)}，重新开始调试后生效`)
+    }
+    const restartMsg = fix.action
+      ? '已按 AI 改法完成环境修改。现在重新开始调试以应用修改吗？'
+      : '已按 AI 改法修改并校验通过。现在重新开始调试以应用修改吗？'
+    const restartNow = await askRestartAfterSave(restartMsg)
     if (restartNow) await restart({ keepBreaks: false })
   } catch (error) {
     ElMessage.error(errorText(error))
@@ -1292,23 +1350,28 @@ async function revertFix(index) {
     ElMessage.warning('调试正在执行，先暂停或停止再改')
     return
   }
+  const preview = (state.value.analysis?.fixes || [])[index] || {}
+  const confirmText = preview.action
+    ? `撤销这条动作改法？${preview.action.kind === 'install_library' ? '会卸载本次安装的包。' : '会恢复/删除复制过去的目标。'}`
+    : '把文件恢复成执行这条改法之前的内容？执行后新改的内容会丢。'
   try {
     await ElMessageBox.confirm(
-      '把文件恢复成执行这条改法之前的内容？执行后新改的内容会丢。',
+      confirmText,
       '撤销 AI 改法',
       { type: 'warning', confirmButtonText: '撤销修改', cancelButtonText: '取消' }
     )
   } catch {
     return
   }
-  const fix = (state.value.analysis?.fixes || [])[index] || {}
+  const fix = preview
   applyingFix.value = index
   try {
     const { data } = await api.revertDebugFix(runId.value, index)
     if (data && data.analysis) state.value = { ...state.value, analysis: data.analysis }
-    const target = (fix.patch && fix.patch.file) || (fix.applied && fix.applied.path) || ''
+    const target = (fix.patch && fix.patch.file) || (fix.applied && fix.applied.path)
+      || (fix.action && fix.action.to) || ''
     await refreshAfterFix(target)
-    ElMessage.success('已恢复到修改前，重新开始调试可生效')
+    ElMessage.success(fix.action ? `已撤销：${fix.label || '动作'}` : '已恢复到修改前，重新开始调试可生效')
   } catch (error) {
     ElMessage.error(errorText(error))
   } finally {
@@ -2339,6 +2402,11 @@ onBeforeUnmount(() => {
 .rd-ai-fix-head { line-height: 1.7; }
 .rd-ai-fix-label { font-weight: 600; color: var(--ink); }
 .rd-ai-sep { margin: 0 4px; color: var(--faint); }
+.rd-ai-advice-only {
+  margin-left: 6px; font-size: 10.5px; line-height: 1.6; padding: 0 5px;
+  border-radius: 4px; vertical-align: 1px; white-space: nowrap;
+  color: var(--muted); background: var(--bg-sunken); border: 1px solid var(--line-faint);
+}
 /* 结构化改法卡片：文件/行号 + 红绿 diff + 执行按钮。纯方向建议不渲染这块。 */
 .rd-ai-patch {
   margin-top: 5px;
@@ -2376,6 +2444,10 @@ onBeforeUnmount(() => {
   background: var(--accent-soft);
 }
 .rd-ai-patch-acts .rd-mini.is-primary:hover:not(:disabled) { border-color: var(--accent-ink); }
+.rd-ai-action-body {
+  padding: 6px 8px; font-size: 11.5px; line-height: 1.65; color: var(--ink-2);
+  word-break: break-word;
+}
 .rd-ai-patch-edit { padding: 4px 0; }
 .rd-ai-patch-edit + .rd-ai-patch-edit { border-top: 1px dashed var(--line-soft); }
 .rd-ai-diff {
