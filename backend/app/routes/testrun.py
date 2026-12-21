@@ -447,6 +447,34 @@ def set_debug_breaks(run_id):
         return jsonify({'error': str(exc)}), 400
 
 
+@testrun_bp.route('/automation/testrun/debug/<run_id>/apply-fix', methods=['POST'])
+def apply_debug_fix(run_id):
+    """执行 AI 分析里的第 index 条结构化改法（带备份 + 语法校验写回文件）。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        data = runner.debug_apply_fix(run_id, body.get('index'))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('执行 AI 改法失败')
+        return jsonify({'error': '执行改法失败：%s' % exc}), 500
+    return jsonify(data)
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/revert-fix', methods=['POST'])
+def revert_debug_fix(run_id):
+    """撤销一条已经执行的 AI 改法：按备份把文件还原回去。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        data = runner.debug_revert_fix(run_id, body.get('index'))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('撤销 AI 改法失败')
+        return jsonify({'error': '撤销改法失败：%s' % exc}), 500
+    return jsonify(data)
+
+
 @testrun_bp.route('/automation/testrun/debug/<run_id>/analyze', methods=['POST'])
 def analyze_debug_run(run_id):
     """让 AI 分析「这一行为什么挂」。

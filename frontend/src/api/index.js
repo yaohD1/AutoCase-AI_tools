@@ -315,6 +315,13 @@ batchDeleteTestcases(ids) {
   analyzeDebugRun(id) {
     return api.post(`/automation/testrun/debug/${id}/analyze`, {}, { timeout: 20000 })
   },
+  // 执行 / 撤销 AI 分析里的第 index 条结构化改法（后端做 before 校验、备份、语法校验）
+  applyDebugFix(id, index) {
+    return api.post(`/automation/testrun/debug/${id}/apply-fix`, { index }, { timeout: 180000 })
+  },
+  revertDebugFix(id, index) {
+    return api.post(`/automation/testrun/debug/${id}/revert-fix`, { index }, { timeout: 60000 })
+  },
   // 产物（失败截图）直接走 URL：<img src> 用不了 axios 的 baseURL，这里补上 /api 前缀
   testRunArtifactUrl(id, path) {
     return `/api/automation/testrun/runs/${id}/artifact?path=${encodeURIComponent(path)}`

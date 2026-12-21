@@ -207,11 +207,43 @@
           <div class="rd-ai-fixes">
             <div v-for="(fix, i) in analysis.fixes" :key="i" class="rd-ai-fix-row">
               <span class="rd-ai-num">{{ FIX_NUM[i] || i + 1 }}</span>
-              <span class="rd-ai-fix-text">
-                <b v-if="fix.label" class="rd-ai-fix-label">{{ fix.label }}</b>
-                <span v-if="fix.advice" class="rd-ai-sep">·</span>
-                <span v-if="fix.advice" class="rd-ai-fix-advice">{{ fix.advice }}</span>
-              </span>
+              <div class="rd-ai-fix-text">
+                <div class="rd-ai-fix-head">
+                  <b v-if="fix.label" class="rd-ai-fix-label">{{ fix.label }}</b>
+                  <span v-if="fix.advice" class="rd-ai-sep">·</span>
+                  <span v-if="fix.advice" class="rd-ai-fix-advice">{{ fix.advice }}</span>
+                </div>
+                <!-- 结构化改法：写清改哪个文件、第几行、改成什么，能确定才给「执行」按钮。
+                     纯方向建议（没有 patch）没有按钮，只显示上面那行文字。 -->
+                <div v-if="fix.patch" class="rd-ai-patch">
+                  <div class="rd-ai-patch-head">
+                    <span class="rd-ai-patch-file" :title="fix.patch.file">{{ fix.patch.file }}</span>
+                    <span class="rd-ai-patch-pos">{{ patchPosition(fix.patch) }}</span>
+                    <span v-if="fix.applied && fix.reverted" class="rd-ai-patch-state is-reverted">已撤销</span>
+                    <span v-else-if="fix.applied" class="rd-ai-patch-state is-done">已执行</span>
+                    <div class="rd-ai-patch-acts">
+                      <button v-if="fix.applied && !fix.reverted" type="button" class="rd-mini"
+                              :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
+                              @click="revertFix(i)">撤销</button>
+                      <button v-else-if="!fix.applied" type="button" class="rd-mini is-primary"
+                              :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
+                              @click="applyFix(i, fix)">{{ applyingFix === i ? '执行中…' : '执行修改' }}</button>
+                    </div>
+                  </div>
+                  <div v-for="(edit, ei) in fix.patch.edits" :key="ei" class="rd-ai-patch-edit">
+                    <div v-for="(line, li) in patchLines(edit, 'before')" :key="`b${li}`" class="rd-ai-diff is-del">
+                      <span class="rd-ai-diff-ln">{{ edit.kind === 'insert' ? '' : edit.line + li }}</span>
+                      <span class="rd-ai-diff-sign">-</span>
+                      <code class="rd-ai-diff-src">{{ line }}</code>
+                    </div>
+                    <div v-for="(line, li) in patchLines(edit, 'after')" :key="`a${li}`" class="rd-ai-diff is-add">
+                      <span class="rd-ai-diff-ln">{{ patchAfterLine(edit, li) }}</span>
+                      <span class="rd-ai-diff-sign">+</span>
+                      <code class="rd-ai-diff-src">{{ line }}</code>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -1149,7 +1181,154 @@ const aiShots = computed(() => {
 })
 const analysisHint = computed(() => (analyzing.value || analysisRunning.value
   ? '正在分析，别重复点'
-  : '让模型看这一步的错误、脚本原文和失败前几步截图，给出原因和改法（不改脚本）'))
+  : '让模型看这一步的错误、脚本原文和失败前几步截图，给出原因和改法（有把握的改法可一键执行）'))
+
+// ---------- AI 改法：结构化 patch 的展示与执行 ----------
+// 只有带 patch（文件 + 行 + 原文/新内容）的改法才可执行；执行走 /apply-fix，
+// 后端重新读文件核对 before、备份、语法校验，前端只传序号，不能构造任意修改。
+const applyingFix = ref(-1)
+const canApplyFix = computed(() => ['failed', 'paused', 'breakpoint', 'done', 'stopped']
+  .includes(state.value.status))
+const applyHint = computed(() => {
+  if (!canApplyFix.value) return '调试正在执行，先暂停或停止再改'
+  if (editing.value && dirty.value) return '当前有未保存的编辑草稿，先保存或取消编辑再执行'
+  return '按这条改法修改文件（自动备份，可撤销；改完可重新开始调试生效）'
+})
+// 一个 edit 的 diff 行：before 只对 replace 有；after 对 replace/insert 都有。
+function patchLines(edit, side) {
+  const text = side === 'before' ? (edit.kind === 'insert' ? '' : edit.before) : edit.after
+  if (text == null || text === '') return []
+  return String(text).replace(/\r\n/g, '\n').split('\n')
+}
+function patchAfterLine(edit, li) {
+  if (edit.kind === 'insert') return ''
+  return (edit.line || 0) + li
+}
+function patchPosition(patch) {
+  const edits = patch.edits || []
+  if (!edits.length) return ''
+  const first = edits[0]
+  const last = edits[edits.length - 1]
+  if (first.kind === 'insert' && first.line === 0) return '插到文件最前'
+  const parts = []
+  for (const edit of edits) {
+    if (edit.kind === 'insert') {
+      parts.push(edit.line ? `第 ${edit.line} 行后插入` : '插到文件最前')
+    } else if (edit.end_line && edit.end_line !== edit.line) {
+      parts.push(`第 ${edit.line}~${edit.end_line} 行`)
+    } else {
+      parts.push(`第 ${edit.line} 行`)
+    }
+  }
+  return parts.length <= 2 ? parts.join('、') : `${parts[0]} 等 ${parts.length} 处`
+}
+// 执行/撤销后刷新代码视图：改的是用例文件刷新 codeLines，改的是资源文件清缓存重拉。
+async function refreshAfterFix(file) {
+  if (!file) return
+  if (file === state.value.file) {
+    await loadCode()
+  } else {
+    const next = { ...frameCode.value }
+    delete next[file]
+    frameCode.value = next
+    await loadFrameCode(file)
+  }
+}
+function applyFixSummary(fix) {
+  const patch = fix.patch || {}
+  const lines = (patch.edits || []).map(edit => (
+    edit.kind === 'insert'
+      ? (edit.line ? `第 ${edit.line} 行后插入 ${patchLines(edit, 'after').length} 行` : '在文件最前插入')
+      : (edit.end_line && edit.end_line !== edit.line
+        ? `第 ${edit.line}~${edit.end_line} 行替换为 ${patchLines(edit, 'after').length} 行`
+        : `第 ${edit.line} 行改为新内容`)
+  ))
+  return `${patch.file}\n${lines.join('\n')}`
+}
+async function applyFix(index, fix) {
+  if (applyingFix.value >= 0 || !runId.value) return
+  if (!canApplyFix.value) {
+    ElMessage.warning('调试正在执行，先暂停或停止再改')
+    return
+  }
+  if (editing.value && dirty.value) {
+    ElMessage.warning('当前有未保存的编辑草稿，先保存或取消编辑再执行')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将修改文件：\n${applyFixSummary(fix)}\n\n执行前会自动备份；改坏了可以撤销。`,
+      '执行 AI 改法',
+      { type: 'warning', confirmButtonText: '执行修改', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  applyingFix.value = index
+  try {
+    const { data } = await api.applyDebugFix(runId.value, index)
+    if (data && data.analysis) state.value = { ...state.value, analysis: data.analysis }
+    const target = (fix.patch && fix.patch.file) || ''
+    // 正在编辑的就是这个文件：磁盘已被改，编辑草稿作废，退出编辑态并重新加载。
+    if (editing.value && editFile.value === target) {
+      editing.value = false
+      editTarget.value = ''
+      draft.value = ''
+      editOrig.value = ''
+    }
+    await refreshAfterFix(target)
+    ElMessage.success(`已修改 ${baseName(target)}，重新开始调试后生效`)
+    const restartNow = await askRestartAfterSave('已按 AI 改法修改并校验通过。现在重新开始调试以应用修改吗？')
+    if (restartNow) await restart({ keepBreaks: false })
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    applyingFix.value = -1
+  }
+}
+async function revertFix(index) {
+  if (applyingFix.value >= 0 || !runId.value) return
+  if (!canApplyFix.value) {
+    ElMessage.warning('调试正在执行，先暂停或停止再改')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      '把文件恢复成执行这条改法之前的内容？执行后新改的内容会丢。',
+      '撤销 AI 改法',
+      { type: 'warning', confirmButtonText: '撤销修改', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  const fix = (state.value.analysis?.fixes || [])[index] || {}
+  applyingFix.value = index
+  try {
+    const { data } = await api.revertDebugFix(runId.value, index)
+    if (data && data.analysis) state.value = { ...state.value, analysis: data.analysis }
+    const target = (fix.patch && fix.patch.file) || (fix.applied && fix.applied.path) || ''
+    await refreshAfterFix(target)
+    ElMessage.success('已恢复到修改前，重新开始调试可生效')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    applyingFix.value = -1
+  }
+}
+// 保存/执行成功后问一次：立即重新开始调试，还是稍后手动开始。
+async function askRestartAfterSave(message, title = '保存成功') {
+  try {
+    await ElMessageBox.confirm(message, title, {
+      type: 'success',
+      confirmButtonText: '立即重新开始',
+      cancelButtonText: '稍后手动开始',
+      distinguishCancelAndClose: true,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
 
 async function analyzeFailure() {
   if (analyzing.value || analysisRunning.value || !runId.value) return
@@ -1668,22 +1847,7 @@ async function saveAndRun() {
   if (!saved) return
   // 内容变了，步骤号和行号的对应关系也变了，旧断点没有意义。
   // 是否立刻重新开始由用户决定；选「稍后手动开始」就停在当前界面。
-  let restartNow = false
-  try {
-    await ElMessageBox.confirm(
-      '脚本已保存并校验通过。现在重新开始调试以应用修改吗？',
-      '保存成功',
-      {
-        type: 'success',
-        confirmButtonText: '立即重新开始',
-        cancelButtonText: '稍后手动开始',
-        distinguishCancelAndClose: true,
-      }
-    )
-    restartNow = true
-  } catch {
-    restartNow = false
-  }
+  const restartNow = await askRestartAfterSave('脚本已保存并校验通过。现在重新开始调试以应用修改吗？')
   if (restartNow) await restart({ keepBreaks: false })
 }
 
@@ -1723,22 +1887,8 @@ async function restorePrev(target = '') {
     } else {
       await loadCode()
     }
-    let restartNow = false
-    try {
-      await ElMessageBox.confirm(
-        '已恢复到上一版。现在重新开始调试以应用修改吗？',
-        '恢复成功',
-        {
-          type: 'success',
-          confirmButtonText: '立即重新开始',
-          cancelButtonText: '稍后手动开始',
-          distinguishCancelAndClose: true,
-        }
-      )
-      restartNow = true
-    } catch {
-      restartNow = false
-    }
+    const restartNow = await askRestartAfterSave(
+      '已恢复到上一版。现在重新开始调试以应用修改吗？', '恢复成功')
     if (restartNow) await restart({ keepBreaks: false })
   } catch (error) {
     ElMessage.error(errorText(error))
@@ -2182,12 +2332,66 @@ onBeforeUnmount(() => {
   background: var(--bg-sunken); border: 1px solid var(--line-faint);
   font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; color: var(--ink-2);
 }
-.rd-ai-fixes { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.rd-ai-fixes { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .rd-ai-fix-row { display: flex; gap: 6px; font-size: 12.5px; line-height: 1.7; color: var(--ink-2); }
 .rd-ai-num { flex: none; font-size: 11.5px; line-height: 1.85; color: var(--accent-ink); }
-.rd-ai-fix-text { min-width: 0; }
+.rd-ai-fix-text { min-width: 0; flex: 1; }
+.rd-ai-fix-head { line-height: 1.7; }
 .rd-ai-fix-label { font-weight: 600; color: var(--ink); }
 .rd-ai-sep { margin: 0 4px; color: var(--faint); }
+/* 结构化改法卡片：文件/行号 + 红绿 diff + 执行按钮。纯方向建议不渲染这块。 */
+.rd-ai-patch {
+  margin-top: 5px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--bg-card);
+  overflow: hidden;
+}
+.rd-ai-patch-head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 8px;
+  background: var(--bg-sunken);
+  border-bottom: 1px solid var(--line-soft);
+  flex-wrap: wrap;
+}
+.rd-ai-patch-file {
+  min-width: 0; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 11.5px; color: var(--ink);
+}
+.rd-ai-patch-pos {
+  flex: none; font-size: 11px; color: var(--accent-ink);
+  padding: 0 5px; border-radius: 4px; background: var(--accent-soft);
+  line-height: 1.7;
+}
+.rd-ai-patch-state {
+  flex: none; font-size: 10.5px; line-height: 1.6; padding: 0 5px; border-radius: 4px;
+}
+.rd-ai-patch-state.is-done { color: #1d9e75; background: rgba(29, 158, 117, .12); }
+.rd-ai-patch-state.is-reverted { color: var(--muted); background: var(--bg-sunken); }
+.rd-ai-patch-acts { margin-left: auto; flex: none; display: flex; gap: 4px; }
+.rd-ai-patch-acts .rd-mini.is-primary {
+  color: var(--accent-ink); border-color: rgba(10, 132, 255, .45);
+  background: var(--accent-soft);
+}
+.rd-ai-patch-acts .rd-mini.is-primary:hover:not(:disabled) { border-color: var(--accent-ink); }
+.rd-ai-patch-edit { padding: 4px 0; }
+.rd-ai-patch-edit + .rd-ai-patch-edit { border-top: 1px dashed var(--line-soft); }
+.rd-ai-diff {
+  display: flex; align-items: flex-start; gap: 6px;
+  padding: 1px 8px;
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 11.5px; line-height: 1.65;
+}
+.rd-ai-diff.is-del { background: rgba(255, 69, 58, .07); color: var(--danger); }
+.rd-ai-diff.is-add { background: rgba(52, 199, 89, .08); color: var(--ok); }
+.rd-ai-diff-ln {
+  flex: none; width: 26px; text-align: right; color: var(--faint);
+  user-select: none;
+}
+.rd-ai-diff-sign { flex: none; width: 10px; user-select: none; }
+.rd-ai-diff-src { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-all; }
 .rd-ai-more {
   margin: 8px 0 0 36px; padding: 0; border: 0; background: transparent;
   color: var(--accent-ink); font-size: 11.5px; line-height: 1.6;

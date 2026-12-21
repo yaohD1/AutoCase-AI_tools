@@ -1882,15 +1882,18 @@ def _dryrun_message(stdout, stderr):
     return message[:400] or 'robot 解析失败，未给出原因'
 
 
-def save_source(workspace, rel, text, expect_mtime=None, validate=True):
+def save_source(workspace, rel, text, expect_mtime=None, validate=True, suffixes=WRITE_SUFFIXES):
     """把调试页改过的内容写回工作区里的脚本。
 
     顺序是刻意的：**先校验、后落盘**。校验写的是同目录的临时副本，robot 解析它时
     资源引用仍然相对同一层目录，所以校验结论和真跑一致；不通过就删掉副本，
     磁盘上的文件一个字节都没动过。
+
+    suffixes 是允许写的后缀白名单：默认只有 .robot/.resource；AI 改法执行通道
+    额外允许 .py（变量文件），校验退化为内存里的 compile()，不执行代码。
     """
     root, text_path, relative, target, suffix = _source_target(
-        workspace, rel, WRITE_SUFFIXES, '修改')
+        workspace, rel, suffixes, '修改')
     if not target.is_file():
         raise RunnerNotFound('文件不存在或已经被移动：%s' % text_path)
     try:
@@ -1938,15 +1941,25 @@ def save_source(workspace, rel, text, expect_mtime=None, validate=True):
                 'bytes': len(raw), 'mtime': stat.st_mtime, 'backup': '',
                 'checked': {'ok': True, 'ms': 0, 'note': '内容没有变化'}}
 
-    # 校验：同目录同后缀的临时副本，robot 才肯把它当脚本解析。
-    probe = target.with_name('%s.%s%s' % (target.stem, PROBE_MARK, target.suffix))
     checked = {'ok': True, 'ms': 0, 'note': ''}
-    try:
+    if validate and suffix == '.py':
+        # Python 变量文件：只做语法检查（compile 不执行），出错同样不落盘。
+        started = time.time()
         try:
-            probe.write_bytes(data)
-        except OSError as exc:
-            raise RunnerError('没能在脚本目录里建校验副本：%s' % exc)
-        if validate and suffix in ('.robot', '.resource'):
+            compile(body, target.name, 'exec')
+        except SyntaxError as exc:
+            detail = '%s（第 %s 行）' % (exc.msg, exc.lineno) if exc.lineno else str(exc)
+            raise RunnerError('语法校验没通过，文件没有改动：%s' % detail)
+        checked = {'ok': True, 'ms': int((time.time() - started) * 1000),
+                   'note': 'Python 语法检查通过（未执行）'}
+    elif validate and suffix in ('.robot', '.resource'):
+        # 校验：同目录同后缀的临时副本，robot 才肯把它当脚本解析。
+        probe = target.with_name('%s.%s%s' % (target.stem, PROBE_MARK, target.suffix))
+        try:
+            try:
+                probe.write_bytes(data)
+            except OSError as exc:
+                raise RunnerError('没能在脚本目录里建校验副本：%s' % exc)
             ok, message, elapsed = _rf_dryrun(root, probe)
             # 报错原文里出现的是临时校验副本 / 包装的名字（`x.__acprobe__.resource`、
             # `x__acprobe__.robot`），换回真实文件名，用户才知道报的是哪个文件。
@@ -1958,11 +1971,11 @@ def save_source(workspace, rel, text, expect_mtime=None, validate=True):
             checked = {'ok': ok, 'ms': int(elapsed * 1000), 'note': message}
             if not ok:
                 raise RunnerError('语法校验没通过，文件没有改动：%s' % message)
-    finally:
-        try:
-            probe.unlink()
-        except OSError:
-            pass
+        finally:
+            try:
+                probe.unlink()
+            except OSError:
+                pass
 
     backup = _write_backup(root, relative, target, raw)
     tmp = target.with_name(target.name + '.tmp')
@@ -1992,10 +2005,10 @@ def save_source(workspace, rel, text, expect_mtime=None, validate=True):
     }
 
 
-def restore_source(workspace, rel, name=None):
+def restore_source(workspace, rel, name=None, suffixes=WRITE_SUFFIXES):
     """把上一次保存前的版本放回去。不传 name 就取最近的一份。"""
     root, text_path, relative, target, suffix = _source_target(
-        workspace, rel, WRITE_SUFFIXES, '修改')
+        workspace, rel, suffixes, '修改')
     rows = _backups_for(root, relative, target)
     if not rows:
         raise RunnerError('这个文件还没有备份，没有可恢复的版本')
@@ -2024,6 +2037,225 @@ def restore_source(workspace, rel, name=None):
         stat = None
     return {'path': text_path, 'restored': pick['name'],
             'mtime': stat.st_mtime if stat else None}
+
+
+# AI 改法执行通道额外允许改的文件类型：变量文件（.py/.yaml）也算。
+PATCH_SUFFIXES = WRITE_SUFFIXES + ('.py', '.yaml', '.yml')
+
+
+def _debug_folder(run_id):
+    return Path(_artifacts_root()) / str(run_id or '') / 'debug'
+
+
+def _norm_text_line(text):
+    return str(text or '').replace('\r\n', '\n').replace('\r', '\n').rstrip()
+
+
+def apply_patch(workspace, patch, expect_mtime=None):
+    """把一条 AI 改法（patch）应用到工作区文件，返回 save_source 的结果。
+
+    edits 按行号从大到小应用，避免前面的替换把后面的行号顶偏；
+    每一条都先核对 before/anchor 原文——不一致说明文件已经变了，抛 RunnerConflict。
+    """
+    from app.services.recording import debug_analysis
+
+    patch = debug_analysis._clean_patch(patch) if hasattr(debug_analysis, '_clean_patch') else patch
+    if not isinstance(patch, dict) or not patch.get('file') or not patch.get('edits'):
+        raise RunnerError('这条改法没有可执行的修改内容')
+    root, text_path, relative, target, suffix = _source_target(
+        workspace, patch.get('file'), PATCH_SUFFIXES, '修改')
+    if not target.is_file():
+        raise RunnerNotFound('文件不存在或已经被移动：%s' % text_path)
+    try:
+        raw = target.read_bytes()
+    except OSError:
+        raise RunnerNotFound('文件读不到：%s' % text_path)
+    content, _encoding = _decode_source(raw)
+    lines = content.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    # 末尾换行不是一「行」：和 source_of 的行号口径保持一致。
+    if lines and lines[-1] == '':
+        lines.pop()
+
+    edits = sorted(patch.get('edits') or [], key=lambda item: (
+        int(item.get('line') or 0),
+        0 if item.get('kind') == 'insert' else 1,
+        int(item.get('end_line') or item.get('line') or 0)))
+    # 从后往前改：先算好每条的替换区间 [start, end) 与插入的新行，再统一拼。
+    spans = []
+    for edit in edits:
+        kind = str(edit.get('kind') or 'replace')
+        try:
+            line = int(edit.get('line'))
+        except (TypeError, ValueError):
+            raise RunnerError('改法的行号不合法')
+        if kind == 'replace':
+            end_line = int(edit.get('end_line') or line)
+            if line < 1 or end_line < line or end_line > len(lines):
+                raise RunnerConflict('第 %s 行已不在文件里（文件只有 %d 行），请重新分析' % (line, len(lines)))
+            before = _norm_text_line(edit.get('before')).split('\n')
+            actual = [_norm_text_line(item) for item in lines[line - 1:end_line]]
+            if [_norm_text_line(item) for item in before] != actual:
+                raise RunnerConflict('文件内容和分析时不一致（第 %s 行已变化），请重新分析' % line)
+            after = str(edit.get('after') or '').replace('\r\n', '\n').replace('\r', '\n')
+            new_lines = after.split('\n') if after else []
+            spans.append((line - 1, end_line, new_lines, line))
+        elif kind == 'insert':
+            if line < 0 or line > len(lines):
+                raise RunnerConflict('要在第 %s 行后插入，但文件只有 %d 行，请重新分析' % (line, len(lines)))
+            anchor = edit.get('anchor')
+            if anchor and line > 0 and _norm_text_line(anchor) != _norm_text_line(lines[line - 1]):
+                raise RunnerConflict('文件内容和分析时不一致（第 %s 行已变化），请重新分析' % line)
+            after = str(edit.get('after') or '').replace('\r\n', '\n').replace('\r', '\n')
+            new_lines = after.split('\n') if after else []
+            spans.append((line, line, new_lines, line))
+        else:
+            raise RunnerError('不认识的修改方式：%s' % kind)
+
+    # 区间不能重叠：重叠说明模型给的两处修改互相踩了。
+    # replace 占 [start, end) 行；insert 在 line 行之后插（占位点 = line）。
+    # 规则：同一点只允许一个 insert；insert 不能落在某个 replace 的 [start, end) 内部。
+    spans.sort(key=lambda item: (item[0], item[1]))
+    for index, prev in enumerate(spans):
+        prev_insert = prev[0] == prev[1]
+        for cur in spans[index + 1:]:
+            cur_insert = cur[0] == cur[1]
+            if prev_insert and cur_insert:
+                if cur[0] == prev[0]:
+                    raise RunnerError('这条改法在同一行后插了两次，无法执行')
+                continue
+            if prev_insert:
+                # prev 是插入点、cur 是 replace：插入点落在 replace 区间内部才算冲突；
+                # 紧贴区间起点（插在替换块前面）或终点（插在后面）都是合法的。
+                if cur[0] < prev[0] < cur[1]:
+                    raise RunnerError('这条改法的多处修改行区间重叠，无法执行')
+                continue
+            if cur_insert:
+                if prev[0] < cur[0] < prev[1]:
+                    raise RunnerError('这条改法的多处修改行区间重叠，无法执行')
+                continue
+            if cur[0] < prev[1]:
+                raise RunnerError('这条改法的多处修改行区间重叠，无法执行')
+
+    new_lines = list(lines)
+    for start, end, replacement, _line in sorted(spans, key=lambda item: item[0], reverse=True):
+        new_lines[start:end] = replacement
+    new_text = '\n'.join(new_lines)
+    return save_source(workspace, text_path, new_text, expect_mtime=expect_mtime,
+                       validate=True, suffixes=PATCH_SUFFIXES)
+
+
+def _load_debug_analysis(run_id):
+    from app.services.recording import debug_analysis
+
+    folder = _debug_folder(run_id)
+    data = debug_analysis.read_analysis(folder)
+    if not data:
+        raise RunnerNotFound('这次调试还没有 AI 分析结果')
+    return folder, data
+
+
+def debug_apply_fix(run_id, index):
+    """执行 AI 分析里的第 index 条改法：校验 → 写文件（备份+语法校验）→ 标记 applied。"""
+    from app.services.recording import debug_analysis
+
+    if debug_running(run_id):
+        raise RunnerConflict('这次调试正在执行，先暂停或停止再改')
+    folder, data = _load_debug_analysis(run_id)
+    fixes = data.get('fixes') or []
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        raise RunnerError('改法序号不合法')
+    if idx < 0 or idx >= len(fixes):
+        raise RunnerNotFound('找不到这条改法')
+    fix = fixes[idx]
+    if not isinstance(fix, dict) or not fix.get('patch'):
+        raise RunnerError('这条改法只是建议，没有可以自动执行的修改')
+    if fix.get('applied') and not fix.get('reverted'):
+        raise RunnerConflict('这条改法已经执行过了')
+    state = {}
+    try:
+        with open(folder / 'state.json', encoding='utf-8') as fh:
+            state = json.load(fh) or {}
+    except (OSError, ValueError):
+        pass
+    workspace = state.get('workspace') or ''
+    if not workspace:
+        raise RunnerError('这次调试没有记录工作区路径，无法写回脚本')
+    allowed = set(data.get('writable_files') or [])
+    patch_file = str((fix.get('patch') or {}).get('file') or '').replace('\\', '/')
+    if not allowed or patch_file not in allowed:
+        raise RunnerError('这条改法要改的文件不在本次分析的可写清单里，不能执行：%s' % patch_file)
+    result = apply_patch(workspace, fix.get('patch'))
+    fix['applied'] = {
+        'at': datetime.utcnow().isoformat(timespec='seconds'),
+        'path': result.get('path') or patch_file,
+        'mtime': result.get('mtime'),
+        'backup': result.get('backup') or '',
+        'backup_name': Path(result.get('backup') or '').name,
+        'lines': result.get('lines'),
+        'checked': result.get('checked') or {},
+    }
+    fix.pop('reverted', None)
+    data['fixes'] = fixes
+    debug_analysis.write_analysis(folder, data)
+    return {'analysis': data, 'result': result}
+
+
+def debug_revert_fix(run_id, index):
+    """撤销一条已经执行的 AI 改法：按备份还原文件，并在分析结果里记 reverted。"""
+    from app.services.recording import debug_analysis
+
+    if debug_running(run_id):
+        raise RunnerConflict('这次调试正在执行，先暂停或停止再改')
+    folder, data = _load_debug_analysis(run_id)
+    fixes = data.get('fixes') or []
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        raise RunnerError('改法序号不合法')
+    if idx < 0 or idx >= len(fixes):
+        raise RunnerNotFound('找不到这条改法')
+    fix = fixes[idx]
+    applied = fix.get('applied') if isinstance(fix, dict) else None
+    if not applied or fix.get('reverted'):
+        raise RunnerError('这条改法还没有执行或已经撤销过了')
+    state = {}
+    try:
+        with open(folder / 'state.json', encoding='utf-8') as fh:
+            state = json.load(fh) or {}
+    except (OSError, ValueError):
+        pass
+    workspace = state.get('workspace') or ''
+    if not workspace:
+        raise RunnerError('这次调试没有记录工作区路径，无法还原脚本')
+    path = applied.get('path') or ''
+    root, _text, _relative, target, _suffix = _source_target(
+        workspace, path, PATCH_SUFFIXES, '修改')
+    # 执行之后又被改过（手工编辑/重新分析覆盖）：不能盲目还原，否则会盖掉新内容。
+    try:
+        current = target.stat().st_mtime
+    except OSError:
+        raise RunnerNotFound('要还原的文件已经不在了：%s' % path)
+    expect = applied.get('mtime')
+    if expect is not None:
+        try:
+            same = abs(float(expect) - current) < 0.001
+        except (TypeError, ValueError):
+            same = False
+        if not same:
+            raise RunnerConflict('文件在执行之后又被改过，不能自动撤销；请到编辑器里手工恢复')
+    name = applied.get('backup_name') or ''
+    if not name:
+        raise RunnerError('这条改法没有留下备份记录，无法撤销')
+    result = restore_source(workspace, path, name=name, suffixes=PATCH_SUFFIXES)
+    fix['reverted'] = {
+        'at': datetime.utcnow().isoformat(timespec='seconds'),
+        'mtime': result.get('mtime'),
+    }
+    data['fixes'] = fixes
+    debug_analysis.write_analysis(folder, data)
+    return {'analysis': data, 'result': result}
 
 
 def debug_running(run_id):

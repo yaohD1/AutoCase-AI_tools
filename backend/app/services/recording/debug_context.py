@@ -514,3 +514,254 @@ def keyword_lookup(workspace, source_file, imports, terms, lib_status=None):
             entry['used_in'] = usages[key][:MAX_LOOKUP_USAGES]
         out.append(entry)
     return out
+
+
+# ---------------------------------------------------------------- 变量定义与可写文件
+
+# 变量定义查找上限：够定位就行，给多了提示词会肥。
+MAX_VAR_DEFS = 8
+MAX_CHAIN_FILES = 40
+MAX_CHAIN_DEPTH = 6
+VAR_REF_RE = re.compile(r'\$\{([^{}]+)\}')
+# 变量名里的下标/属性/扩展：`${x}[0]`、`${x.attr}` 都只看 x 本身。
+VAR_EXT_RE = re.compile(r'[\[.].*$')
+# Python 顶层赋值：`name = ...`（允许类型注解）；缩进、注释、下划线开头的不算。
+PY_ASSIGN_RE = re.compile(r'^([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(.*)$')
+YAML_KEY_RE = re.compile(r'^([A-Za-z_][\w.-]*)\s*:(.*)$')
+
+
+def var_names_in_line(line):
+    """出错行里引用的标量变量名（去重、保持出现顺序；@{} / &{} 不算）。"""
+    out = []
+    for match in VAR_REF_RE.finditer(str(line or '')):
+        name = VAR_EXT_RE.sub('', match.group(1)).strip()
+        if not name or any(ch in name for ch in '[]{}'):
+            continue
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _var_key(name):
+    """Robot 变量名不区分大小写、空格和下划线（和 locator_vars.normalize_name 一致）。"""
+    return re.sub(r'[\s_]+', '', str(name or '').strip().lower())
+
+
+def _read_lines(root, rel):
+    try:
+        return _read_text(root / rel).splitlines()
+    except (OSError, ValueError):
+        return []
+
+
+def _file_imports(root, rel):
+    """读一个 .robot/.resource 文件的 Settings 段，返回 file_facts 的 imports。"""
+    lines = _read_lines(root, rel)
+    if not lines:
+        return []
+    return file_facts(lines).get('imports') or []
+
+
+def resource_chain(workspace, source_file, imports=None):
+    """沿 Resource 导入递归展开的文件（规范相对路径），不含 source_file 自己。
+
+    循环导入、缺失文件、带变量的路径都安全跳过；先 import 的排前面（先定义者优先）。
+    """
+    if not workspace:
+        return []
+    root = Path(workspace).resolve()
+    if not root.is_dir():
+        return []
+    start = str(source_file or '').replace('\\', '/')
+    queue = [(start, imports if imports is not None else _file_imports(root, start), 1)]
+    seen = {start} if start else set()
+    out = []
+    while queue:
+        current, current_imports, depth = queue.pop(0)
+        if depth > MAX_CHAIN_DEPTH or len(out) >= MAX_CHAIN_FILES:
+            continue
+        source_dir = str((root / current).parent) if current else str(root)
+        for imp in current_imports or []:
+            if imp.get('kind') != 'Resource':
+                continue
+            resolved = _resolve_resource(root, current, source_dir, imp.get('target'))
+            if not resolved or resolved in seen:
+                continue
+            seen.add(resolved)
+            out.append(resolved)
+            if len(out) >= MAX_CHAIN_FILES:
+                break
+            queue.append((resolved, _file_imports(root, resolved), depth + 1))
+    return out
+
+
+def _variables_imports(root, rel, imports):
+    """一个文件的 Variables 导入解析成规范相对路径（.py/.yaml/.yml 都保留）。"""
+    source_dir = str((root / rel).parent) if rel else str(root)
+    out = []
+    for imp in imports or []:
+        if imp.get('kind') != 'Variables':
+            continue
+        target = str(imp.get('target') or '').strip().strip('"\'')
+        if not target:
+            continue
+        resolved = _resolve_resource(root, rel, source_dir, target)
+        if resolved and resolved not in out:
+            out.append(resolved)
+    return out
+
+
+def variable_files(workspace, source_file, imports=None):
+    """出错文件可触达的变量来源文件：Resource 链 + 每个文件的 Variables 导入。"""
+    if not workspace:
+        return []
+    root = Path(workspace).resolve()
+    if not root.is_dir():
+        return []
+    start = str(source_file or '').replace('\\', '/')
+    start_imports = imports if imports is not None else _file_imports(root, start)
+    files = []
+    for rel in [start] + resource_chain(workspace, start, start_imports):
+        rel_imports = start_imports if rel == start else _file_imports(root, rel)
+        for item in _variables_imports(root, rel, rel_imports):
+            if item not in files:
+                files.append(item)
+    return files
+
+
+def _robot_variable_defs(root, rel, wanted):
+    """在一个 .robot/.resource 的 *** Variables *** 段找 ${name} 定义行。
+
+    wanted 是 _var_key(name) 的集合。返回 {key: {name, line, text}}。
+    """
+    out = {}
+    lines = _read_lines(root, rel)
+    section = ''
+    for no, raw in enumerate(lines, 1):
+        head = SECTION_RE.match(raw)
+        if head:
+            section = head.group(1).strip().lower()
+            continue
+        if section not in ('variables', 'variable'):
+            continue
+        stripped = raw.strip()
+        if not stripped or stripped.startswith('#') or stripped.startswith('...'):
+            continue
+        cells = [c.strip() for c in CELL_RE.split(stripped) if c.strip()]
+        if not cells or not cells[0].startswith('${') or not cells[0].endswith('}'):
+            continue
+        name = cells[0][2:-1].strip()
+        key = _var_key(name)
+        if key in wanted and key not in out:
+            out[key] = {'line': no, 'text': raw.rstrip(), 'name': name}
+    return out
+
+
+def _py_variable_defs(root, rel, wanted, loose=None):
+    """在 Python 变量文件里找顶层赋值 `name = ...`；先精确（大小写敏感），再按 loose 兜底。"""
+    out = {}
+    try:
+        lines = _read_text(root / rel).splitlines()
+    except (OSError, ValueError):
+        return out
+    for no, raw in enumerate(lines, 1):
+        if not raw or raw[0] in (' ', '\t', '#'):
+            continue
+        match = PY_ASSIGN_RE.match(raw)
+        if not match:
+            continue
+        name = match.group(1)
+        if name in wanted and name not in out:
+            out[name] = {'line': no, 'text': raw.rstrip(), 'name': name}
+    if loose:
+        for no, raw in enumerate(lines, 1):
+            if not raw or raw[0] in (' ', '\t', '#'):
+                continue
+            match = PY_ASSIGN_RE.match(raw)
+            if not match:
+                continue
+            name = match.group(1)
+            if name.lower() in loose and name not in out:
+                out[name] = {'line': no, 'text': raw.rstrip(), 'name': name}
+    return out
+
+
+def _yaml_variable_defs(root, rel, wanted):
+    """在 YAML 变量文件里找顶层 `name: value`。"""
+    out = {}
+    try:
+        lines = _read_text(root / rel).splitlines()
+    except (OSError, ValueError):
+        return out
+    for no, raw in enumerate(lines, 1):
+        if not raw or raw[0] in (' ', '\t', '#'):
+            continue
+        match = YAML_KEY_RE.match(raw)
+        if not match:
+            continue
+        name = match.group(1)
+        if name in wanted and name not in out:
+            out[name] = {'line': no, 'text': raw.rstrip(), 'name': name}
+    return out
+
+
+def variable_defs(workspace, source_file, imports, lines, names=None):
+    """出错行里的 ${变量} 定义在哪：当前文件 Variables 段 → Resource 链 → Variables 导入的 .py/.yaml。
+
+    返回 [{name, file, line, text, kind}]（kind: variables / python / yaml）。
+    先定义者优先；同名定义只取第一条。找不到的变量不出现（宁缺毋滥）。
+    """
+    if not workspace or not lines:
+        return []
+    root = Path(workspace).resolve()
+    if not root.is_dir():
+        return []
+    start = str(source_file or '').replace('\\', '/')
+    line_text = lines[-1] if isinstance(lines, (list, tuple)) else str(lines or '')
+    raw_names = list(names or []) or var_names_in_line(line_text)
+    if not raw_names:
+        return []
+    # key（规范化）→ 原始变量名；loose 给 Python 变量文件忽略大小写兜底用。
+    wanted = {}
+    for name in raw_names:
+        wanted.setdefault(_var_key(name), name)
+    loose = {key: name for key, name in wanted.items()}
+    for name in raw_names:
+        loose.setdefault(str(name).strip().lower(), name)
+
+    out = []
+    found = set()
+
+    def take(rel, kind, mapping):
+        for key, item in mapping.items():
+            norm = _var_key(key)
+            if norm in found:
+                continue
+            found.add(norm)
+            out.append({
+                'name': wanted.get(norm, item.get('name') or key),
+                'file': rel, 'line': item['line'], 'text': item['text'], 'kind': kind,
+            })
+
+    if start and (root / start).is_file():
+        take(start, 'variables', _robot_variable_defs(root, start, set(wanted)))
+    chain = []
+    if len(found) < len(wanted):
+        chain = resource_chain(workspace, start, imports)
+        for rel in chain:
+            if len(found) >= len(wanted):
+                break
+            if (root / rel).is_file():
+                take(rel, 'variables', _robot_variable_defs(root, rel, set(wanted)))
+    if len(found) < len(wanted):
+        for rel in variable_files(workspace, start, imports):
+            if len(found) >= len(wanted):
+                break
+            if not (root / rel).is_file():
+                continue
+            suffix = Path(rel).suffix.lower()
+            if suffix == '.py':
+                take(rel, 'python', _py_variable_defs(root, rel, set(wanted), loose))
+            elif suffix in ('.yaml', '.yml'):
+                take(rel, 'yaml', _yaml_variable_defs(root, rel, set(wanted)))
+    return out[:MAX_VAR_DEFS]

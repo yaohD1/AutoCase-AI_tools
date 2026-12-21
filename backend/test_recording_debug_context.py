@@ -294,5 +294,99 @@ class PacketContextTest(_Workspace):
         self.assertIn('No keyword with name', packet['error'])
 
 
+class VariableDefsTest(unittest.TestCase):
+    """出错行里的 ${变量} 定义在哪：Resource 链的 *** Variables *** 与 Variables 导入的 .py。"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='autocase-vardefs-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / '元素定位层').mkdir()
+        (self.root / '页面对象层').mkdir()
+        (self.root / '测试数据层').mkdir()
+        (self.root / '元素定位层' / '菜单页面元素.resource').write_text(
+            '*** Variables ***\n'
+            '${一级菜单日常运维}    //div[text()="日常运维"]\n'
+            '${二级菜单日志管理}    //div[text()="日志管理"]\n',
+            encoding='utf-8')
+        (self.root / '测试数据层' / '公共数据.py').write_text(
+            '# 公共数据\nemail = "admin@ailink.com"\nurl = "https://192.168.1.1/"\n',
+            encoding='utf-8')
+        (self.root / '页面对象层' / '菜单页面操作.resource').write_text(
+            '*** Settings ***\n'
+            'Resource    ../元素定位层/菜单页面元素.resource\n'
+            'Variables    ../测试数据层/公共数据.py\n\n'
+            '*** Keywords ***\n'
+            '点击日常运维\n'
+            '    Click Element    ${一级菜单日常运维}\n',
+            encoding='utf-8')
+        self.source = '页面对象层/菜单页面操作.resource'
+
+    def test_var_names_in_line_skips_non_scalar_and_extensions(self):
+        names = debug_context.var_names_in_line(
+            '    Log    ${a} @{list} &{dict} ${b}[0] ${c.attr} %{ENV} ${a}')
+        self.assertEqual(['a', 'b', 'c'], names)
+
+    def test_defs_found_in_resource_chain(self):
+        imports = debug_context._file_imports(self.root, self.source)
+        defs = debug_context.variable_defs(
+            str(self.root), self.source, imports,
+            ['    Click Element    ${一级菜单日常运维}'])
+        self.assertEqual(1, len(defs))
+        item = defs[0]
+        self.assertEqual('一级菜单日常运维', item['name'])
+        self.assertEqual('元素定位层/菜单页面元素.resource', item['file'])
+        self.assertEqual(2, item['line'])
+        self.assertEqual('variables', item['kind'])
+        self.assertIn('//div[text()="日常运维"]', item['text'])
+
+    def test_defs_found_in_python_variable_file(self):
+        imports = debug_context._file_imports(self.root, self.source)
+        defs = debug_context.variable_defs(
+            str(self.root), self.source, imports, ['    Input Text    id=x    ${email}'])
+        self.assertEqual(1, len(defs))
+        self.assertEqual('测试数据层/公共数据.py', defs[0]['file'])
+        self.assertEqual(2, defs[0]['line'])
+        self.assertEqual('python', defs[0]['kind'])
+        # Robot 变量名不区分大小写：大写引用也能找到小写定义。
+        loose = debug_context.variable_defs(
+            str(self.root), self.source, imports, ['    Input Text    id=x    ${EMAIL}'])
+        self.assertEqual('测试数据层/公共数据.py', loose[0]['file'])
+
+    def test_unknown_variable_is_absent(self):
+        imports = debug_context._file_imports(self.root, self.source)
+        self.assertEqual([], debug_context.variable_defs(
+            str(self.root), self.source, imports, ['    Click Element    ${不存在}']))
+
+    def test_circular_import_is_safe(self):
+        (self.root / '页面对象层' / 'A.resource').write_text(
+            '*** Settings ***\nResource    B.resource\n', encoding='utf-8')
+        (self.root / '页面对象层' / 'B.resource').write_text(
+            '*** Settings ***\nResource    A.resource\n', encoding='utf-8')
+        chain = debug_context.resource_chain(str(self.root), '页面对象层/A.resource')
+        self.assertEqual(['页面对象层/B.resource'], chain)
+
+    def test_packet_carries_variable_defs_and_writable_files(self):
+        debug_dir = self.root / 'run' / 'debug'
+        debug_dir.mkdir(parents=True)
+        state = {
+            'status': 'failed', 'current': 1, 'total': 1,
+            'test': '菜单', 'file': '用例.robot', 'workspace': str(self.root),
+            'error': "Element with locator '//div[text()=\"日常运维\"]' not found.",
+            'steps': [{'no': 1, 'name': '点击日常运维', 'status': 'failed', 'ms': 10}],
+            'frame': {'path': ['点击日常运维', 'Click Element'],
+                      'lineno': 7, 'kw': '点击日常运维', 'kw_start': 6, 'kw_end': 7,
+                      'file': self.source},
+        }
+        (self.root / '用例.robot').write_text(
+            '*** Settings ***\nResource    页面对象层/菜单页面操作.resource\n', encoding='utf-8')
+        packet = debug_analysis._packet(debug_dir, state)
+        self.assertEqual('一级菜单日常运维', packet['variable_defs'][0]['name'])
+        files = packet['writable_files']
+        self.assertIn('用例.robot', files)
+        self.assertIn(self.source, files)
+        self.assertIn('元素定位层/菜单页面元素.resource', files)
+        self.assertIn('测试数据层/公共数据.py', files)
+
+
 if __name__ == '__main__':
     unittest.main()

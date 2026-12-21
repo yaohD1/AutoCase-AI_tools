@@ -364,6 +364,69 @@ class RouteTest(unittest.TestCase):
         self.assertEqual('idle', r.get_json()['diagnoses']['state'])
 
 
+class DebugFixRouteTest(unittest.TestCase):
+    """调试页 AI 改法的执行/撤销路由：成功返回 analysis，错误按 status 透传。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_app()
+
+    def setUp(self):
+        self.ctx = self.app.app_context()
+        self.ctx.push()
+        db.drop_all()
+        db.create_all()
+        self.client = self.app.test_client()
+
+    def tearDown(self):
+        db.session.remove()
+        self.ctx.pop()
+
+    def test_apply_fix_returns_analysis_and_result(self):
+        from app.services.recording import runner
+
+        payload = {'analysis': {'fixes': [{'applied': {}}]}, 'result': {'path': 'a.resource'}}
+        with mock.patch.object(runner, 'debug_apply_fix', return_value=payload) as fake:
+            r = self.client.post('/api/automation/testrun/debug/r1/apply-fix', json={'index': 0})
+        self.assertEqual(200, r.status_code)
+        self.assertEqual('a.resource', r.get_json()['result']['path'])
+        self.assertEqual(('r1', 0), fake.call_args[0])
+
+    def test_apply_fix_conflict_maps_to_409(self):
+        from app.services.recording import runner
+
+        with mock.patch.object(runner, 'debug_apply_fix',
+                               side_effect=runner.RunnerConflict('文件已变化')):
+            r = self.client.post('/api/automation/testrun/debug/r1/apply-fix', json={'index': 0})
+        self.assertEqual(409, r.status_code)
+        self.assertIn('文件已变化', r.get_json()['error'])
+
+    def test_apply_fix_missing_maps_to_404(self):
+        from app.services.recording import runner
+
+        with mock.patch.object(runner, 'debug_apply_fix',
+                               side_effect=runner.RunnerNotFound('找不到这条改法')):
+            r = self.client.post('/api/automation/testrun/debug/r1/apply-fix', json={'index': 9})
+        self.assertEqual(404, r.status_code)
+
+    def test_revert_fix_returns_analysis(self):
+        from app.services.recording import runner
+
+        payload = {'analysis': {'fixes': [{'reverted': {}}]}, 'result': {'restored': 'a.bak'}}
+        with mock.patch.object(runner, 'debug_revert_fix', return_value=payload) as fake:
+            r = self.client.post('/api/automation/testrun/debug/r1/revert-fix', json={'index': 1})
+        self.assertEqual(200, r.status_code)
+        self.assertEqual(('r1', 1), fake.call_args[0])
+
+    def test_revert_fix_error_maps_to_400(self):
+        from app.services.recording import runner
+
+        with mock.patch.object(runner, 'debug_revert_fix',
+                               side_effect=runner.RunnerError('还没有执行')):
+            r = self.client.post('/api/automation/testrun/debug/r1/revert-fix', json={'index': 0})
+        self.assertEqual(400, r.status_code)
+
+
 class NoAutoTriggerTest(unittest.TestCase):
     """跑完不自动诊断：一次运行十几条失败会白烧掉几十分钟和一批 token。
 

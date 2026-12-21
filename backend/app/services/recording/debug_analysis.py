@@ -41,8 +41,13 @@ LIMIT_CAUSE = 180          # 为什么报这个错：直接给根因，不写流
 LIMIT_EVIDENCE = 3         # 依据最多几条
 LIMIT_EVIDENCE_CHAR = 50   # 每条依据多少字
 LIMIT_FIXES = 2            # 建议最多几条
-LIMIT_LABEL = 24           # 建议标题（一个动作）
-LIMIT_ADVICE = 60          # 方向说明
+LIMIT_LABEL = 30           # 建议标题（一个动作）
+LIMIT_ADVICE = 90          # 方向说明 / 改法细节
+# 结构化改法（patch）的上限：给模型看的是原文，裁太狠会把有效行截断；
+# 但一条改法塞几百行代码说明模型在胡写，宁可直接丢掉 patch 只留建议。
+LIMIT_PATCH_CHARS = 2000   # before / after 各自最多多少字符
+LIMIT_PATCH_LINES = 20     # before / after 各自最多多少行
+LIMIT_PATCH_EDITS = 12     # 一条改法最多几处编辑
 
 # 前置/后置不占步骤号（它们不在用例正文里），失败时 current 是 0。
 # 喂给模型的名字要写成人话，别让它拿着「第 0 步」猜。
@@ -84,6 +89,11 @@ SYSTEM_PROMPT = (
     '没找到精确命中时给 similar_keywords 近似候选）。这些事实来自出错的那份文件\n'
     '（有 keyword_file 就是它，否则是 file），不是猜的。\n'
     '「错在哪一行」由界面直接用材料里的 `keyword_file` / `line` 显示，你不要重复完整路径。\n'
+    '`variable_defs` 是出错行里 ${变量} 的定义位置（当前文件 Variables 段 → Resource 链 →\n'
+    'Variables 导入的 .py/.yaml）：每条 {name, file, line, text, kind}；变量定义在别的文件时\n'
+    '定位的修改要改定义行，不是调用行。\n'
+    '`writable_files` 是允许你在 patch.file 里写的文件清单（相对工作区路径），\n'
+    'patch.file 必须原样取自这份清单。\n'
     '\n'
     '读者是写这条用例的测试工程师，界面就在失败现场旁边。多写一个字都是噪音。\n'
     '\n'
@@ -134,11 +144,23 @@ SYSTEM_PROMPT = (
     '    先点明真正的失败原因（例如「新增网元点了确定但重名，页面提示『网元名称不可重复』，\n'
     '    弹窗没关挡住了左侧菜单」），再补一句证据即可。不要复述步骤流程（「第N步之后…流程进入…」）、\n'
     '    不要描述报错本身、不要列排查过程。材料不足时直接说「从现有材料只能确定到这里」，不要编。\n'
-    '  fixes: 第 4 段「推荐的改法」。1~2 条，按「最可能先试」排序，每项 {label, advice}：\n'
-    '    label 是一个动作（不超过 16 字，动词开头，例如「重新录制这一步的定位」\n'
-    '    「点击前先关掉提示弹窗」「修正登录前置步骤」）；\n'
-    '    advice 一句话说清这个动作解决什么（不超过 50 字）。\n'
-    '    只给方向，不要写 XPath/CSS 补丁，不要给 before/after 代码。\n'
+    '  fixes: 第 4 段「推荐的改法」。1~2 条，按「最可能先试」排序，每项 {label, advice, patch?}：\n'
+    '    label 是一个动作（不超过 30 字，动词开头，例如「把 ${一级菜单日常运维} 的定义换成新定位」）；\n'
+    '    advice 说清改哪个文件、第几行、改成什么、为什么（不超过 90 字）；\n'
+    '    patch 只在能确定「文件 + 行 + 替换文本」时给出，否则整个字段省略，只给 label/advice：\n'
+    '      {file, edits: [{kind, line, end_line?, before?, after, anchor?}]}\n'
+    '      · file 必须原样取自 writable_files；一个 patch 只改一个文件，要改多个文件就拆多条 fix；\n'
+    '      · kind="replace"：把第 line 行到 end_line 行（end_line 缺省 = line）替换成 after；\n'
+    '        before 必填，是这几行的原文（保留缩进、单元格间空格原样），多行用 \\n 连接，\n'
+    '        必须和材料里给出的原文逐字一致；after 是替换后的完整行（保留缩进），空串表示删除这几行；\n'
+    '      · kind="insert"：在第 line 行之后插入 after（line=0 表示插到文件最前），\n'
+    '        anchor 可选，是第 line 行的原文（用来核对行号没漂）；\n'
+    '      · edits 按 line 从小到大排列，同一文件的编辑区间不能重叠；\n'
+    '      · 定位是 ${变量} 时先看 variable_defs：有定义就改定义行（file/line 取 variable_defs 的），\n'
+    '        不要只改调用行；variable_defs 里 kind="python" 的（如 公共数据.py）同样可以改，\n'
+    '        写回时 file 用 variable_defs 的 file、before 用该行原文、after 保留缩进与引号风格；\n'
+    '      · 材料里没有真实 DOM 时不要编造 XPath/CSS 写进 patch；\n'
+    '        材料不足（只能建议重新拾取/重新录制/加等待）就不给 patch。\n'
     '  category: 定位失效 / 元素状态 / 等待时序 / 环境不可达 / 前置条件缺失 / 断言过期 / 脚本实现错误 / 测试数据问题 / 其它\n'
     '    若上一步截图显示业务报错（重名/校验失败等），按性质归到「测试数据问题」或「前置条件缺失」。\n'
     '  verdict: script（要改脚本）/ env（环境或站点）/ data（测试数据）/ unknown\n'
@@ -258,6 +280,8 @@ def _work(app, run_id, model):
                 packet = _packet(folder, state, images)
                 reply, vision = _ask(packet, model, shot_paths)
                 item = _normalize(reply, state.get('error') or '')
+                # 执行改法时要按这份清单校验 patch.file：分析时模型只拿到这些文件。
+                item['writable_files'] = packet.get('writable_files') or []
                 item['location'] = _location(state)
                 # 标签和探测摘要都由服务端算好：不交给模型自由发挥，前端也不重算。
                 item['tag'], item['tag_kind'] = _tag_of(packet.get('probe'), item.get('category'))
@@ -459,6 +483,25 @@ def _packet(folder, state, images=None):
                 packet['keyword_lookup'] = lookup
         except Exception:  # noqa: BLE001
             logger.warning('关键字检索失败，分析继续', exc_info=True)
+
+    # 出错行里 ${变量} 的定义位置 + 允许 patch.file 写的文件清单。
+    # 定位常写成 ${一级菜单日常运维}，定义在别的 resource / .py 里：不给定义行，
+    # 模型只能改调用行（改了也没用）。取不到只是缺材料，绝不能让分析失败。
+    var_defs = []
+    if workspace and line_text:
+        try:
+            var_defs = debug_context.variable_defs(
+                workspace, source_file, facts.get('imports') or [], [line_text])
+        except Exception:  # noqa: BLE001
+            logger.warning('变量定义查找失败，分析继续', exc_info=True)
+    if var_defs:
+        packet['variable_defs'] = var_defs
+    if workspace:
+        try:
+            packet['writable_files'] = writable_files(
+                workspace, source_file, file, facts.get('imports') or [], var_defs)
+        except Exception:  # noqa: BLE001
+            logger.warning('可写文件清单生成失败，分析继续', exc_info=True)
     packet['steps'] = steps
     if not error and 'line' not in packet:
         raise AnalyzeError('这次失败没有留下错误信息，无从分析')
@@ -479,6 +522,58 @@ def _packet(folder, state, images=None):
             for item in toasts if isinstance(item, dict) and item.get('text')
         ]
     return packet
+
+
+def writable_files(workspace, source_file, case_file, imports, var_defs=None):
+    """允许 AI 改法 patch.file 指向的文件清单（相对工作区的规范路径）。
+
+    范围：用例文件 + 出错文件 + Resource 链 + Variables 导入的 .py/.yaml +
+    variable_defs 命中的文件；只收工作区内真实存在的文件，去重保序。
+    这份清单既给模型看（写进 packet），也落进 analysis.json 供执行时校验。
+    """
+    if not workspace:
+        return []
+    root = Path(workspace).resolve()
+    if not root.is_dir():
+        return []
+    candidates = []
+    for rel in (case_file, source_file):
+        if rel:
+            candidates.append(rel)
+    candidates.extend(debug_context.resource_chain(workspace, source_file, imports))
+    candidates.extend(debug_context.variable_files(workspace, source_file, imports))
+    for item in var_defs or []:
+        if isinstance(item, dict) and item.get('file'):
+            candidates.append(item['file'])
+    out = []
+    for rel in candidates:
+        text = str(rel or '').replace('\\', '/').strip()
+        if not text or text in out:
+            continue
+        try:
+            path = (root / text).resolve()
+            if path != root and root not in path.parents:
+                continue
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in ('.robot', '.resource', '.py', '.yaml', '.yml'):
+                continue
+            out.append(text)
+        except OSError:
+            continue
+    return out
+
+
+def read_analysis(folder):
+    """读 analysis.json（公开入口，给执行/撤销改法的一方用）。"""
+    data = _read(Path(folder) / 'analysis.json')
+    return data if isinstance(data, dict) else None
+
+
+def write_analysis(folder, data):
+    """原子写回 analysis.json（执行/撤销改法后更新 applied/reverted 状态）。"""
+    _write(Path(folder), data)
+    return data
 
 
 def _location(state):
@@ -897,13 +992,137 @@ def _normalize(reply, error=''):
     ][:LIMIT_EVIDENCE]
 
     fixes = []
-    for fix in (item.get('fixes') or [])[:LIMIT_FIXES]:
-        fix = dict(fix)
-        fix['label'] = _clip(fix.get('label'), LIMIT_LABEL)
-        fix['advice'] = _clip(fix.get('advice'), LIMIT_ADVICE)
-        fixes.append(fix)
+    for fix in (raw.get('fixes') or [])[:LIMIT_FIXES]:
+        if not isinstance(fix, dict):
+            continue
+        label = _clip(fix.get('label'), LIMIT_LABEL)
+        advice = _clip(fix.get('advice') or fix.get('why'), LIMIT_ADVICE)
+        if not label and not advice:
+            continue
+        out = {'label': label, 'advice': advice}
+        # 旧字段（批量诊断那套）：前端折叠区还认，没有就不写，不塞空串。
+        for key in ('where', 'before', 'after'):
+            value = str(fix.get(key) or '').strip()
+            if value:
+                out[key] = value[:600]
+        patch = _clean_patch(fix.get('patch'))
+        if patch:
+            out['patch'] = patch
+        fixes.append(out)
     item['fixes'] = fixes
     return item
+
+
+def _clean_patch(patch):
+    """校验并裁剪模型给的 patch；任何一处不合法就整条丢掉（fix 退化为纯建议）。
+
+    宁可少给一个「执行」按钮，也不能让前端展示一个后端执行不了的补丁。
+    edits 允许乱序，这里按行号排好并检查区间不重叠后返回。
+    """
+    if not isinstance(patch, dict):
+        return None
+    file = str(patch.get('file') or '').strip().replace('\\', '/')
+    if not file or file.startswith('/') or '..' in file.split('/') or len(file) > 400:
+        return None
+    if re.match(r'^[A-Za-z]:', file) or '\x00' in file:
+        return None
+    edits = patch.get('edits')
+    if not isinstance(edits, list) or not edits:
+        return None
+    out = []
+    for raw in edits[:LIMIT_PATCH_EDITS]:
+        if not isinstance(raw, dict):
+            return None
+        kind = str(raw.get('kind') or 'replace').strip().lower()
+        if kind not in ('replace', 'insert'):
+            return None
+        try:
+            line = int(raw.get('line'))
+        except (TypeError, ValueError):
+            return None
+        if kind == 'replace':
+            if line < 1:
+                return None
+            try:
+                end_line = int(raw.get('end_line')) if raw.get('end_line') not in (None, '') else line
+            except (TypeError, ValueError):
+                return None
+            if end_line < line or end_line - line + 1 > LIMIT_PATCH_LINES:
+                return None
+            before = _patch_text(raw.get('before'))
+            if before is None:
+                return None
+            if before.count('\n') + 1 != end_line - line + 1:
+                # before 的行数必须和 line..end_line 对得上，否则执行时没法逐行核对。
+                return None
+            after = _patch_text(raw.get('after'), allow_empty=True)
+            if after is None:
+                return None
+            if before == after:
+                continue
+            edit = {'kind': 'replace', 'line': line, 'end_line': end_line,
+                    'before': before, 'after': after}
+        else:
+            if line < 0:
+                return None
+            after = _patch_text(raw.get('after'))
+            if after is None or not after.strip():
+                return None
+            edit = {'kind': 'insert', 'line': line, 'after': after}
+            anchor = raw.get('anchor')
+            if anchor is not None:
+                anchor_text = _patch_text(anchor)
+                if anchor_text is None:
+                    return None
+                if anchor_text:
+                    edit['anchor'] = anchor_text
+        out.append(edit)
+    if not out:
+        return None
+    out.sort(key=lambda item: (item['line'], 0 if item['kind'] == 'insert' else 1,
+                               item.get('end_line') or item['line']))
+    if _patch_overlap(out):
+        return None
+    return {'file': file, 'edits': out}
+
+
+def _patch_overlap(edits):
+    """edits 已按行号排好：replace 区间不得重叠、insert 不得落进 replace 内部、同一行后不得插两次。"""
+    for index, prev in enumerate(edits):
+        prev_insert = prev['kind'] == 'insert'
+        prev_end = prev['line'] if prev_insert else prev['end_line']
+        for cur in edits[index + 1:]:
+            cur_insert = cur['kind'] == 'insert'
+            if prev_insert and cur_insert:
+                if cur['line'] == prev['line']:
+                    return True
+                continue
+            if prev_insert:
+                if cur['line'] < prev['line'] < cur['end_line']:
+                    return True
+                continue
+            if cur_insert:
+                if prev['line'] < cur['line'] < prev['end_line']:
+                    return True
+                continue
+            if cur['line'] < prev_end:
+                return True
+    return False
+
+
+def _patch_text(value, allow_empty=False):
+    """把 patch 里的一行/多行文本统一成 `\n` 换行；超长超行数返回 None（整条丢弃）。
+
+    before 必须原样保留缩进和单元格间的多个空格，这里只统一换行、去掉末尾空行。
+    """
+    if value is None:
+        return '' if allow_empty else None
+    text = str(value).replace('\r\n', '\n').replace('\r', '\n')
+    if text.endswith('\n'):
+        text = text[:-1]
+    if len(text) > LIMIT_PATCH_CHARS or text.count('\n') + 1 > LIMIT_PATCH_LINES:
+        return None
+    return text
 
 
 def _clip(text, limit):

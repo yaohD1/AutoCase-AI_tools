@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.services.recording import rundebug  # noqa: E402
 from app.services.recording import debug_analysis  # noqa: E402
+from app.services.recording import runner  # noqa: E402
 
 ROBOT_CASE = """*** Settings ***
 Library    String
@@ -2502,6 +2503,231 @@ class ListenerPickTest(unittest.TestCase):
         self.assertEqual(data['counted'][0]['spec']['args'], ["xpath=//*[@id='ok']"])
         self.assertTrue(data['visible'])
         self.assertEqual(self.listener._pick_specs_id, 4)
+
+
+class PatchNormalizeTest(unittest.TestCase):
+    """AI 改法里的结构化 patch：合法的保留，非法/超限的丢掉但 fix 仍作为建议存在。"""
+
+    def _fixes(self, fixes):
+        item = debug_analysis._normalize({'fixes': fixes})
+        return item['fixes']
+
+    def test_valid_replace_kept_and_sorted(self):
+        fixes = self._fixes([
+            {'label': '改定位', 'advice': '改第 2 行',
+             'patch': {'file': '元素定位层/菜单.resource', 'edits': [
+                 {'kind': 'replace', 'line': 2,
+                  'before': '${菜单}    //div[text()="运维"]',
+                  'after': '${菜单}    //div[@id="menu"]'}]}},
+        ])
+        self.assertEqual(1, len(fixes))
+        patch = fixes[0]['patch']
+        self.assertEqual('元素定位层/菜单.resource', patch['file'])
+        self.assertEqual(2, patch['edits'][0]['line'])
+        self.assertEqual(2, patch['edits'][0]['end_line'])
+        self.assertIn('//div[@id="menu"]', patch['edits'][0]['after'])
+
+    def test_multiline_and_insert_and_delete(self):
+        fixes = self._fixes([
+            {'label': '多处改', 'advice': '替换两行并插一行',
+             'patch': {'file': 'x.resource', 'edits': [
+                 {'kind': 'insert', 'line': 6, 'after': '    Sleep    1', 'anchor': '    Click Element    ${x}'},
+                 {'kind': 'replace', 'line': 1, 'end_line': 2,
+                  'before': '*** Variables ***\n${x}    //div', 'after': '*** Variables ***\n${x}    //span'},
+                 {'kind': 'replace', 'line': 4, 'before': '    # 旧行', 'after': ''},
+             ]}},
+        ])
+        edits = fixes[0]['patch']['edits']
+        self.assertEqual(['replace', 'replace', 'insert'], [e['kind'] for e in edits])
+        self.assertEqual(2, edits[0]['end_line'])
+        self.assertEqual('', edits[1]['after'])
+        self.assertEqual(6, edits[2]['line'])
+        self.assertEqual('    Click Element    ${x}', edits[2]['anchor'])
+
+    def test_invalid_patch_dropped_but_advice_kept(self):
+        bad_cases = [
+            {'file': '../etc/passwd', 'edits': [{'kind': 'replace', 'line': 1, 'before': 'a', 'after': 'b'}]},
+            {'file': 'C:/x.resource', 'edits': [{'kind': 'replace', 'line': 1, 'before': 'a', 'after': 'b'}]},
+            {'file': '', 'edits': [{'kind': 'replace', 'line': 1, 'before': 'a', 'after': 'b'}]},
+            {'file': 'x.resource', 'edits': []},
+            {'file': 'x.resource', 'edits': [{'kind': 'delete', 'line': 1, 'before': 'a'}]},
+            {'file': 'x.resource', 'edits': [{'kind': 'replace', 'line': 0, 'before': 'a', 'after': 'b'}]},
+            # before 行数与 line..end_line 对不上
+            {'file': 'x.resource', 'edits': [{'kind': 'replace', 'line': 1, 'end_line': 3,
+                                               'before': 'a', 'after': 'b'}]},
+            # 区间重叠
+            {'file': 'x.resource', 'edits': [
+                {'kind': 'replace', 'line': 1, 'end_line': 3, 'before': 'a\nb\nc', 'after': 'b'},
+                {'kind': 'replace', 'line': 2, 'before': 'x', 'after': 'y'}]},
+            # 同一行后插两次
+            {'file': 'x.resource', 'edits': [
+                {'kind': 'insert', 'line': 3, 'after': 'x'},
+                {'kind': 'insert', 'line': 3, 'after': 'y'}]},
+        ]
+        for patch in bad_cases:
+            fixes = self._fixes([{'label': '建议', 'advice': '说明', 'patch': patch}])
+            self.assertNotIn('patch', fixes[0], patch)
+            self.assertEqual('建议', fixes[0]['label'])
+
+    def test_noop_edit_is_dropped(self):
+        fixes = self._fixes([
+            {'label': '没变化', 'advice': '说明',
+             'patch': {'file': 'x.resource', 'edits': [
+                 {'kind': 'replace', 'line': 1, 'before': 'a', 'after': 'a'}]}},
+        ])
+        self.assertNotIn('patch', fixes[0])
+
+    def test_oversize_text_drops_patch(self):
+        long_before = 'x' * (debug_analysis.LIMIT_PATCH_CHARS + 10)
+        fixes = self._fixes([
+            {'label': '太长', 'advice': '说明',
+             'patch': {'file': 'x.resource', 'edits': [
+                 {'kind': 'replace', 'line': 1, 'before': long_before, 'after': 'y'}]}},
+        ])
+        self.assertNotIn('patch', fixes[0])
+
+
+class ApplyFixTest(unittest.TestCase):
+    """执行 / 撤销 AI 改法：文件真的变了、有备份、能还原；不一致就拒绝且不写盘。"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='rd-fix-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / '元素定位层').mkdir()
+        (self.root / '数据').mkdir()
+        (self.root / '元素定位层' / '菜单.resource').write_text(
+            '*** Variables ***\n'
+            '${菜单}    //div[text()="运维"]\n\n'
+            '*** Keywords ***\n'
+            '打开菜单\n'
+            '    Click Element    ${菜单}\n',
+            encoding='utf-8')
+        (self.root / '数据' / '公共数据.py').write_text(
+            'url = "https://a/"\nemail = "a@b.com"\n', encoding='utf-8')
+        self.run_id = 'r-fix-1'
+        self.artifacts = Path(tempfile.mkdtemp(prefix='rd-fix-art-'))
+        self.addCleanup(shutil.rmtree, self.artifacts, True)
+        self.debug_dir = self.artifacts / self.run_id / 'debug'
+        self.debug_dir.mkdir(parents=True)
+        (self.debug_dir / 'state.json').write_text(json.dumps({
+            'status': 'failed', 'workspace': str(self.root),
+            'file': '用例.robot', 'current': 1}, ensure_ascii=False), encoding='utf-8')
+        orig = runner._artifacts_root
+        runner._artifacts_root = lambda: self.artifacts
+        self.addCleanup(lambda: setattr(runner, '_artifacts_root', orig))
+        self._write_analysis([
+            {'label': '改定位', 'advice': '改第 2 行',
+             'patch': {'file': '元素定位层/菜单.resource', 'edits': [
+                 {'kind': 'replace', 'line': 2, 'end_line': 2,
+                  'before': '${菜单}    //div[text()="运维"]',
+                  'after': '${菜单}    //div[@id="menu"]'}]}},
+            {'label': '纯建议', 'advice': '加等待'},
+        ])
+
+    def _write_analysis(self, fixes, writable=None):
+        data = {'status': 'done', 'fixes': fixes,
+                'writable_files': writable if writable is not None
+                else ['元素定位层/菜单.resource', '数据/公共数据.py']}
+        (self.debug_dir / 'analysis.json').write_text(
+            json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        return data
+
+    def _read(self, rel='元素定位层/菜单.resource'):
+        return (self.root / rel).read_text(encoding='utf-8')
+
+    def test_apply_replaces_line_backs_up_and_marks_applied(self):
+        data = runner.debug_apply_fix(self.run_id, 0)
+        self.assertIn('//div[@id="menu"]', self._read())
+        self.assertEqual('元素定位层/菜单.resource', data['result']['path'])
+        self.assertTrue(data['result']['backup'])
+        self.assertTrue((self.root / data['result']['backup']).is_file())
+        fix = data['analysis']['fixes'][0]
+        self.assertTrue(fix['applied']['backup_name'].endswith('.bak'))
+        self.assertEqual('元素定位层/菜单.resource', fix['applied']['path'])
+        # 落盘到 analysis.json，刷新页面后状态还在
+        saved = json.loads((self.debug_dir / 'analysis.json').read_text(encoding='utf-8'))
+        self.assertTrue(saved['fixes'][0]['applied'])
+
+    def test_apply_twice_conflicts(self):
+        runner.debug_apply_fix(self.run_id, 0)
+        with self.assertRaises(runner.RunnerConflict):
+            runner.debug_apply_fix(self.run_id, 0)
+
+    def test_apply_advice_only_fix_rejected(self):
+        with self.assertRaises(runner.RunnerError):
+            runner.debug_apply_fix(self.run_id, 1)
+
+    def test_apply_file_not_in_writable_list_rejected(self):
+        self._write_analysis(self._analysis_fixes(), writable=['其它.robot'])
+        with self.assertRaises(runner.RunnerError):
+            runner.debug_apply_fix(self.run_id, 0)
+        self.assertNotIn('//div[@id="menu"]', self._read())
+
+    def test_apply_stale_before_conflicts_and_leaves_file(self):
+        (self.root / '元素定位层' / '菜单.resource').write_text(
+            '*** Variables ***\n${菜单}    //div[text()="别的"]\n', encoding='utf-8')
+        with self.assertRaises(runner.RunnerConflict):
+            runner.debug_apply_fix(self.run_id, 0)
+        self.assertIn('//div[text()="别的"]', self._read())
+
+    def test_apply_python_file_with_syntax_check(self):
+        fixes = self._analysis_fixes()
+        fixes[0]['patch'] = {'file': '数据/公共数据.py', 'edits': [
+            {'kind': 'replace', 'line': 2, 'end_line': 2,
+             'before': 'email = "a@b.com"', 'after': 'email = "new@b.com"'}]}
+        self._write_analysis(fixes)
+        data = runner.debug_apply_fix(self.run_id, 0)
+        self.assertIn('new@b.com', self._read('数据/公共数据.py'))
+        self.assertIn('Python', data['result']['checked']['note'])
+        # 语法错误：拒绝且不写盘
+        fixes[0]['patch']['edits'][0]['before'] = 'email = "new@b.com"'
+        fixes[0]['patch']['edits'][0]['after'] = 'email = = "x"'
+        self._write_analysis(fixes)
+        with self.assertRaises(runner.RunnerError):
+            runner.debug_apply_fix(self.run_id, 0)
+        self.assertIn('new@b.com', self._read('数据/公共数据.py'))
+
+    def test_apply_insert_and_delete_edits(self):
+        fixes = self._analysis_fixes()
+        fixes[0]['patch'] = {'file': '元素定位层/菜单.resource', 'edits': [
+            {'kind': 'insert', 'line': 6, 'after': '    Sleep    1',
+             'anchor': '    Click Element    ${菜单}'},
+            {'kind': 'replace', 'line': 4, 'end_line': 4, 'before': '', 'after': ''},
+        ]}
+        self._write_analysis(fixes)
+        runner.debug_apply_fix(self.run_id, 0)
+        lines = self._read().splitlines()
+        self.assertEqual('    Sleep    1', lines[-1])
+        self.assertEqual('*** Keywords ***', lines[3])
+
+    def test_revert_restores_and_marks_reverted(self):
+        runner.debug_apply_fix(self.run_id, 0)
+        data = runner.debug_revert_fix(self.run_id, 0)
+        self.assertIn('//div[text()="运维"]', self._read())
+        self.assertNotIn('//div[@id="menu"]', self._read())
+        self.assertTrue(data['analysis']['fixes'][0]['reverted'])
+        with self.assertRaises(runner.RunnerError):
+            runner.debug_revert_fix(self.run_id, 0)
+
+    def test_revert_refuses_when_file_changed_after_apply(self):
+        runner.debug_apply_fix(self.run_id, 0)
+        target = self.root / '元素定位层' / '菜单.resource'
+        time.sleep(0.01)
+        target.write_text(target.read_text(encoding='utf-8') + '\n# 手改\n', encoding='utf-8')
+        with self.assertRaises(runner.RunnerConflict):
+            runner.debug_revert_fix(self.run_id, 0)
+        self.assertIn('# 手改', self._read())
+
+    def test_apply_refused_while_running(self):
+        orig = runner.debug_running
+        runner.debug_running = lambda run_id: True
+        self.addCleanup(lambda: setattr(runner, 'debug_running', orig))
+        with self.assertRaises(runner.RunnerConflict):
+            runner.debug_apply_fix(self.run_id, 0)
+        self.assertNotIn('//div[@id="menu"]', self._read())
+
+    def _analysis_fixes(self):
+        return json.loads((self.debug_dir / 'analysis.json').read_text(encoding='utf-8'))['fixes']
 
 
 if __name__ == '__main__':
