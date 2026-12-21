@@ -284,9 +284,9 @@ batchDeleteTestcases(ids) {
   },
 
   // 调试拼接：被测浏览器摆左、调试栏贴右。轮询里反复调，脚本的 Maximize 撑大后自动按回。
-  debugDock(id, ratio, collapsed) {
+  debugDock(id, ratio, collapsed, raise = false) {
     return api.post(`/automation/testrun/debug/${id}/dock`,
-                    { ratio, collapsed: collapsed ? 1 : 0 }, { timeout: 15000 })
+                    { ratio, collapsed: collapsed ? 1 : 0, raise: raise ? 1 : 0 }, { timeout: 15000 })
   },
   // 调试栏窗口：后端用 --app 起无壳浏览器，没有标签栏和地址栏。
   openDockPanel(id, url) {

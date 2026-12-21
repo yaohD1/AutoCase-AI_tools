@@ -361,7 +361,7 @@ import PathPickerDialog from '../components/PathPickerDialog.vue'
 import { useTheme } from '../composables/useTheme'
 
 // 续录会另起一个浏览器窗口，主题得跟着当前这个窗口走，否则面板会变回浅色。
-const { theme: appTheme } = useTheme()
+const { theme: appTheme, palette: appPalette } = useTheme()
 
 const FRAMEWORKS = [
   { value: 'robot-selenium', label: 'Robot Framework（SeleniumLibrary）' },
@@ -696,7 +696,7 @@ async function resumeDraft() {
   }
   resuming.value = true
   try {
-    await api.resumeRecordingDraft(draft.id, { theme: appTheme.value })
+    await api.resumeRecordingDraft(draft.id, { theme: appTheme.value, palette: appPalette.value })
     ElMessage.success('已打开录制浏览器，步骤已恢复')
     router.push('/recording')
   } catch (error) {

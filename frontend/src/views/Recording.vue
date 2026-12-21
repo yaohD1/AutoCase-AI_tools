@@ -4000,7 +4000,7 @@ import { useTheme } from '../composables/useTheme'
 
 // 面板 / 嵌入外壳是独立的浏览器窗口，拿不到主窗口的 localStorage —— 开始录制时
 // 得把当前主题一起送过去，否则那边只能按系统偏好猜，深色会变浅色。
-const { theme: appTheme } = useTheme()
+const { theme: appTheme, palette: appPalette } = useTheme()
 
 // 与后端保持一致的常量（backend/app/services/recording/intent.py、locators.py）
 // short 用于配置区的分段控制器：两个取值要在一行里放下，全称太长会把分段挤成两行。
@@ -6645,8 +6645,9 @@ async function startRecording(keepSteps = false) {
       // 并排窗口的宽度跟嵌入模式那块面板取同一个值（localStorage 记忆）。
       // 这里带的是「当前实际宽度」：收起行时就是 420，展开时是记忆值。
       panel_width: panelWidth.value,
-      // 录制窗口是独立浏览器 profile：主题不传过去，面板一定会掉回浅色。
+      // 录制窗口是独立浏览器 profile：深浅模式和配色都要带过去，否则面板会掉回默认。
       theme: appTheme.value,
+      palette: appPalette.value,
       // 继续录制：让后端把当前会话的步骤带进新会话（保留编号、别名和定位）。
       keep_steps: keepSteps
     })

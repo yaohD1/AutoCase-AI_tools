@@ -3,26 +3,40 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#f5f7fa">
+  <meta name="theme-color" content="#f4f6fb">
   <!-- 内联图标：和顶栏 logo 同一套形状，顺便消掉浏览器自动请求 /favicon.ico 的 404 -->
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23171d2b'/%3E%3Cpath d='M7.5 16V8l4.5 8V8' fill='none' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='16.5' cy='12' r='1.7' fill='%2360a5fa'/%3E%3C/svg%3E">
   <title>AutoCase - AI测试用例生成工具</title>
   <!-- 主题必须在首屏渲染前定下来：等 Vue 挂载再切，会先闪一帧白再变暗。
-       这段是同步脚本，和 token 里的键名保持一致（ac-theme）。 -->
+       这段是同步脚本，和 token 里的键名保持一致（ac-theme / ac-palette）。 -->
   <script>
-    (function () {
+    var query = new URLSearchParams(window.location.search)
+    ;(function () {
       try {
         var saved = localStorage.getItem('ac-theme')
         // 录制窗口（嵌入外壳 / 并排面板 / 回放）都是后端另起的浏览器，profile 全新，
         // localStorage 里没有主窗口选的 ac-theme。主题由主窗口经地址带过来，这里优先认它，
         // 并写回本窗口 —— 之后刷新、路由跳转都不用再带参数。
-        var fromUrl = new URLSearchParams(window.location.search).get('theme')
+        var fromUrl = query.get('theme')
         if (fromUrl === 'dark' || fromUrl === 'light') {
           saved = fromUrl
           try { localStorage.setItem('ac-theme', fromUrl) } catch (e) {}
         }
-        var dark = saved ? saved === 'dark'
-          : window.matchMedia('(prefers-color-scheme: dark)').matches
+
+        // 配色独立存，旧用户没有 ac-palette 时默认靛蓝云白。
+        // 支持 ?palette=... 方便录制窗口或直接分享某个配色。
+        var palette = localStorage.getItem('ac-palette')
+        var fromPalette = query.get('palette')
+        if (fromPalette === 'indigo' || fromPalette === 'sage' || fromPalette === 'glacier') {
+          palette = fromPalette
+          try { localStorage.setItem('ac-palette', fromPalette) } catch (e) {}
+        }
+        if (palette !== 'indigo' && palette !== 'sage' && palette !== 'glacier') palette = 'indigo'
+        document.documentElement.dataset.palette = palette
+
+        // ac-theme 缺失或为 system 都表示跟随系统；light / dark 是用户明确选择。
+        var dark = saved === 'dark' || ((!saved || saved === 'system')
+          && window.matchMedia('(prefers-color-scheme: dark)').matches)
         if (dark) {
           document.documentElement.dataset.theme = 'dark'
           document.documentElement.classList.add('dark')
@@ -37,7 +51,7 @@
       /* 面板 / 嵌入 / 调试栏是「工具窗」，不是打开给人看的页面：这里演 3 秒幕布，
          用户看到的就是一块什么都不做的黑板；而且挂载被拖到 3 秒后，后端按标题找
          调试栏窗口时它还不在，拼接就只能等下一次轮询。这些窗口一律不演。 */
-      var plain = new URLSearchParams(window.location.search)
+      var plain = query
       var tool = plain.get('panel') === '1' || plain.get('embed') === '1' || plain.get('dock') === '1'
       var booted = false
       try { booted = sessionStorage.getItem('ac-booted') === '1' } catch (e) { booted = false }
@@ -59,8 +73,8 @@
     /* 面板 / 嵌入 / 回放窗口不演启动幕（判断在上面），但它们的 CSS 包还没下载完。
        不给一个底色，深色主题下会先闪一帧白再变暗；这两个值就是 tokens 里的
        --boot-bg / --bg-page，只是必须内联才赶得上首帧。 */
-    html { background: #f5f7fa; }
-    html[data-theme="dark"] { background: #12161d; }
+    html { background: #f4f6fb; }
+    html[data-theme="dark"] { background: #101521; }
     #ac-boot {
       --boot-bg: #f5f7fa;
       --boot-line: rgba(19, 22, 28, .22);
@@ -99,15 +113,25 @@
     /* 只有本轮会话第一次打开才盖 */
     html[data-boot="1"] #ac-boot { display: flex; }
     html[data-theme="dark"] #ac-boot {
-      --boot-bg: #12161d;
+      --boot-bg: #101521;
       --boot-line: rgba(255, 255, 255, .2);
       --boot-frame: rgba(255, 255, 255, .46);
-      --boot-track: #0a84ff;
+      --boot-track: #5574f4;
       --boot-edge: rgba(255, 255, 255, .12);
       --boot-ink: #c9d1dd;
-      --boot-dot: #0a84ff;
-      --boot-glow: rgba(10, 132, 255, .78);
+      --boot-dot: #5574f4;
+      --boot-glow: rgba(85, 116, 244, .72);
     }
+    /* 启动幕也先跟配色走，否则首次打开松石 / 冰川主题会先闪一下冷蓝幕布。 */
+    html[data-palette="indigo"] #ac-boot { --boot-bg: #f4f6fb; --boot-track: #3d5fe0; --boot-dot: #3d5fe0; --boot-glow: rgba(61, 95, 224, .58); }
+    html[data-palette="sage"] #ac-boot { --boot-bg: #f4f2ec; --boot-track: #0f7b68; --boot-dot: #0f7b68; --boot-glow: rgba(15, 123, 104, .55); }
+    html[data-palette="glacier"] #ac-boot { --boot-bg: #f1f6f7; --boot-track: #0b7f90; --boot-dot: #0b7f90; --boot-glow: rgba(11, 127, 144, .55); }
+    html[data-theme="dark"][data-palette="indigo"] { background: #101521; }
+    html[data-theme="dark"][data-palette="sage"] { background: #17181b; }
+    html[data-theme="dark"][data-palette="glacier"] { background: #0e1a1e; }
+    html[data-theme="dark"][data-palette="indigo"] #ac-boot { --boot-bg: #101521; --boot-track: #5574f4; --boot-dot: #5574f4; --boot-glow: rgba(85, 116, 244, .72); }
+    html[data-theme="dark"][data-palette="sage"] #ac-boot { --boot-bg: #17181b; --boot-track: #b97042; --boot-dot: #b97042; --boot-glow: rgba(185, 112, 66, .68); }
+    html[data-theme="dark"][data-palette="glacier"] #ac-boot { --boot-bg: #0e1a1e; --boot-track: #1e98aa; --boot-dot: #1e98aa; --boot-glow: rgba(30, 152, 170, .68); }
 
     .boot-in {
       display: flex;

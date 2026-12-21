@@ -126,8 +126,9 @@ def start_recording():
             # 这次录制要按哪个框架生成：之后所有定位 / 规划 / 生成都以它为兜底，
             # 不再各自默认 playwright-ts（面板丢了参数也不会静默换写法）。
             framework=(body.get('framework') or '').strip() or None,
-            # 主窗口当前的深浅色：录制窗口是独立 profile，只能按地址带过去。
+            # 主窗口当前的深浅色和配色：录制窗口是独立 profile，只能按地址带过去。
             theme=(body.get('theme') or '').strip().lower() or None,
+            palette=(body.get('palette') or '').strip().lower() or None,
             restore_steps=restore,
             restore_groups=restore_groups,
         )
@@ -193,14 +194,20 @@ def _panel_url(body, base_url):
 
 
 def _theme_param(body):
-    """把主窗口当前主题带给录制窗口。
+    """把主窗口当前外观和配色带给录制窗口。
 
     嵌入外壳、并排面板、回放窗口都由后端另起浏览器打开，profile 是全新的，
-    localStorage 里没有 ac-theme。不带这一项，它们只能按系统偏好猜（Playwright
-    默认浅色），用户在主窗口选好的深色到了录制窗口就丢了。
+    localStorage 里没有 ac-theme / ac-palette。不带这两项，它们只能按系统偏好猜
+    （Playwright 默认浅色），用户在主窗口选好的深浅和配色到了录制窗口就丢了。
     """
-    value = (body.get('theme') or '').strip().lower()
-    return {'theme': value} if value in ('dark', 'light') else {}
+    params = {}
+    theme = (body.get('theme') or '').strip().lower()
+    if theme in ('dark', 'light'):
+        params['theme'] = theme
+    palette = (body.get('palette') or '').strip().lower()
+    if palette in ('indigo', 'sage', 'glacier'):
+        params['palette'] = palette
+    return params
 
 
 def _panel_width(body):
@@ -1999,8 +2006,9 @@ def resume_recording_draft(draft_id):
         'target_path': draft.target_path or '',
         'model': draft.model or '',
         'python': draft.python or '',
-        # 续录是从生成记录页发起的：主题也跟着当前这个窗口走，别让面板又变回浅色。
+        # 续录是从生成记录页发起的：外观和配色也跟着当前这个窗口走，别让面板又变回默认。
         'theme': payload.get('theme') or '',
+        'palette': payload.get('palette') or '',
     }
     headless = bool(current_app.config.get('RECORDING_HEADLESS', os.environ.get('RECORDING_HEADLESS') == '1'))
     # 与开始录制一致：统一并排，续录也不会回到 iframe 外壳。
@@ -2027,6 +2035,7 @@ def resume_recording_draft(draft_id):
             # 不再依赖「谁保存过谁才有名字」。
             draft_title=draft.title,
             theme=(body.get('theme') or '').strip().lower() or None,
+            palette=(body.get('palette') or '').strip().lower() or None,
         )
     except RecordingBusy as exc:
         return _error(str(exc), 409)

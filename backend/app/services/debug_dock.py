@@ -83,7 +83,7 @@ def _already(hwnd, target):
     return all(abs(rect[i] - target[i]) <= TOLERANCE for i in range(4))
 
 
-def dock(run_id, ratio=None, collapsed=False):
+def dock(run_id, ratio=None, collapsed=False, force_raise=False):
     """把两块窗口摆好。可反复调用：已经摆正就什么都不做。
 
     `collapsed` 是「收成右缘一条竖轨」：浏览器吃满整块工作区，调试栏窗口整体推到屏幕
@@ -127,15 +127,27 @@ def dock(run_id, ratio=None, collapsed=False):
         left_target = (ax, ay, left_w, ah)
         panel_target = (ax + left_w, ay, right_w, ah)
 
+    browser_moved = False
     if not _already(hwnd, left_target):
         # 最大化状态下 SetWindowPos 改尺寸不生效，必须先还原。
         winwindows.prepare(hwnd)
         winwindows.move_visible(hwnd, *left_target)
+        browser_moved = True
 
     panel = panel_hwnd(run_id)
+    panel_moved = False
     if panel and not _already(panel, panel_target):
         winwindows.prepare(panel)
         winwindows.move_visible(panel, *panel_target)
+        panel_moved = True
+
+    # 初次拼接（或脚本 Maximize 后重新摆位）必须把两块窗口提上来：
+    # 被测浏览器先激活拿焦点，再把调试栏提到它上面但不抢焦点。
+    # 已经摆正的轮询不重复激活，避免每 1.5 秒把焦点从用户手里抢走。
+    if force_raise or browser_moved or panel_moved:
+        winwindows.activate(hwnd)
+        if panel:
+            winwindows.bring_to_top(panel)
 
     return {'supported': True, 'found': True, 'panel': bool(panel),
             'collapsed': bool(collapsed), 'left': left_w, 'right': right_w,

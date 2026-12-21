@@ -1,70 +1,53 @@
 /* ==================== 设计 token ====================
-   「静物」这一版的所有页面共用。原则只有四条：
-     1. 颜色只分三级：正文近黑、说明灰、失效浅灰；强调只有一支蓝。
-     2. 分隔靠 1px 线，不靠盒子；盒子只留给真正需要边界的整块内容。
-     3. 标签小（11.5px）值大（13~14px），层级靠字号和颜色拉开，不靠字重堆。
-     4. 圆角只有两档：卡片 14、控件 8~9。
-
-   ---- 双主题 ----
-   :root 是浅色，[data-theme="dark"] 覆盖同一批变量 —— 页面里不允许再出现
-   #fff / #f4f6f9 / rgba(0,0,0,.06) 这类字面量，否则切到暗色就是一块块白补丁。
-   判断标准：如果这个颜色描述的是「表面 / 文字 / 线 / 语义」，
-   就必须走变量；只有「原型截图里的颜色」可以写死。
-
-   暗色不是把浅色反过来：页面底比卡片暗一档、卡片比浮层暗一档，
-   面板之间有层次才不会糊成一整块；文字也不上纯白（#e6eaf2 就够），
-   纯白在深底上会发光。 */
+   三套配色 × 深浅两种模式。
+   浅色：:root = 靛蓝云白；sage / glacier 在各自属性下覆盖。
+   深色：[data-theme="dark"] = 靛蓝云白的深色版；
+         另外两套各自覆盖自己的深色表面和强调色。
+   页面里不要再写死颜色字面量 —— 表面、文字、线、强调色全部走变量。 */
 
 :root {
   color-scheme: light;
 
-  /* 表面：底 / 卡片 / 淡底块 / 画布 / 浮层 / 悬浮
-     页底压到 #e9edf3：原来 #f5f7fa 与卡片只差 4% 明度，整页糊成一张白纸。
-     现在底/卡是 1.17:1，白色面积被页底分走，卡片才浮得起来。 */
-  --bg-page: #e9edf3;
+  /* 表面：底 / 卡片 / 淡底块 / 画布 / 浮层 / 悬浮 */
+  --bg-page: #f4f6fb;
   --bg-card: #ffffff;
-  --bg-sunken: #f2f5fa;
-  --bg-stage: #eef2f7;
+  --bg-sunken: #eef2fb;
+  --bg-stage: #eef2fa;
   --bg-raised: #ffffff;
-  --bg-hover: rgba(0, 0, 0, .035);
-  --bg-active: rgba(0, 0, 0, .055);
-  --bg-inverse: #15181d;
-  /* 页底微光：顶栏下方一层极淡的提亮，让平涂的灰底有纵深。
-     面积很大、透明度很低，只在 el-main 上铺一次，不跟着卡片滚动。 */
-  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(255, 255, 255, .86), rgba(255, 255, 255, 0) 72%);
+  --bg-hover: rgba(52, 72, 120, .045);
+  --bg-active: rgba(52, 72, 120, .075);
+  --bg-inverse: #1b2438;
+  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(255, 255, 255, .94), rgba(255, 255, 255, 0) 72%);
 
   /* 文字 */
-  --ink: #15181d;          /* 正文、当前值 */
-  --ink-2: #3c4048;        /* 次级正文 */
-  --muted: #77818f;        /* 标签、说明 */
-  --faint: #a8b1bd;        /* 占位、失效 */
-  --ink-inverse: #ffffff;  /* 深色块上的字 */
+  --ink: #1b2438;
+  --ink-2: #43506a;
+  --muted: #72809a;
+  --faint: #9ca8bd;
+  --ink-inverse: #ffffff;
 
-  /* 线：卡片边从 6% 提到 10%，否则压在加深的页底上看不出边界 */
-  --line: rgba(0, 0, 0, .28);              /* 输入框下划线（聚焦） */
-  --line-soft: rgba(16, 24, 40, .10);      /* 行分隔、标签边 */
-  --line-faint: rgba(16, 24, 40, .06);     /* 表格行 */
-  --line-field: rgba(16, 24, 40, .13);     /* 字段之间 */
-  --line-field-hover: rgba(16, 24, 40, .20);
-  --line-ctl: #d5dce5;                     /* 按钮描边 */
-  --line-ctl-hover: #c3d6ee;
-  /* 卡片描边单独一档：--line-soft 压在 #e9edf3 页底上只有 1.02:1，
-     等于画了一条和背景同色的线，卡片边界全靠白底那点明暗差撑着。
-     这里给到对卡片 1.85:1（实测 #bcbfc3），边界才立得住；再重就成分格盒子。 */
-  --line-card: rgba(16, 24, 40, .28);
-  --line-card-hover: rgba(16, 24, 40, .38);
-  /* 次级卡片边：当卡片已经靠「面差」和页底分开、面积又大时用这一档。
-     首页三张白卡铺满一屏，28% 会像分格盒子；20% 足够压住边，又不抢内容。 */
-  --line-card-soft: rgba(16, 24, 40, .20);
-  --line-card-soft-hover: rgba(16, 24, 40, .30);
+  /* 线 */
+  --line: #3d4f73;
+  --line-soft: rgba(41, 58, 92, .10);
+  --line-faint: rgba(41, 58, 92, .065);
+  --line-field: rgba(41, 58, 92, .13);
+  --line-field-hover: rgba(41, 58, 92, .22);
+  --line-ctl: #d2dbf0;
+  --line-ctl-hover: #b6c6ec;
+  --line-card: rgba(37, 52, 84, .20);
+  --line-card-hover: rgba(37, 52, 84, .30);
+  --line-card-soft: rgba(37, 52, 84, .16);
+  --line-card-soft-hover: rgba(37, 52, 84, .26);
 
-  /* 语义色：本体 + 淡底 + 淡底上的字 */
-  --accent: #0071e3;
-  --accent-hover: #0064c8;
-  --accent-soft: #eef4fd;
-  --accent-soft-hover: #e0efff;
-  --accent-ink: #0b62c4;
-  --accent-line: #dce9fa;
+  /* 强调色：靛蓝云白 */
+  --accent: #3d5fe0;
+  --accent-hover: #2f4ec4;
+  --accent-soft: #eef2ff;
+  --accent-soft-hover: #e1e8ff;
+  --accent-ink: #2c4ac9;
+  --accent-line: #d5defa;
+
+  /* 语义色 */
   --danger: #ff3b30;
   --danger-hover: #d02a20;
   --danger-soft: #fdeeed;
@@ -77,49 +60,37 @@
   --warn-soft: #fdf6ea;
 
   /* 小方片 */
-  --chip-bg: #f0f3f8;
-  --chip-ink: #5b6472;
+  --chip-bg: #eef1f8;
+  --chip-ink: #58657f;
 
-  /* 代码 / 终端 / 日志面板：两套主题都保持深色，
-     暗色下只压深一点，否则它和卡片贴在一起分不出层次 */
+  /* 代码 / 终端 / 日志面板：两套模式都保持深色 */
   --bg-code: #12161d;
   --bg-code-ink: #d6dfeb;
 
-  /* 投影分三档：弹窗最重、主按钮带品牌色、页面级白卡只有 1px。
-     卡片这层只负责把白卡从页底上「提」起来一点点，不参与层级表达。 */
-  --shadow-card: 0 1px 2px rgba(16, 24, 40, .05);
-  /* 大块工作面板的抬升：一圈很浅的近影 + 一层向下拉开的长影。
-     只用 --shadow-card 的话，整块面板贴在页底上分不出前后。 */
-  --shadow-shell: 0 1px 2px rgba(16, 24, 40, .05), 0 18px 40px -24px rgba(16, 24, 40, .28);
-  --shadow-dialog: 0 40px 90px -44px rgba(16, 24, 40, .45);
-  --shadow-primary: 0 1px 2px rgba(0, 113, 227, .2);
-  --shadow-primary-hover: 0 3px 10px rgba(0, 113, 227, .26);
+  /* 投影 */
+  --shadow-card: 0 1px 2px rgba(28, 43, 76, .05), 0 10px 28px -26px rgba(28, 43, 76, .22);
+  --shadow-shell: 0 1px 2px rgba(28, 43, 76, .05), 0 20px 44px -28px rgba(28, 43, 76, .26);
+  --shadow-dialog: 0 40px 90px -44px rgba(20, 32, 56, .45);
+  --shadow-primary: 0 2px 5px rgba(61, 95, 224, .24);
+  --shadow-primary-hover: 0 5px 14px rgba(61, 95, 224, .30);
   --scrim: rgba(16, 24, 40, .38);
-  --focus-ring: rgba(0, 113, 227, .42);
+  --focus-ring: rgba(61, 95, 224, .42);
   --loading-mask: rgba(255, 255, 255, .68);
-  /* 滚动条：页底加深后原来的 #e6e9ef 比轨道还亮，几乎看不见，跟着压暗一档 */
-  --scroll-thumb: #cfd6e0;
-  --scroll-thumb-hover: #bcc5d1;
+  --scroll-thumb: #cdd6e8;
+  --scroll-thumb-hover: #b9c5dc;
 
-  /* 顶栏：两套主题都是深色，暗色下再压一档，和页面区分开 */
-  --topbar: linear-gradient(135deg, #191c23 0%, #171d2b 55%, #16233a 100%);
-  --topbar-line: rgba(255, 255, 255, .07);
+  /* 顶栏与品牌点 */
+  --topbar: linear-gradient(135deg, #141b2e 0%, #17223a 55%, #1b2b4c 100%);
+  --topbar-line: rgba(255, 255, 255, .08);
+  --brand-dot: #88a9ff;
+  --brand-frame: rgba(255, 255, 255, .55);
 
   /* 形状 */
   --radius-card: 14px;
   --radius-ctl: 8px;
   --radius-chip: 5px;
 
-  /* 字体
-     以前这一行写的是 -apple-system / 'SF Pro Display'，Windows 上两个都不存在，
-     实际落到 Segoe UI + 微软雅黑 两套拼着用——字面大小、笔画粗细、基线全对不上，
-     这就是界面看着「怪」的根源。现在西文走随包的 Inter，中文走随包的思源黑体，
-     中英混排是同一个人设计的，各平台只有一套观感。
-     最后两个兜底是「字体文件没加载出来」时的救命绳，正常不会命中。 */
-  /* 等宽：只给「机器文本」用（代码、路径、哈希、时间）。
-     末尾必须挂思源黑体：Consolas / Menlo 都没有中文字形，不挂的话中文会掉到
-     系统等宽中文（Windows 上是宋体），代码注释、带中文的路径就会变成
-     「宋体 + Consolas」两种笔形拼在一起——这正是「字体看着怪」的来源。 */
+  /* 字体 */
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas,
     'Noto Sans SC Variable', monospace;
   --sans: 'Inter Variable', 'Noto Sans SC Variable', -apple-system, BlinkMacSystemFont,
@@ -127,30 +98,133 @@
 
   /* 尺寸 */
   --ctl-h: 32px;
-
-  /* Element Plus 的组件（按钮/输入框/表格）自带一套 'Helvetica Neue + 雅黑'，
-     不一并接管的话会出现「页头是 Inter、表格里是雅黑」的割裂 */
   --el-font-family: var(--sans);
 }
 
-/* ==================== 夜墨（暗色）==================== */
+/* ---------- 松石暖白 · 浅色 ---------- */
+html[data-palette="sage"]:not([data-theme="dark"]) {
+  --bg-page: #f4f2ec;
+  --bg-card: #fffdf9;
+  --bg-sunken: #eef4f0;
+  --bg-stage: #f0f4f0;
+  --bg-raised: #fffdf9;
+  --bg-hover: rgba(56, 72, 62, .045);
+  --bg-active: rgba(56, 72, 62, .075);
+  --bg-inverse: #1f2a25;
+  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(255, 253, 247, .92), rgba(255, 253, 247, 0) 72%);
+
+  --ink: #1f2a25;
+  --ink-2: #46524c;
+  --muted: #748079;
+  --faint: #a0aaa4;
+  --ink-inverse: #fffdf9;
+
+  --line: #4c6158;
+  --line-soft: rgba(53, 72, 62, .10);
+  --line-faint: rgba(53, 72, 62, .06);
+  --line-field: rgba(53, 72, 62, .13);
+  --line-field-hover: rgba(53, 72, 62, .24);
+  --line-ctl: #bed2c7;
+  --line-ctl-hover: #94b7a6;
+  --line-card: rgba(56, 69, 61, .22);
+  --line-card-hover: rgba(56, 69, 61, .32);
+  --line-card-soft: rgba(56, 69, 61, .17);
+  --line-card-soft-hover: rgba(56, 69, 61, .27);
+
+  --accent: #0f7b68;
+  --accent-hover: #0b6757;
+  --accent-soft: #e8f3ef;
+  --accent-soft-hover: #dcebe5;
+  --accent-ink: #0c6a5b;
+  --accent-line: #c7dfd6;
+
+  --chip-bg: #eef1ec;
+  --chip-ink: #586a61;
+  --shadow-card: 0 1px 2px rgba(49, 54, 45, .04), 0 10px 28px -26px rgba(49, 54, 45, .20);
+  --shadow-shell: 0 1px 2px rgba(49, 54, 45, .04), 0 20px 44px -28px rgba(49, 54, 45, .22);
+  --shadow-dialog: 0 40px 90px -44px rgba(38, 44, 35, .42);
+  --shadow-primary: 0 2px 5px rgba(15, 123, 104, .22);
+  --shadow-primary-hover: 0 5px 14px rgba(15, 123, 104, .28);
+  --focus-ring: rgba(15, 123, 104, .38);
+  --scroll-thumb: #d3d9d2;
+  --scroll-thumb-hover: #bfc8c0;
+  --topbar: linear-gradient(135deg, #182520 0%, #1b2f27 55%, #203d32 100%);
+  --topbar-line: rgba(255, 255, 255, .08);
+  --brand-dot: #8dd6c3;
+  --brand-frame: rgba(255, 255, 255, .50);
+}
+
+/* ---------- 冰川海盐 · 浅色 ---------- */
+html[data-palette="glacier"]:not([data-theme="dark"]) {
+  --bg-page: #f1f6f7;
+  --bg-card: #ffffff;
+  --bg-sunken: #eaf4f5;
+  --bg-stage: #edf6f7;
+  --bg-raised: #ffffff;
+  --bg-hover: rgba(30, 70, 80, .045);
+  --bg-active: rgba(30, 70, 80, .075);
+  --bg-inverse: #172a31;
+  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(255, 255, 255, .93), rgba(255, 255, 255, 0) 72%);
+
+  --ink: #172a31;
+  --ink-2: #3e5660;
+  --muted: #6a8088;
+  --faint: #9aaeb5;
+  --ink-inverse: #ffffff;
+
+  --line: #39555f;
+  --line-soft: rgba(29, 64, 74, .10);
+  --line-faint: rgba(29, 64, 74, .06);
+  --line-field: rgba(29, 64, 74, .13);
+  --line-field-hover: rgba(29, 64, 74, .22);
+  --line-ctl: #bcd7db;
+  --line-ctl-hover: #8dbcc4;
+  --line-card: rgba(26, 64, 74, .20);
+  --line-card-hover: rgba(26, 64, 74, .30);
+  --line-card-soft: rgba(26, 64, 74, .16);
+  --line-card-soft-hover: rgba(26, 64, 74, .26);
+
+  --accent: #0b7f90;
+  --accent-hover: #076a79;
+  --accent-soft: #e8f5f7;
+  --accent-soft-hover: #d9eef1;
+  --accent-ink: #086b79;
+  --accent-line: #c8e3e7;
+
+  --chip-bg: #ecf2f4;
+  --chip-ink: #526970;
+  --shadow-card: 0 1px 2px rgba(20, 48, 57, .05), 0 10px 28px -26px rgba(20, 48, 57, .21);
+  --shadow-shell: 0 1px 2px rgba(20, 48, 57, .05), 0 20px 44px -28px rgba(20, 48, 57, .24);
+  --shadow-dialog: 0 40px 90px -44px rgba(14, 36, 44, .45);
+  --shadow-primary: 0 2px 5px rgba(11, 127, 144, .22);
+  --shadow-primary-hover: 0 5px 14px rgba(11, 127, 144, .28);
+  --focus-ring: rgba(11, 127, 144, .38);
+  --scroll-thumb: #c8d8dc;
+  --scroll-thumb-hover: #b4c8cd;
+  --topbar: linear-gradient(135deg, #10242c 0%, #12313b 55%, #16424b 100%);
+  --topbar-line: rgba(255, 255, 255, .08);
+  --brand-dot: #7fe0ea;
+  --brand-frame: rgba(255, 255, 255, .50);
+}
+
+/* ==================== 靛蓝云白 · 深色（默认深色兜底） ==================== */
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --bg-page: #12161d;
-  --bg-card: #191e27;
-  --bg-sunken: #20262f;
-  --bg-stage: #1c222b;
-  --bg-raised: #1e242d;
-  --bg-hover: rgba(255, 255, 255, .05);
-  --bg-active: rgba(255, 255, 255, .085);
-  --bg-inverse: #e6eaf2;
-  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(78, 128, 200, .16), rgba(0, 0, 0, 0) 72%);
+  --bg-page: #101521;
+  --bg-card: #171e2e;
+  --bg-sunken: #1e273a;
+  --bg-stage: #1b2435;
+  --bg-raised: #1c2537;
+  --bg-hover: rgba(255, 255, 255, .055);
+  --bg-active: rgba(255, 255, 255, .09);
+  --bg-inverse: #e8ecf7;
+  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(80, 112, 210, .16), rgba(0, 0, 0, 0) 72%);
 
-  --ink: #e6eaf2;
-  --ink-2: #c3cbd8;
-  --muted: #8b95a6;
-  --faint: #66707f;
+  --ink: #e8ecf7;
+  --ink-2: #c2cade;
+  --muted: #8c97b1;
+  --faint: #64708b;
   --ink-inverse: #0d1117;
 
   --line: rgba(255, 255, 255, .32);
@@ -158,21 +232,20 @@
   --line-faint: rgba(255, 255, 255, .055);
   --line-field: rgba(255, 255, 255, .11);
   --line-field-hover: rgba(255, 255, 255, .22);
-  --line-ctl: #2d3540;
-  --line-ctl-hover: #3d556f;
-  /* 深色卡片：8.5% 白线对卡片只有 1.28:1，和页底几乎连成一片；
-     27% 到 2.45:1（实测 #575b61），能看见边又不至于发亮。 */
-  --line-card: rgba(255, 255, 255, .27);
-  --line-card-hover: rgba(255, 255, 255, .36);
-  --line-card-soft: rgba(255, 255, 255, .18);
-  --line-card-soft-hover: rgba(255, 255, 255, .28);
+  --line-ctl: #33405b;
+  --line-ctl-hover: #4b5e88;
+  --line-card: rgba(255, 255, 255, .24);
+  --line-card-hover: rgba(255, 255, 255, .34);
+  --line-card-soft: rgba(255, 255, 255, .16);
+  --line-card-soft-hover: rgba(255, 255, 255, .26);
 
-  --accent: #0a84ff;
-  --accent-hover: #3d9bff;
-  --accent-soft: rgba(10, 132, 255, .15);
-  --accent-soft-hover: rgba(10, 132, 255, .24);
-  --accent-ink: #74b4ff;
-  --accent-line: rgba(10, 132, 255, .28);
+  --accent: #5574f4;
+  --accent-hover: #6b86ff;
+  --accent-soft: rgba(85, 116, 244, .17);
+  --accent-soft-hover: rgba(85, 116, 244, .26);
+  --accent-ink: #a0b4ff;
+  --accent-line: rgba(85, 116, 244, .32);
+
   --danger: #ff6b61;
   --danger-hover: #ff857c;
   --danger-soft: rgba(255, 90, 80, .15);
@@ -190,22 +263,122 @@
   --bg-code: #0b0f14;
   --bg-code-ink: #d6dfeb;
 
-  /* 暗色下卡片不加投影：页底本来就比卡片暗，再加一层黑只会糊成一团 */
   --shadow-card: none;
   --shadow-shell: 0 22px 46px -28px rgba(0, 0, 0, .85);
   --shadow-dialog: 0 40px 90px -44px rgba(0, 0, 0, .8);
   --shadow-primary: 0 1px 2px rgba(0, 0, 0, .35);
-  --shadow-primary-hover: 0 3px 10px rgba(10, 132, 255, .22);
+  --shadow-primary-hover: 0 3px 10px rgba(85, 116, 244, .24);
   --scrim: rgba(0, 0, 0, .62);
-  --focus-ring: rgba(10, 132, 255, .5);
-  --loading-mask: rgba(18, 22, 29, .7);
-  --scroll-thumb: #2f3742;
-  --scroll-thumb-hover: #3c4654;
+  --focus-ring: rgba(85, 116, 244, .50);
+  --loading-mask: rgba(16, 21, 33, .70);
+  --scroll-thumb: #303a50;
+  --scroll-thumb-hover: #3f4d6a;
 
-  --topbar: linear-gradient(135deg, #0b0e14 0%, #0c1119 55%, #0b1522 100%);
-  --topbar-line: rgba(255, 255, 255, .06);
+  --topbar: linear-gradient(135deg, #0b1020 0%, #0d1528 55%, #111d38 100%);
+  --topbar-line: rgba(255, 255, 255, .07);
+  --brand-dot: #9db6ff;
+  --brand-frame: rgba(255, 255, 255, .52);
 }
 
+/* ---------- 石墨琥珀 · 深色（暖调双生的深色版） ---------- */
+html[data-theme="dark"][data-palette="sage"] {
+  --bg-page: #17181b;
+  --bg-card: #212226;
+  --bg-sunken: #2a2b30;
+  --bg-stage: #24252a;
+  --bg-raised: #26272c;
+  --bg-hover: rgba(255, 248, 238, .05);
+  --bg-active: rgba(255, 248, 238, .085);
+  --bg-inverse: #ecebe6;
+  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(190, 120, 70, .10), rgba(0, 0, 0, 0) 72%);
+
+  --ink: #ecebe6;
+  --ink-2: #c8c5be;
+  --muted: #97938b;
+  --faint: #6b6862;
+  --ink-inverse: #101113;
+
+  --line: rgba(255, 248, 238, .30);
+  --line-soft: rgba(255, 248, 238, .085);
+  --line-faint: rgba(255, 248, 238, .055);
+  --line-field: rgba(255, 248, 238, .11);
+  --line-field-hover: rgba(255, 248, 238, .22);
+  --line-ctl: #3a3a3f;
+  --line-ctl-hover: #55545b;
+  --line-card: rgba(255, 248, 238, .22);
+  --line-card-hover: rgba(255, 248, 238, .32);
+  --line-card-soft: rgba(255, 248, 238, .15);
+  --line-card-soft-hover: rgba(255, 248, 238, .25);
+
+  --accent: #b97042;
+  --accent-hover: #c98252;
+  --accent-soft: rgba(185, 112, 66, .16);
+  --accent-soft-hover: rgba(185, 112, 66, .25);
+  --accent-ink: #e4a678;
+  --accent-line: rgba(185, 112, 66, .32);
+
+  --chip-bg: rgba(255, 248, 238, .07);
+  --chip-ink: #c5c0b7;
+  --shadow-primary-hover: 0 3px 10px rgba(185, 112, 66, .24);
+  --focus-ring: rgba(185, 112, 66, .44);
+  --loading-mask: rgba(23, 24, 27, .72);
+  --scroll-thumb: #414247;
+  --scroll-thumb-hover: #595a61;
+  --topbar: linear-gradient(135deg, #111214 0%, #1a1b1f 55%, #232327 100%);
+  --topbar-line: rgba(255, 248, 238, .07);
+  --brand-dot: #e0a06b;
+  --brand-frame: rgba(255, 248, 238, .50);
+}
+
+/* ---------- 冰川海盐 · 深色 ---------- */
+html[data-theme="dark"][data-palette="glacier"] {
+  --bg-page: #0e1a1e;
+  --bg-card: #14242a;
+  --bg-sunken: #1a2e35;
+  --bg-stage: #172a30;
+  --bg-raised: #182a30;
+  --bg-hover: rgba(255, 255, 255, .05);
+  --bg-active: rgba(255, 255, 255, .085);
+  --bg-inverse: #e3f0f2;
+  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(55, 150, 165, .15), rgba(0, 0, 0, 0) 72%);
+
+  --ink: #e3f0f2;
+  --ink-2: #b9d0d4;
+  --muted: #86a4aa;
+  --faint: #5c7b82;
+  --ink-inverse: #081215;
+
+  --line: rgba(255, 255, 255, .30);
+  --line-soft: rgba(255, 255, 255, .085);
+  --line-faint: rgba(255, 255, 255, .055);
+  --line-field: rgba(255, 255, 255, .11);
+  --line-field-hover: rgba(255, 255, 255, .22);
+  --line-ctl: #2c4851;
+  --line-ctl-hover: #3e6773;
+  --line-card: rgba(255, 255, 255, .23);
+  --line-card-hover: rgba(255, 255, 255, .33);
+  --line-card-soft: rgba(255, 255, 255, .16);
+  --line-card-soft-hover: rgba(255, 255, 255, .26);
+
+  --accent: #1e98aa;
+  --accent-hover: #2aafc2;
+  --accent-soft: rgba(30, 152, 170, .17);
+  --accent-soft-hover: rgba(30, 152, 170, .26);
+  --accent-ink: #7cdae4;
+  --accent-line: rgba(30, 152, 170, .32);
+
+  --chip-bg: rgba(255, 255, 255, .07);
+  --chip-ink: #b3cbd0;
+  --shadow-primary-hover: 0 3px 10px rgba(30, 152, 170, .24);
+  --focus-ring: rgba(30, 152, 170, .46);
+  --loading-mask: rgba(14, 26, 30, .70);
+  --scroll-thumb: #2b454d;
+  --scroll-thumb-hover: #3b5e68;
+  --topbar: linear-gradient(135deg, #09161a 0%, #0d242b 55%, #13343e 100%);
+  --topbar-line: rgba(255, 255, 255, .07);
+  --brand-dot: #69d5df;
+  --brand-frame: rgba(255, 255, 255, .50);
+}
 /* ==================== Element Plus 变量对齐 ====================
    Element 自己的 --el-* 里有几十个颜色（浮层、填充、描边、主色的九档浅色），
    不接管就会出现「组件是 Element 的灰、页面是我们的灰」这种拼贴感，

@@ -17,7 +17,8 @@ def _fake(**kwargs):
                     work_area=lambda hwnd: (0, 0, 1920, 1040),
                     scale=lambda hwnd=0: 1.0,
                     pid_of_window=lambda hwnd: 0,
-                    kill_tree=lambda pid: True)
+                    kill_tree=lambda pid: True,
+                    activate=lambda hwnd: True)
     defaults.update(kwargs)
     return mock.patch.multiple(debug_panel.winwindows, **defaults)
 
@@ -48,13 +49,16 @@ class OpenWindowTest(unittest.TestCase):
 
     def test_existing_window_is_reused(self):
         started = []
-        with _fake(find_by_title=lambda text, min_width=0, min_height=0: [42]), \
+        raised = []
+        with _fake(find_by_title=lambda text, min_width=0, min_height=0: [42],
+                   activate=lambda hwnd: raised.append(hwnd) or True), \
              mock.patch.object(debug_panel.subprocess, 'Popen',
                                lambda *a, **k: started.append(a)):
             data = debug_panel.open_window('r1', 'http://localhost:5173/x')
         self.assertTrue(data['found'])
         self.assertTrue(data['reused'])
         self.assertEqual([], started)
+        self.assertEqual([42], raised)
 
     def test_started_window_is_tracked_and_closable(self):
         proc = mock.Mock()
@@ -66,7 +70,9 @@ class OpenWindowTest(unittest.TestCase):
             seen['n'] += 1
             return [] if seen['n'] == 1 else [7]
 
-        with _fake(find_by_title=find, pid_of_window=lambda hwnd: 99), \
+        raised = []
+        with _fake(find_by_title=find, pid_of_window=lambda hwnd: 99,
+                   activate=lambda hwnd: raised.append(hwnd) or True), \
              mock.patch.object(debug_panel, '_wait_window', return_value=7), \
              mock.patch.object(debug_panel, '_browser', return_value=r'C:\edge.exe'), \
              mock.patch.object(debug_panel.subprocess, 'Popen', lambda *a, **k: proc), \
@@ -76,6 +82,7 @@ class OpenWindowTest(unittest.TestCase):
             self.assertIn('r1', debug_panel._RUNNING)
             self.assertTrue(debug_panel.close('r1')['found'])
         proc.terminate.assert_called_once()
+        self.assertEqual([7], raised)
 
     def test_window_that_never_shows_is_cleaned_up(self):
         proc = mock.Mock()

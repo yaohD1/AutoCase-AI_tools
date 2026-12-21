@@ -371,7 +371,8 @@ def debug_dock_window(run_id):
     body = request.get_json(silent=True) or {}
     try:
         return jsonify(debug_dock.dock(run_id, body.get('ratio'),
-                                     bool(body.get('collapsed')))), 200
+                                     bool(body.get('collapsed')),
+                                     bool(body.get('raise')))), 200
     except Exception as exc:  # noqa: BLE001
         logger.exception('调试拼接摆位失败')
         return jsonify({'supported': False, 'found': False, 'panel': False,

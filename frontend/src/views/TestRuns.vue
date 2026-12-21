@@ -19,49 +19,83 @@
           <template v-if="framework">按 {{ frameworkLabel }} 在工作区里直接执行，产物存到 AutoCase 自己的目录，不写项目的 test-results。</template>
           <template v-else>先选工作区，再挑用例。</template>
         </p>
-        <!-- 当前项目 + Chrome/驱动版本对照：版本不匹配时点执行会先弹窗引导下载。
-             检测失败（driver 为空）就整行不出现，不拿一块「检测失败」打扰执行。 -->
-        <div v-if="workspace && driver && (driver.chrome_version || driver.driver_version)" class="run-env-line">
-          <span class="run-env-proj" :title="workspace">
-            <span class="run-env-k">项目</span>
-            <b>{{ shortWorkspace(workspace) }}</b>
-          </span>
-          <span class="run-env-sep" aria-hidden="true"></span>
-          <span :class="['chip', driver.chrome_version ? 'is-ok' : 'is-warn']"
-                :title="driver.chrome_version || '未检测到本机 Chrome'">
-            Chrome {{ driver.chrome_version || '未检测到' }}
-          </span>
-          <span :class="['chip', driverChip.ok ? 'is-ok' : 'is-warn']"
-                :title="driver.reason || driver.driver_path || ''">
-            {{ driverChip.text }}
-          </span>
-          <div v-if="cachedDrivers.length" class="run-env-pick">
-            <el-select
-              v-model="driverChoice"
-              class="run-env-select"
-              size="small"
-              placeholder="自动匹配"
-              :title="'临时选择本次执行使用的共享缓存驱动，不保存；下次打开仍按自动匹配'"
-            >
-              <el-option label="自动匹配（推荐）" value="" />
-              <el-option
-                v-for="item in cachedDrivers"
-                :key="item.version"
-                :value="item.version"
-                :label="`${item.version}${item.matches_chrome ? ' · 匹配' : ' · 不匹配当前 Chrome'}`"
-              />
-            </el-select>
-          </div>
-          <button v-if="driverNeedsDownload" type="button" class="run-env-act run-env-act--primary"
-                  :disabled="driverDownloading"
-                  title="下载与本机 Chrome 同版本的 chromedriver 到共享缓存（不改项目 tools/）"
-                  @click="downloadDriver">
-            {{ driverDownloading ? '下载中…' : '下载匹配驱动' }}
-          </button>
-          <router-link :to="{ path: '/settings', query: { tab: 'drivers', ...(workspace ? { workspace } : {}) } }" class="run-env-act run-env-link">管理驱动</router-link>
-        </div>
       </div>
-      <div class="list-head-actions">
+      <div class="list-head-actions run-head-actions">
+        <!-- 环境从标题下方挪到右侧，默认只显示一行摘要；驱动选择、下载和管理收进 popover，
+             把纵向空间留给三栏工作区。 -->
+        <el-popover
+          v-if="workspace && driver && (driver.chrome_version || driver.driver_version)"
+          v-model:visible="envOpen"
+          trigger="click"
+          placement="bottom-end"
+          :width="390"
+          popper-class="run-env-popover"
+        >
+          <template #reference>
+            <button
+              type="button"
+              class="run-env-pill"
+              :class="{ 'is-warn': !driver.chrome_version || !driverChip.ok }"
+              :title="`${shortWorkspace(workspace)} · ${envSummary} · 点击查看驱动与环境`"
+            >
+              <span class="run-env-pill-k">环境</span>
+              <b class="run-env-pill-proj">{{ shortWorkspace(workspace) }}</b>
+              <span class="run-env-pill-sep" aria-hidden="true"></span>
+              <span class="run-env-pill-dot" aria-hidden="true"></span>
+              <span class="run-env-pill-main">{{ envSummary }}</span>
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m3.5 6 4.5 4.5L12.5 6" />
+              </svg>
+            </button>
+          </template>
+          <div class="run-env-panel">
+            <div class="run-env-panel-head">
+              <span>运行环境</span>
+              <span class="run-env-panel-note">自动检测</span>
+            </div>
+            <div class="run-env-panel-proj">
+              <span class="run-env-k">项目</span>
+              <b :title="workspace">{{ shortWorkspace(workspace) }}</b>
+            </div>
+            <div class="run-env-panel-status">
+              <span :class="['chip', driver.chrome_version ? 'is-ok' : 'is-warn']"
+                    :title="driver.chrome_version || '未检测到本机 Chrome'">
+                Chrome {{ driver.chrome_version || '未检测到' }}
+              </span>
+              <span :class="['chip', driverChip.ok ? 'is-ok' : 'is-warn']"
+                    :title="driver.reason || driver.driver_path || ''">
+                {{ driverChip.text }}
+              </span>
+            </div>
+            <div v-if="cachedDrivers.length" class="run-env-panel-pick">
+              <span class="run-env-k">本次驱动</span>
+              <el-select
+                v-model="driverChoice"
+                class="run-env-select"
+                size="small"
+                placeholder="自动匹配"
+                :title="'临时选择本次执行使用的共享缓存驱动，不保存；下次打开仍按自动匹配'"
+              >
+                <el-option label="自动匹配（推荐）" value="" />
+                <el-option
+                  v-for="item in cachedDrivers"
+                  :key="item.version"
+                  :value="item.version"
+                  :label="`${item.version}${item.matches_chrome ? ' · 匹配' : ' · 不匹配当前 Chrome'}`"
+                />
+              </el-select>
+            </div>
+            <div class="run-env-panel-actions">
+              <button v-if="driverNeedsDownload" type="button" class="run-env-act run-env-act--primary"
+                      :disabled="driverDownloading"
+                      title="下载与本机 Chrome 同版本的 chromedriver 到共享缓存（不改项目 tools/）"
+                      @click="downloadDriver">
+                {{ driverDownloading ? '下载中…' : '下载匹配驱动' }}
+              </button>
+              <router-link :to="{ path: '/settings', query: { tab: 'drivers', ...(workspace ? { workspace } : {}) } }" class="run-env-act run-env-link">管理驱动</router-link>
+            </div>
+          </div>
+        </el-popover>
         <el-button :icon="Refresh" :loading="loading" :disabled="!workspace" @click="reload">刷新用例</el-button>
       </div>
     </div>
@@ -149,6 +183,16 @@
             <div v-if="searching" class="run-tree-tip">搜索时不再按目录过滤，中间列显示全部命中。</div>
           </template>
         </div>
+        <button type="button" class="run-hist-entry" @click="historyOpen = true">
+          <svg class="run-hist-entry-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.5 12a8.5 8.5 0 1 0 2.4-5.9L3 9" />
+            <path d="M3 4v5h5M12 7.5V12l3 2" />
+          </svg>
+          <span class="run-hist-entry-label">运行记录</span>
+          <span class="run-hist-entry-count">{{ history.length }}</span>
+          <span class="run-hist-entry-hint">{{ historyEntryHint }}</span>
+          <span class="run-hist-entry-arrow" aria-hidden="true">›</span>
+        </button>
       </aside>
 
       <aside class="run-files">
@@ -241,56 +285,6 @@
         </div>
       </aside>
 
-      <!-- 运行记录：跨目录/用例两列铺在底部。以前只在报告栏放了个 180px 下拉，
-           还要求「≥2 条」才渲染，只有一条记录时等于没有入口。 -->
-      <div class="run-hist">
-        <div class="run-hist-head">
-          <button type="button" class="run-hist-toggle" @click="historyOpen = !historyOpen">
-            <span :class="['tree-caret', { 'is-open': historyOpen }]">›</span>
-            运行记录
-          </button>
-          <span class="run-hist-count">{{ history.length }}</span>
-          <span class="run-bar-spacer"></span>
-          <button
-            type="button"
-            :class="['run-hist-scope', { 'is-on': historyScope === 'workspace' }]"
-            @click="setHistoryScope('workspace')"
-          >本工作区</button>
-          <button
-            type="button"
-            :class="['run-hist-scope', { 'is-on': historyScope === 'all' }]"
-            @click="setHistoryScope('all')"
-          >全部</button>
-          <button type="button" class="run-hist-refresh" title="重新拉取运行记录" @click="loadHistory()">刷新</button>
-        </div>
-        <div v-show="historyOpen" class="run-hist-body">
-          <div v-if="!history.length" class="run-hist-empty">
-            还没有运行记录，跑完一次就会列在这里。
-          </div>
-          <button
-            v-for="item in history"
-            :key="item.id"
-            type="button"
-            :class="['run-hist-row', { 'is-active': item.id === run?.id }]"
-            :title="historyTitle(item)"
-            @click="openRun(item.id)"
-          >
-            <span :class="['run-dot', 'is-' + item.status]"></span>
-            <span class="run-hist-time">{{ historyTime(item) }}</span>
-            <span v-if="historyScope === 'all'" class="run-hist-ws">{{ shortWorkspace(item.workspace) }}</span>
-            <span class="run-hist-nums">
-              <span v-if="item.status === 'running'" class="is-zero">执行中</span>
-              <template v-else-if="item.passed || item.failed">
-                <span class="is-ok">✓ {{ item.passed }}</span>
-                <span v-if="item.failed" class="is-bad">✕ {{ item.failed }}</span>
-              </template>
-              <span v-else class="is-zero">—</span>
-            </span>
-            <span class="run-hist-cost">{{ item.duration_ms ? seconds(item.duration_ms) : '—' }}</span>
-          </button>
-        </div>
-      </div>
-
       <section class="run-report">
         <!-- 页签常驻：没有运行记录时也能从左侧文件行点 </> 看代码，
              所以它不能挂在 v-if="run" 里面。 -->
@@ -304,6 +298,7 @@
               @click="pickTab(tab.value)"
             >{{ tab.label }}</button>
           </div>
+          <span class="run-bar-sep" aria-hidden="true"></span>
           <template v-if="run">
             <span class="run-stamp">{{ formatTime(run.started_at) }}</span>
             <span :class="['chip', statusTone(run.status)]">{{ statusLabel(run.status) }}</span>
@@ -372,34 +367,36 @@
             AI 诊断没跑起来：{{ run.diagnoses.error || '未知原因' }}（不影响这次执行结果）
           </div>
 
-          <!-- 筛选条：状态 + 分组开关。用例上百条时，先筛掉通过的一批比往下翻更快 -->
-          <div v-if="run.results?.length" class="run-filters">
+          <!-- 状态、标签、分组方式收在同一行：少两层横条，把纵向空间留给结果 -->
+          <div v-if="run.results?.length || availableTags.length" class="run-toolbar">
+            <div v-if="run.results?.length" class="run-filters">
+              <button
+                v-for="tab in statusTabs"
+                :key="tab.value"
+                type="button"
+                :class="['run-filter', { 'is-active': statusFilter === tab.value }]"
+                @click="statusFilter = tab.value"
+              >{{ tab.label }}<span v-if="tab.count" class="run-filter-count">{{ tab.count }}</span></button>
+            </div>
+            <div v-if="availableTags.length" class="run-tagbar">
+              <span class="run-tagbar-label">标签</span>
+              <button
+                v-for="tag in availableTags"
+                :key="tag"
+                type="button"
+                :class="['run-tag', { 'is-active': tagFilter.has(tag) }]"
+                @click="toggleTag(tag)"
+              >{{ tag }}</button>
+              <button v-if="tagFilter.size" type="button" class="run-tag is-clear" @click="tagFilter.clear()">清除</button>
+            </div>
+            <span class="run-toolbar-spacer"></span>
             <button
-              v-for="tab in statusTabs"
-              :key="tab.value"
+              v-if="run.results?.length"
               type="button"
-              :class="['run-filter', { 'is-active': statusFilter === tab.value }]"
-              @click="statusFilter = tab.value"
-            >{{ tab.label }}<span v-if="tab.count" class="run-filter-count">{{ tab.count }}</span></button>
-            <span class="run-filter-spacer"></span>
-            <button
-              type="button"
-              :class="['run-filter', { 'is-active': groupByFile }]"
+              :class="['run-filter', 'run-group-toggle', { 'is-active': groupByFile }]"
               :title="groupByFile ? '当前按文件分组，点一下平铺' : '当前平铺，点一下按文件分组'"
               @click="toggleGroupMode"
             >按文件分组</button>
-          </div>
-
-          <div v-if="availableTags.length" class="run-tagbar">
-            <span class="run-tagbar-label">标签</span>
-            <button
-              v-for="tag in availableTags"
-              :key="tag"
-              type="button"
-              :class="['run-tag', { 'is-active': tagFilter.has(tag) }]"
-              @click="toggleTag(tag)"
-            >{{ tag }}</button>
-            <button v-if="tagFilter.size" type="button" class="run-tag is-clear" @click="tagFilter.clear()">清除</button>
           </div>
 
           <div class="run-results">
@@ -666,31 +663,88 @@
         <!-- 代码页：和工作区里那个脚本一一对应，切回报告不影响这里已选的文件 -->
         <CodeView v-else :workspace="workspace" :file="codeFile" />
       </section>
-    </div>
 
-    <div class="run-foot">
-      <span class="run-picked">
-        已选 <b>{{ selected.size }}</b> 条<template v-if="selected.size"> · 跨 {{ selectedDirs }} 个目录</template>
-      </span>
-      <button v-if="selected.size" type="button" class="list-act" @click="clearSelected">清空</button>
-      <span class="run-foot-spacer"></span>
-      <el-button
-        v-if="selected.size === 1"
-        size="small"
-        :loading="debugging"
-        :disabled="activeRun || framework !== 'robot-selenium'"
-        :title="framework !== 'robot-selenium'
-          ? '调试执行目前只支持 Robot 用例'
-          : '一条一条跑，能暂停、单步，失败时浏览器留在现场'"
-        @click="debugExecute"
-      >调试执行</el-button>
-      <el-button
-        type="primary"
-        size="small"
-        :loading="starting"
-        :disabled="!selected.size || activeRun"
-        @click="execute"
-      >执行所选用例</el-button>
+      <!-- 运行记录抽屉：从目录栏底部入口打开，不再横跨前两栏占一整条高度。 -->
+      <div v-if="historyOpen" class="run-hist-mask" @click="historyOpen = false"></div>
+      <aside v-if="historyOpen" class="run-hist-drawer" aria-label="运行记录">
+        <div class="run-hist-drawer-head">
+          <div class="run-hist-drawer-title">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 12a8.5 8.5 0 1 0 2.4-5.9L3 9" />
+              <path d="M3 4v5h5M12 7.5V12l3 2" />
+            </svg>
+            <span>运行记录</span>
+            <span class="run-hist-drawer-count">{{ history.length }}</span>
+          </div>
+          <button type="button" class="run-hist-close" title="关闭运行记录" aria-label="关闭运行记录" @click="historyOpen = false">×</button>
+        </div>
+        <div class="run-hist-drawer-tools">
+          <div class="run-hist-scopes">
+            <button
+              type="button"
+              :class="['run-hist-scope', { 'is-on': historyScope === 'workspace' }]"
+              @click="setHistoryScope('workspace')"
+            >本工作区</button>
+            <button
+              type="button"
+              :class="['run-hist-scope', { 'is-on': historyScope === 'all' }]"
+              @click="setHistoryScope('all')"
+            >全部</button>
+          </div>
+          <button type="button" class="run-hist-refresh" title="重新拉取运行记录" @click="loadHistory()">刷新</button>
+        </div>
+        <div class="run-hist-body">
+          <div v-if="!history.length" class="run-hist-empty">
+            还没有运行记录，跑完一次就会列在这里。
+          </div>
+          <button
+            v-for="item in history"
+            :key="item.id"
+            type="button"
+            :class="['run-hist-row', { 'is-active': item.id === run?.id }]"
+            :title="historyTitle(item)"
+            @click="openRun(item.id)"
+          >
+            <span :class="['run-dot', 'is-' + item.status]"></span>
+            <span class="run-hist-time">{{ historyTime(item) }}</span>
+            <span v-if="historyScope === 'all'" class="run-hist-ws">{{ shortWorkspace(item.workspace) }}</span>
+            <span class="run-hist-nums">
+              <span v-if="item.status === 'running'" class="is-zero">执行中</span>
+              <template v-else-if="item.passed || item.failed">
+                <span class="is-ok">✓ {{ item.passed }}</span>
+                <span v-if="item.failed" class="is-bad">✕ {{ item.failed }}</span>
+              </template>
+              <span v-else class="is-zero">—</span>
+            </span>
+            <span class="run-hist-cost">{{ item.duration_ms ? seconds(item.duration_ms) : '—' }}</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="run-foot">
+        <span class="run-picked">
+          已选 <b>{{ selected.size }}</b> 条<template v-if="selected.size"> · 跨 {{ selectedDirs }} 个目录</template>
+        </span>
+        <button v-if="selected.size" type="button" class="list-act" @click="clearSelected">清空</button>
+        <span class="run-foot-spacer"></span>
+        <el-button
+          v-if="selected.size === 1"
+          size="small"
+          :loading="debugging"
+          :disabled="activeRun || framework !== 'robot-selenium'"
+          :title="framework !== 'robot-selenium'
+            ? '调试执行目前只支持 Robot 用例'
+            : '一条一条跑，能暂停、单步、失败时浏览器留在现场'"
+          @click="debugExecute"
+        >调试执行</el-button>
+        <el-button
+          type="primary"
+          size="small"
+          :loading="starting"
+          :disabled="!selected.size || activeRun"
+          @click="execute"
+        >执行所选用例</el-button>
+      </div>
     </div>
   </div>
 </template>
@@ -732,6 +786,8 @@ const driverDownloading = ref(false)
 const cachedDrivers = ref([])
 // 临时选择的缓存驱动版本：空串 = 自动匹配。只在本次页面内存里，不落盘、不跨次保留。
 const driverChoice = ref('')
+// 标题右侧的环境摘要弹层；驱动版本选择、下载和管理都在里面。
+const envOpen = ref(false)
 
 const selected = reactive(new Set())
 const expandedFiles = reactive(new Set())
@@ -750,9 +806,8 @@ const activeFolder = ref('')
 const expandedDirs = reactive(new Set())
 const run = ref(null)
 const history = ref([])
-// 运行记录面板：默认收起。从任务书生成后跳进来，第一件事是勾用例、点执行，
-// 20 条历史铺在左下只会把报告区挤窄；标题行（含条数、范围、刷新）始终在，
-// 想看历史点一下「运行记录」就展开。默认范围仍只看当前工作区。
+// 运行记录抽屉：默认收起，目录栏底部常驻入口和最近一次摘要；
+// 点开后在主卡片内以抽屉查看，默认范围仍只看当前工作区。
 const historyOpen = ref(false)
 const historyScope = ref('workspace')
 // 生成完脚本跳过来时的定位状态：file 是相对工作区的路径，cases 是勾上的条数。
@@ -795,6 +850,8 @@ watch(workspace, () => {
   driver.value = null
   cachedDrivers.value = []
   driverChoice.value = ''
+  envOpen.value = false
+  historyOpen.value = false
   if (workspace.value) loadDriver()
 })
 
@@ -833,6 +890,13 @@ const driverNeedsDownload = computed(() => {
   if (!info || !info.chrome_version) return false
   if (driverChoice.value) return false
   return !info.match && info.source !== 'cache'
+})
+
+const envSummary = computed(() => {
+  const info = driver.value || {}
+  const chrome = info.chrome_version ? `Chrome ${String(info.chrome_version).split('.')[0]}` : 'Chrome 未检测'
+  const drv = driverChip.value.ok ? '驱动已匹配' : driverNeedsDownload.value ? '驱动需下载' : '驱动需处理'
+  return `${chrome} · ${drv}`
 })
 
 async function loadDriver() {
@@ -1121,6 +1185,7 @@ const selectedDirs = computed(() => {
 })
 
 onMounted(async () => {
+  window.addEventListener('keydown', onGlobalKeydown)
   workspace.value = pickWorkspace()
   if (!workspace.value) return
   await loadCases()
@@ -1130,9 +1195,14 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
   clearTimeout(pollTimer)
   clearTimeout(diagTimer)
 })
+
+function onGlobalKeydown(event) {
+  if (event.key === 'Escape' && historyOpen.value) historyOpen.value = false
+}
 
 function pickWorkspace() {
   const fromQuery = typeof route.query.workspace === 'string' ? route.query.workspace.trim() : ''
@@ -1296,6 +1366,14 @@ function shortWorkspace(path) {
   const text = String(path || '')
   return text.split(/[\\/]/).filter(Boolean).pop() || text || '—'
 }
+
+const historyEntryHint = computed(() => {
+  const item = history.value[0]
+  if (!item) return '暂无记录'
+  if (item.status === 'running') return '执行中'
+  const cost = item.duration_ms ? seconds(item.duration_ms) : ''
+  return cost ? `上次 ${cost}` : `上次 ${statusLabel(item.status)}`
+})
 
 function historyTitle(item) {
   const bits = [formatTime(item.started_at), statusLabel(item.status),
@@ -1748,6 +1826,7 @@ async function loadHistory() {
 
 async function openRun(id) {
   if (!id) return
+  historyOpen.value = false
   // 点运行记录是「我要看这一轮的结论」，不管当前停在哪个页签都切过去；
   // 点的是已经选中的那一条也一样（可能刚在代码页翻完脚本）。
   reportTab.value = 'report'
@@ -2041,7 +2120,7 @@ function errorText(error) {
   flex: 1;
   min-height: 0;
   display: grid;
-  /* 两行：上面是目录/用例，下面是跨两列的运行记录；报告区占满右侧整高 */
+  /* 两行：上面三栏工作区，下面是卡片内操作条（具体布局在文件末尾的方案 A 规则中重整） */
   grid-template-columns: 186px 256px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) auto;
   background: var(--bg-card);
@@ -3048,4 +3127,436 @@ function errorText(error) {
   .run-shell { grid-template-columns: 164px 226px minmax(0, 1fr); }
   .run-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+/* ==================== 执行测试 · 方案 A 排版重整 ====================
+   保留三栏工作流，只重新分配空间：
+   · 页头环境收成右侧摘要 + popover，不再多占一整行
+   · 目录 216 / 文件 312 / 报告自适应；行高和留白同步放大
+   · 运行记录从左栏底部入口打开抽屉
+   · 指标五卡合一、筛选与标签合并一行、底部操作条并入主卡片 */
+.run-page {
+  height: calc(100dvh - 112px);
+  /* 不设 min-height：窗口很矮（或高倍缩放）时宁可工作区变矮、内部滚动，
+     也必须让卡片内的执行按钮始终留在视口里。 */
+  min-height: 0;
+}
+.run-page .list-head {
+  align-items: center;
+  gap: 20px;
+  padding-bottom: 14px;
+}
+.run-head-actions { gap: 8px; }
+
+/* ---------- 页头环境摘要 ---------- */
+.run-env-pill {
+  max-width: 360px;
+  height: 36px;
+  padding: 0 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--bg-card);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .05);
+  transition: border-color .14s ease, background .14s ease;
+}
+.run-env-pill:hover { border-color: var(--line-field-hover); background: var(--bg-raised); }
+.run-env-pill:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.run-env-pill-k { color: var(--faint); }
+.run-env-pill-proj {
+  max-width: 92px;
+  color: var(--ink-2);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.run-env-pill-sep { width: 1px; height: 14px; background: var(--line-soft); }
+.run-env-pill-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-soft);
+}
+.run-env-pill.is-warn .run-env-pill-dot { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+.run-env-pill-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.run-env-pill svg { color: var(--faint); }
+
+.run-env-panel { display: flex; flex-direction: column; gap: 10px; padding: 14px; color: var(--ink-2); }
+.run-env-panel-head { display: flex; align-items: center; justify-content: space-between; color: var(--ink); font-size: 12px; font-weight: 600; }
+.run-env-panel-note { color: var(--faint); font-size: 10.5px; font-weight: 400; }
+.run-env-panel-proj { display: flex; align-items: baseline; gap: 7px; min-width: 0; font-size: 12px; }
+.run-env-panel-proj b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 600; }
+.run-env-panel-status { display: flex; flex-wrap: wrap; gap: 6px; }
+.run-env-panel-pick { display: flex; flex-direction: column; gap: 5px; }
+.run-env-panel-pick .run-env-select { width: 100%; }
+.run-env-panel-pick :deep(.el-select__wrapper) { min-height: 30px; font-size: 12px; }
+.run-env-panel-actions { display: flex; align-items: center; gap: 12px; padding-top: 2px; }
+:global(.run-env-popover.el-popper) {
+  padding: 0 !important;
+  border: 1px solid var(--line-card-soft) !important;
+  border-radius: 12px !important;
+  background: var(--bg-raised) !important;
+  box-shadow: var(--shadow-dialog) !important;
+  overflow: hidden;
+}
+:global(.run-env-popover .el-popper__arrow::before) {
+  border-color: var(--line-card-soft) !important;
+  background: var(--bg-raised) !important;
+}
+
+/* ---------- 三栏 + 卡片内操作条 ---------- */
+.run-shell {
+  position: relative;
+  display: grid;
+  grid-template-columns: 216px 312px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.run-dirs { grid-column: 1; grid-row: 1; }
+.run-files { grid-column: 2; grid-row: 1; }
+.run-report { grid-column: 3; grid-row: 1; padding: 0 18px 16px; }
+.run-foot {
+  grid-column: 1 / 4;
+  grid-row: 2;
+  height: 52px;
+  margin: 0;
+  padding: 0 16px;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: var(--bg-card);
+  box-shadow: none;
+}
+.run-foot .run-picked { font-size: 11.5px; }
+.run-foot .run-picked b { color: var(--accent-ink); font-size: 15px; }
+.run-foot :deep(.el-button) { height: 34px; padding: 0 13px; border-radius: 9px; font-size: 12px; }
+
+/* ---------- 目录列 ---------- */
+.run-col-head { height: 40px; padding: 0 12px; }
+.run-dirs-body { padding: 8px 8px 4px; }
+.dir-row { min-height: 33px; margin-bottom: 2px; padding: 0 7px; gap: 6px; border-radius: 8px; }
+.dir-row.is-root { padding: 0 8px; }
+.dir-row.is-active,
+.dir-row.is-root.is-active { box-shadow: inset 2px 0 0 var(--accent); }
+.dir-row.is-active .dir-name { color: var(--ink); }
+.dir-gen { height: 18px; padding: 0 5px; font-size: 9.5px; }
+.run-hist-entry {
+  flex: none;
+  height: 40px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease;
+}
+.run-hist-entry:hover { background: var(--bg-hover); color: var(--ink-2); }
+.run-hist-entry:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.run-hist-entry-icon { flex: none; color: var(--faint); }
+.run-hist-entry-label { flex: none; color: var(--ink-2); font-weight: 550; white-space: nowrap; }
+.run-hist-entry-count { flex: none;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 5px;
+  display: inline-grid;
+  place-items: center;
+  background: var(--chip-bg);
+  color: var(--chip-ink);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.run-hist-entry-hint {
+  flex: 1;
+  margin-left: auto;
+  min-width: 0;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--faint);
+  font-size: 10.5px;
+}
+.run-hist-entry-arrow { flex: none; color: var(--faint); font-size: 14px; line-height: 1; }
+
+/* ---------- 文件列 ---------- */
+.run-files-head { padding: 12px 12px 8px; border-bottom: 0; }
+.run-files-head :deep(.el-input__wrapper) { min-height: 34px; border-radius: 9px; }
+.run-files .run-col-head { height: 34px; padding: 0 12px 7px; border-bottom: 1px solid var(--line-faint); }
+.run-files-body { padding: 2px 6px 8px; }
+.file-row {
+  min-height: 38px;
+  padding: 2px 8px;
+  gap: 7px;
+  border-bottom: 1px solid var(--line-faint);
+  border-radius: 0;
+}
+.file-group:last-child > .file-row { border-bottom: 0; }
+.file-row:hover,
+.file-row.is-open,
+.file-group.is-focus .file-row { border-radius: 8px; }
+.file-name { font-size: 11.5px; }
+.case-list { padding: 3px 4px 6px 24px; }
+.case-row { padding: 6px 6px; gap: 7px; border-radius: 8px; }
+
+/* ---------- 运行记录抽屉 ---------- */
+.run-hist-mask {
+  position: absolute;
+  inset: 0 0 52px 0;
+  z-index: 7;
+  background: var(--scrim);
+  backdrop-filter: blur(1px);
+}
+.run-hist-drawer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 52px;
+  z-index: 8;
+  width: min(420px, calc(100% - 48px));
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-raised);
+  border-right: 1px solid var(--line-card-soft);
+  box-shadow: var(--shadow-dialog);
+}
+.run-hist-drawer-head {
+  flex: none;
+  height: 52px;
+  padding: 0 12px 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line-soft);
+}
+.run-hist-drawer-title { display: flex; align-items: center; gap: 7px; color: var(--ink); font-size: 13px; font-weight: 600; }
+.run-hist-drawer-title svg { color: var(--faint); }
+.run-hist-drawer-count {
+  min-width: 20px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  display: inline-grid;
+  place-items: center;
+  background: var(--chip-bg);
+  color: var(--chip-ink);
+  font-size: 10px;
+  font-weight: 500;
+}
+.run-hist-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.run-hist-close:hover { background: var(--bg-hover); color: var(--ink); }
+.run-hist-drawer-tools { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px 12px 6px; }
+.run-hist-scopes { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--bg-sunken); }
+.run-hist-drawer-tools .run-hist-scope { height: 24px; padding: 0 9px; border-radius: 6px; }
+.run-hist-drawer-tools .run-hist-scope.is-on { border-color: transparent; background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); color: var(--accent-ink); }
+.run-hist-drawer-tools .run-hist-refresh { margin-left: auto; padding: 4px 7px; border-radius: 6px; color: var(--muted); }
+.run-hist-drawer-tools .run-hist-refresh:hover { background: var(--bg-hover); color: var(--accent-ink); text-decoration: none; }
+.run-hist-drawer .run-hist-body { flex: 1; min-height: 0; max-height: none; padding: 4px 8px 10px; }
+.run-hist-drawer .run-hist-row { padding: 8px 8px; gap: 8px; border-radius: 8px; }
+.run-hist-drawer .run-hist-time { font-size: 12px; }
+.run-hist-drawer .run-hist-cost { width: 52px; font-size: 11.5px; }
+.run-hist-drawer .run-hist-empty { padding: 20px 10px; font-size: 12px; }
+
+/* ---------- 报告区 ---------- */
+.run-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  height: 52px;
+  margin: 0 -18px 10px;
+  padding: 0 18px;
+  gap: 12px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--bg-stage);
+}
+.run-tabs { height: 100%; gap: 18px; padding: 0; border-radius: 0; background: none; }
+.run-tab {
+  position: relative;
+  height: 100%;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 0;
+  background: none;
+  font-size: 12px;
+}
+.run-tab.is-on { background: none; box-shadow: none; color: var(--ink); font-weight: 600; }
+.run-tab.is-on::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+}
+.run-bar-sep { flex: none; width: 1px; height: 18px; background: var(--line-soft); }
+.run-stamp { font-size: 11.5px; }
+.run-cost { font-size: 11px; }
+.run-bar :deep(.el-button) { height: 30px; border-radius: 8px; font-size: 11.5px; }
+.run-progress { margin: 0 0 10px; }
+.run-env { margin: 0 0 8px; padding: 5px 10px; font-size: 11px; line-height: 1.5; color: var(--muted); }
+.run-env-note { margin: -3px 0 8px; }
+
+.run-metrics {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0;
+  min-height: 48px;
+  margin: 0 0 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--bg-card);
+  overflow: hidden;
+}
+.run-metric {
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 12px;
+  border-radius: 0;
+  background: transparent;
+}
+.run-metric + .run-metric { border-left: 1px solid var(--line-faint); }
+.run-metric-label { font-size: 11px; }
+.run-metric-value { font-size: 16px; line-height: 1; font-weight: 650; }
+
+.run-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  row-gap: 6px;
+  margin: 0 0 10px;
+}
+.run-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 2px;
+  margin: 0;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-card) 58%, transparent);
+  flex: none;
+}
+.run-filter {
+  height: 24px;
+  padding: 0 9px;
+  gap: 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.run-filter:hover { border-color: transparent; background: var(--bg-hover); color: var(--ink-2); }
+.run-filter.is-active {
+  border: 0;
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+  color: var(--accent-ink);
+}
+.run-filter-count { font-size: 10px; }
+.run-filter.is-active .run-filter-count { color: var(--accent-ink); opacity: .78; }
+.run-tagbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 5px;
+  height: 30px;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+}
+.run-tagbar-label { margin-left: 4px; font-size: 10.5px; }
+.run-tag { height: 23px; padding: 0 7px; font-size: 10.5px; }
+.run-toolbar-spacer { flex: 1; min-width: 4px; }
+.run-group-toggle {
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-card) 55%, transparent);
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.run-group-toggle:hover { border-color: var(--accent-line); background: var(--bg-hover); color: var(--accent-ink); }
+.run-group-toggle.is-active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  box-shadow: none;
+  color: var(--accent-ink);
+}
+.run-group-head { min-height: 24px; margin-top: 0; padding: 3px 2px; }
+
+.run-results { gap: 8px; }
+.run-case { padding: 10px 13px 10px; border-radius: 12px; }
+.run-case.is-failed,
+.run-case.is-timedOut,
+.run-case.is-interrupted,
+.run-case.is-error {
+  background: linear-gradient(90deg, var(--danger-soft), var(--bg-card) 42%);
+  border-color: var(--danger-line);
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+.run-case-head { min-height: 20px; }
+.run-case-title { font-size: 12.5px; font-weight: 600; }
+.run-case-file { margin: 3px 0 0 15px; font-size: 10.5px; }
+.run-case-preview { margin: 4px 0 0 15px; font-size: 11px; }
+.run-case-body { margin: 9px 0 0 15px; }
+.run-case-error {
+  padding: 9px 11px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--bg-sunken);
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+@media (max-height: 720px) {
+  .run-page .list-head { padding-bottom: 8px; }
+}
+
+@media (max-width: 1320px) {
+  .run-shell { grid-template-columns: 200px 288px minmax(0, 1fr); }
+  .run-env-pill-proj { max-width: 72px; }
+}
+@media (max-width: 1120px) {
+  .run-shell { grid-template-columns: 184px 264px minmax(0, 1fr); }
+  .run-env-pill-k,
+  .run-env-pill-proj,
+  .run-env-pill-sep { display: none; }
+  .run-env-pill { max-width: 220px; }
+  .run-tagbar { flex-wrap: wrap; height: auto; }
+}
+
 </style>

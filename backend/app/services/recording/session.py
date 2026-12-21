@@ -638,7 +638,7 @@ class RecordingSession(object):
                  panel_ratio=0.45, hud_panel=False, embed_url=None,
                  ask_daemon=None, ask_model=None, ask_config=None, workspace=None,
                  framework=None, panel_float=False, panel_width=520,
-                 restore_steps=None, draft_id=None, theme=None, restore_teardown=None,
+                 restore_steps=None, draft_id=None, theme=None, palette=None, restore_teardown=None,
                  restore_actions=None, restore_groups=None, draft_title=None):
         self.id = uuid.uuid4().hex
         self.base_url = base_url
@@ -649,6 +649,8 @@ class RecordingSession(object):
         # localStorage 里没有主窗口那份 ac-theme。主题只能随地址带过去，
         # 否则这些窗口会退回系统偏好（Playwright 默认还是浅色），一片白。
         self._theme = theme if theme in ('dark', 'light') else None
+        # 配色同样只认三种合法值，非法值忽略，让前端按默认靛蓝处理。
+        self._palette = palette if palette in ('indigo', 'sage', 'glacier') else None
         # 工作区在录制开始时可能还没填（用户可以边录边配）。为空时动作库只在内存里，
         # 封装的调用照常工作，只是关掉窗口就没了——界面上会明说。
         self.workspace = str(workspace) if workspace else None
@@ -814,7 +816,7 @@ class RecordingSession(object):
                   panel_ratio=0.45, hud_panel=False, embed_url=None,
                   ask_daemon=None, ask_model=None, ask_config=None, workspace=None,
                   framework=None, panel_float=False, panel_width=520,
-                  restore_steps=None, draft_id=None, theme=None, restore_teardown=None,
+                  restore_steps=None, draft_id=None, theme=None, palette=None, restore_teardown=None,
                   restore_actions=None, restore_groups=None, draft_title=None):
         with cls._current_lock:
             current = cls._current
@@ -828,7 +830,7 @@ class RecordingSession(object):
                       ask_daemon=ask_daemon, ask_model=ask_model, ask_config=ask_config,
                       workspace=workspace, framework=framework,
                       panel_float=panel_float, panel_width=panel_width,
-                      restore_steps=restore_steps, draft_id=draft_id, theme=theme,
+                      restore_steps=restore_steps, draft_id=draft_id, theme=theme, palette=palette,
                       restore_teardown=restore_teardown,
                       # 这两个漏传过一次：步骤恢复了，但步骤上只有组 id、名字在 groups 里，
                       # 结果续录进来每一段都叫「分组」；只收拢的动作也变成「动作已删除」。
@@ -4380,6 +4382,9 @@ class RecordingSession(object):
         theme = getattr(self, '_theme', None)
         if theme:
             params['theme'] = theme
+        palette = getattr(self, '_palette', None)
+        if palette in ('indigo', 'sage', 'glacier'):
+            params['palette'] = palette
         query = urlencode(params)
         return '%s://%s/recording/replay?%s' % (parts.scheme, parts.netloc, query)
 

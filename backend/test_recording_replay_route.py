@@ -143,13 +143,15 @@ class ReplayWindowRouteTest(unittest.TestCase):
 class ReplayUrlTest(unittest.TestCase):
     """回放页地址必须和录制页同源，且带上 window=1 让页面知道自己是受管窗口。"""
 
-    def _session(self, panel_url='', embed_url=None, theme=None):
+    def _session(self, panel_url='', embed_url=None, theme=None, palette=None):
         session = RecordingSession.__new__(RecordingSession)
         session._panel_url = panel_url
         session._embed_url = embed_url
         session.framework = 'robot-selenium'
         if theme:
             session._theme = theme
+        if palette:
+            session._palette = palette
         return session
 
     def test_uses_panel_origin_and_drops_its_query(self):
@@ -177,6 +179,15 @@ class ReplayUrlTest(unittest.TestCase):
         session = self._session(panel_url='http://localhost:5173/recording?panel=1')
         self.assertNotIn('theme=', session._replay_url('playwright-ts'))
 
+    def test_carries_palette_of_recording_window(self):
+        """回放窗口也要沿用主窗口的配色，不能掉回默认靛蓝。"""
+        session = self._session(panel_url='http://localhost:5173/recording?panel=1', palette='sage')
+        self.assertIn('palette=sage', session._replay_url('playwright-ts'))
+
+    def test_omits_palette_when_unknown(self):
+        session = self._session(panel_url='http://localhost:5173/recording?panel=1', palette='purple')
+        self.assertNotIn('palette=', session._replay_url('playwright-ts'))
+
 
 class RecordingUrlThemeTest(unittest.TestCase):
     """面板 / 嵌入外壳都由后端另起浏览器，主题只能写在地址里。"""
@@ -185,11 +196,14 @@ class RecordingUrlThemeTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = create_app()
 
-    def _url(self, builder, theme):
+    def _url(self, builder, theme, palette=None):
         from app.routes.recording import _embed_url, _panel_url
         with self.app.app_context():
             func = _panel_url if builder == 'panel' else _embed_url
-            return func({'theme': theme}, 'http://x/login')
+            body = {'theme': theme}
+            if palette is not None:
+                body['palette'] = palette
+            return func(body, 'http://x/login')
 
     def test_panel_carries_theme(self):
         self.assertIn('theme=dark', self._url('panel', 'dark'))
@@ -199,6 +213,12 @@ class RecordingUrlThemeTest(unittest.TestCase):
 
     def test_invalid_theme_is_dropped(self):
         self.assertNotIn('theme=', self._url('panel', 'purple'))
+
+    def test_panel_carries_palette(self):
+        self.assertIn('palette=glacier', self._url('panel', 'dark', 'glacier'))
+
+    def test_invalid_palette_is_dropped(self):
+        self.assertNotIn('palette=', self._url('panel', 'dark', 'purple'))
 
 
 if __name__ == '__main__':

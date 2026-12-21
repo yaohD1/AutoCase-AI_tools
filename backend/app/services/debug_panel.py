@@ -151,6 +151,9 @@ def open_window(run_id, url, width=560, height=900):
 
     existing = winwindows.find_by_title(title_of(run_id), min_width=200, min_height=120)
     if existing:
+        # 复用也要显式提到前台：后台进程新起的窗口在 Windows 上很容易落在
+        # 用户主窗口后面，接口返回 found=True 但人眼看不到。
+        winwindows.activate(existing[0])
         return {'supported': True, 'found': True, 'reused': True}
 
     _reap(run_id)
@@ -183,6 +186,9 @@ def open_window(run_id, url, width=560, height=900):
         # _reap 里已经 terminate + 清临时目录，不用再走一遍 close。
         _reap(run_id)
         return {'supported': True, 'found': False, 'reason': '调试栏窗口没有出现'}
+    # --app 窗口是后端子进程创建的，Windows 的前台锁经常让它直接躺在用户
+    # 主窗口后面。开完立刻激活，保证「自动打开」是真的看得见。
+    winwindows.activate(hwnd)
     return {'supported': True, 'found': True}
 
 

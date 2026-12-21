@@ -14,8 +14,91 @@
             <span class="brand-sub">Test Case Generator</span>
           </div>
           <div class="head-actions">
-            <!-- 深色时显示太阳（点它回到浅色），浅色时显示月亮。
-                 图标比文字省位，也比「浅/深」两个字更少歧义。 -->
+            <!-- 主题面板：外观（浅 / 深 / 自动）和配色分开选。
+                 点配色立即生效，不关闭面板，方便来回对比。 -->
+            <el-popover
+              placement="bottom-end"
+              :width="388"
+              trigger="click"
+              popper-class="theme-popover"
+              :show-arrow="false"
+              :offset="12"
+            >
+              <template #reference>
+                <el-button text class="head-btn" title="主题配色" aria-label="主题配色">
+                  <el-icon :size="17"><Brush /></el-icon>
+                </el-button>
+              </template>
+              <div class="theme-panel" role="dialog" aria-label="主题配色">
+                <div class="theme-panel-head">
+                  <div>
+                    <div class="theme-panel-kicker">APPEARANCE</div>
+                    <div class="theme-panel-title">主题与外观</div>
+                  </div>
+                  <span class="theme-panel-current">{{ activePaletteName }} · {{ isDark ? '深色' : '浅色' }}</span>
+                </div>
+
+                <div class="theme-section">
+                  <div class="theme-section-label">外观模式</div>
+                  <div class="appearance-seg" role="group" aria-label="外观模式">
+                    <button
+                      v-for="item in appearanceOptions"
+                      :key="item.value"
+                      type="button"
+                      :class="['appearance-btn', { 'is-on': appearance === item.value }]"
+                      :aria-pressed="appearance === item.value"
+                      @click="setAppearance(item.value)"
+                    >
+                      <el-icon :size="14">
+                        <Sunny v-if="item.value === 'light'" />
+                        <Moon v-else-if="item.value === 'dark'" />
+                        <Monitor v-else />
+                      </el-icon>
+                      <span>{{ item.label }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="theme-section">
+                  <div class="theme-section-label">主题配色 <span>点击立即预览</span></div>
+                  <div class="theme-grid" role="group" aria-label="主题配色">
+                    <button
+                      v-for="item in palettes"
+                      :key="item.id"
+                      type="button"
+                      :class="['theme-card', { 'is-on': palette === item.id }]"
+                      :aria-pressed="palette === item.id"
+                      @click="setPalette(item.id)"
+                    >
+                      <span class="theme-swatch" :style="previewStyle(item)" aria-hidden="true">
+                        <span class="sw-half sw-light">
+                          <i class="sw-top"></i>
+                          <i class="sw-card"><b></b><b></b></i>
+                          <i class="sw-accent"></i>
+                        </span>
+                        <span class="sw-half sw-dark">
+                          <i class="sw-top"></i>
+                          <i class="sw-card"><b></b><b></b></i>
+                          <i class="sw-accent"></i>
+                        </span>
+                        <span v-if="palette === item.id" class="theme-card-check">
+                          <el-icon :size="10"><Check /></el-icon>
+                        </span>
+                      </span>
+                      <span class="theme-card-name">{{ paletteLabel(item) }}</span>
+                      <span class="theme-card-desc">{{ paletteDesc(item) }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="theme-panel-foot">
+                  <span class="theme-panel-dot"></span>
+                  每套配色都有独立深色版 · 切换配色不会改变深浅模式
+                </div>
+              </div>
+            </el-popover>
+
+            <!-- 保留原来的一键切换：深色时显示太阳，浅色时显示月亮。 -->
             <el-button
               text
               class="head-btn"
@@ -55,10 +138,42 @@
 <script setup>
 import { computed, ref, watchEffect } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Setting, Sunny, Moon } from '@element-plus/icons-vue'
+import { Brush, Check, Monitor, Moon, Setting, Sunny } from '@element-plus/icons-vue'
 import { useTheme } from './composables/useTheme'
 
-const { isDark, toggle } = useTheme()
+const { isDark, toggle, appearance, palette, palettes, setAppearance, setPalette } = useTheme()
+
+const appearanceOptions = [
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '深色' },
+  { value: 'system', label: '自动' },
+]
+const activePalette = computed(() => palettes.find(p => p.id === palette.value) || palettes[0])
+const activePaletteName = computed(() => paletteLabel(activePalette.value))
+
+// 同一套配色的浅色和深色可以有不同名字：
+// 例如第二套浅色叫“松石暖白”，深色叫“石墨琥珀”。
+function paletteLabel(item) {
+  return isDark.value ? (item.darkName || item.name) : (item.lightName || item.name)
+}
+function paletteDesc(item) {
+  return isDark.value ? (item.darkDesc || item.desc) : item.desc
+}
+
+function previewStyle(item) {
+  return {
+    '--sw-light-page': item.light.page,
+    '--sw-light-card': item.light.card,
+    '--sw-light-top': item.light.topbar,
+    '--sw-light-line': item.light.line,
+    '--sw-light-accent': item.light.accent,
+    '--sw-dark-page': item.dark.page,
+    '--sw-dark-card': item.dark.card,
+    '--sw-dark-top': item.dark.topbar,
+    '--sw-dark-line': item.dark.line,
+    '--sw-dark-accent': item.dark.accent,
+  }
+}
 
 // 录制编排面板（?panel=1）、嵌入外壳（?embed=1）、调试栏（?dock=1）都是工具窗：
 // 去掉顶部导航和页面留白，把整块高度让给内容——调试栏只有 556 宽，顶栏那一条
@@ -133,6 +248,9 @@ watchEffect(() => {
 .brand-logo {
   flex-shrink: 0;
 }
+/* 顶栏 Logo 的框线和圆点跟着配色走；不写死蓝色圆点，否则松石/冰川主题会有一粒突兀的蓝。 */
+.brand-logo rect { stroke: var(--brand-frame, rgba(255, 255, 255, .55)); }
+.brand-logo circle { fill: var(--brand-dot, #60a5fa); }
 
 .brand-name {
   font-size: 15px;
@@ -371,5 +489,250 @@ body.immersive { margin: 0; overflow: hidden; }
   align-items: center;
   gap: 4px;
   white-space: nowrap;
+}
+
+/* ========== 主题与外观面板 ==========
+   弹层 teleport 到 body，但仍在 <html> 下，会继承当前的 palette / dark 变量。
+   所以切主题时面板自己也会一起变色。 */
+.theme-popover.el-popper {
+  padding: 0 !important;
+  overflow: hidden;
+  border: 1px solid var(--line-card-soft) !important;
+  border-radius: 16px !important;
+  background: var(--bg-raised) !important;
+  color: var(--ink) !important;
+  box-shadow: var(--shadow-dialog) !important;
+}
+.theme-panel {
+  padding: 16px 16px 0;
+  background: var(--bg-raised);
+  color: var(--ink);
+}
+.theme-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.theme-panel-kicker {
+  font-size: 9.5px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: .12em;
+  color: var(--faint);
+}
+.theme-panel-title {
+  margin-top: 5px;
+  font-size: 15px;
+  line-height: 1.2;
+  font-weight: 650;
+  letter-spacing: -.01em;
+  color: var(--ink);
+}
+.theme-panel-current {
+  flex: none;
+  margin-top: 1px;
+  padding: 4px 7px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--bg-sunken);
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.theme-section + .theme-section { margin-top: 14px; }
+.theme-section-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.theme-section-label span {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--faint);
+}
+.appearance-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--bg-sunken);
+}
+.appearance-btn {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease, box-shadow .15s ease;
+}
+.appearance-btn:hover { color: var(--ink); }
+.appearance-btn.is-on {
+  background: var(--bg-card);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(16, 24, 40, .12), 0 0 0 1px var(--line-soft);
+}
+.theme-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.theme-card {
+  position: relative;
+  min-width: 0;
+  padding: 7px 7px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 11px;
+  background: var(--bg-card);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.theme-card:hover { border-color: var(--line-card-hover); }
+.theme-card.is-on {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.theme-card:focus-visible,
+.appearance-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.theme-swatch {
+  position: relative;
+  height: 58px;
+  display: flex;
+  overflow: hidden;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+}
+.sw-half {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+}
+.sw-light { background: var(--sw-light-page); }
+.sw-dark { background: var(--sw-dark-page); }
+.sw-top {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 10px;
+  display: block;
+}
+.sw-light .sw-top { background: var(--sw-light-top); }
+.sw-dark .sw-top { background: var(--sw-dark-top); }
+.sw-card {
+  position: absolute;
+  left: 7px;
+  top: 17px;
+  width: 30px;
+  height: 23px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  padding: 0 5px;
+  border: 1px solid;
+  border-radius: 4px;
+  box-sizing: border-box;
+}
+.sw-light .sw-card { background: var(--sw-light-card); border-color: var(--sw-light-line); }
+.sw-dark .sw-card { background: var(--sw-dark-card); border-color: var(--sw-dark-line); }
+.sw-card b {
+  display: block;
+  height: 2px;
+  border-radius: 1px;
+  opacity: .35;
+}
+.sw-light .sw-card b { background: var(--sw-light-accent); }
+.sw-dark .sw-card b { background: var(--sw-dark-accent); }
+.sw-card b:last-child { width: 65%; opacity: .22; }
+.sw-accent {
+  position: absolute;
+  left: 7px;
+  bottom: 7px;
+  width: 18px;
+  height: 4px;
+  display: block;
+  border-radius: 2px;
+}
+.sw-light .sw-accent { background: var(--sw-light-accent); }
+.sw-dark .sw-accent { background: var(--sw-dark-accent); }
+.theme-card-check {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  box-sizing: content-box;
+  border: 2px solid var(--bg-card);
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+}
+.theme-card-name {
+  display: block;
+  margin-top: 7px;
+  overflow: hidden;
+  font-size: 11.5px;
+  line-height: 1.25;
+  font-weight: 650;
+  color: var(--ink);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.theme-card-desc {
+  display: block;
+  margin-top: 2px;
+  overflow: hidden;
+  font-size: 10px;
+  line-height: 1.25;
+  color: var(--muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.theme-panel-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 14px -16px 0;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line-soft);
+  background: var(--bg-sunken);
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.theme-panel-dot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+@media (max-width: 480px) {
+  .theme-popover.el-popper { width: calc(100vw - 24px) !important; }
 }
 </style>

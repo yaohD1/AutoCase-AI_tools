@@ -812,7 +812,7 @@ async function openDock() {
     const { data } = await api.openDockPanel(runId.value, url)
     if (data && data.found) {
       dockArmed = true
-      pumpDock(0)
+      pumpDock(0, true)
       return
     }
     const win = openDockWindow(url)
@@ -823,7 +823,7 @@ async function openDock() {
     dockWin.value = win
     win.focus()
     dockArmed = true
-    pumpDock(0)
+    pumpDock(0, true)
   } catch (error) {
     ElMessage.warning(errorText(error))
   } finally {
@@ -833,9 +833,9 @@ async function openDock() {
 
 // 浏览器是 suite setup 里才拉起来的：点「拼接」时它可能还没出现，也可能正在最大化。
 // 找不到就退让重试 12 秒，之后交给轮询里的守护继续等——它一出现就会被摆进来。
-function pumpDock(tries) {
+function pumpDock(tries, forceRaise = false) {
   dockOpening.value = tries === 0
-  api.debugDock(runId.value, dockRatio, dockCollapsed.value).then(({ data }) => {
+  api.debugDock(runId.value, dockRatio, dockCollapsed.value, forceRaise).then(({ data }) => {
     dockOpening.value = false
     if (data && data.supported === false) {
       ElMessage.info('当前系统不支持窗口摆位，拼接用不了；可以在副屏上手动排一下')
@@ -948,7 +948,7 @@ async function reattachDock(oldId, newId) {
     if (data && data.found) {
       dockArmed = true
       dockCollapsed.value = state.value.status === 'running'
-      pumpDock(0)
+      pumpDock(0, true)
       return
     }
     const win = openDockWindow(url)
@@ -957,7 +957,7 @@ async function reattachDock(oldId, newId) {
       win.focus()
       dockArmed = true
       dockCollapsed.value = state.value.status === 'running'
-      pumpDock(0)
+      pumpDock(0, true)
     }
   } catch (error) {
     // 工具栏起不来不该挡住调试本身：主界面照样能单步。

@@ -21,6 +21,8 @@ def _fake(**kwargs):
                     prepare=lambda hwnd: True,
                     move_visible=lambda hwnd, left, top, w, h: True,
                     show_maximized=lambda hwnd: True,
+                    activate=lambda hwnd: True,
+                    bring_to_top=lambda hwnd: True,
                     descendant_pids=lambda pid, names=None: [123])
     defaults.update(kwargs)
     return mock.patch.multiple(debug_dock.winwindows, **defaults)
@@ -42,16 +44,45 @@ class DockTest(unittest.TestCase):
 
     def test_already_placed_means_no_win32_calls(self):
         # 轮询每秒调一次：已经摆正还在 SetWindowPos，用户手动拖窗口就会被拽回去。
+        # 也不能重复 activate，否则每 1.5 秒就从用户手里抢一次焦点。
         moved = []
+        raised = []
         with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
              _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
                    find_by_title=lambda text, min_width=0, min_height=0: [22],
                    visible_rect=lambda hwnd: (1190, 0, 730, 1040) if hwnd == 22
                    else (0, 0, 1190, 1040),
-                   move_visible=lambda *a, **k: moved.append(a) or True):
+                   move_visible=lambda *a, **k: moved.append(a) or True,
+                   activate=lambda hwnd: raised.append(('activate', hwnd)) or True,
+                   bring_to_top=lambda hwnd: raised.append(('top', hwnd)) or True):
             data = debug_dock.dock('r1')
         self.assertTrue(data['found'])
         self.assertEqual([], moved)
+        self.assertEqual([], raised)
+
+    def test_initial_dock_raises_browser_then_panel(self):
+        # 初次摆位后，被测浏览器拿焦点，调试栏再提到它上面但不抢焦点。
+        raised = []
+        with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
+             _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
+                   find_by_title=lambda text, min_width=0, min_height=0: [22],
+                   activate=lambda hwnd: raised.append(('activate', hwnd)) or True,
+                   bring_to_top=lambda hwnd: raised.append(('top', hwnd)) or True):
+            debug_dock.dock('r1')
+        self.assertEqual([('activate', 11), ('top', 22)], raised)
+
+    def test_force_raise_works_even_when_windows_are_already_placed(self):
+        # 用户主动点「拼接」时即使坐标没变，也要把两块窗口重新提到前面。
+        raised = []
+        with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
+             _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
+                   find_by_title=lambda text, min_width=0, min_height=0: [22],
+                   visible_rect=lambda hwnd: (1190, 0, 730, 1040) if hwnd == 22
+                   else (0, 0, 1190, 1040),
+                   activate=lambda hwnd: raised.append(('activate', hwnd)) or True,
+                   bring_to_top=lambda hwnd: raised.append(('top', hwnd)) or True):
+            debug_dock.dock('r1', force_raise=True)
+        self.assertEqual([('activate', 11), ('top', 22)], raised)
 
     def test_maximized_browser_is_restored_before_moving(self):
         # 最大化窗口直接 SetWindowPos 改尺寸不生效，拼接会看起来「什么都没发生」。
