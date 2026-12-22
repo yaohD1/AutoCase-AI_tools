@@ -2507,8 +2507,8 @@ class StepShotTest(unittest.TestCase):
         self.assertFalse((self.dir / 'shots').exists(), '失败步沿用失败截图，不写步骤图')
 
 
-class StepShotAnalysisTest(unittest.TestCase):
-    """AI 分析组图：失败前最近 3 张步骤图 + 失败瞬间图，顺序与元数据一致。"""
+class AnalysisShotTest(unittest.TestCase):
+    """AI 分析只带一张失败瞬间截图：失败前步骤截图不再塞给模型。"""
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix='rd-stepshot-ai-'))
@@ -2530,17 +2530,17 @@ class StepShotAnalysisTest(unittest.TestCase):
         return {'current': current, 'stage': stage, 'steps': steps,
                 'error': 'boom', 'file': 'case.robot', 'workspace': str(self.root)}
 
-    def test_order_is_recent_steps_then_failure(self):
+    def test_only_failure_shot_even_if_step_shots_exist(self):
         for n in (1, 2, 4, 5, 6):
             self._step_shot(n)
         self._failure_shot()
         items = debug_analysis._analysis_shots(self.folder, self._state())
-        self.assertEqual([(i['order'], i['kind'], i['step_no']) for i in items],
-                         [(1, 'step', 4), (2, 'step', 5), (3, 'step', 6), (4, 'failure', 6)])
-        self.assertEqual(items[0]['label'], '第 4 步完成后')
-        self.assertEqual(items[0]['step_name'], '步骤4')
-        self.assertEqual(items[-1]['label'], '失败瞬间')
-        self.assertEqual(items[-1]['step_name'], '步骤6')
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual((item['order'], item['kind'], item['step_no']), (1, 'failure', 6))
+        self.assertEqual(item['label'], '失败瞬间')
+        self.assertEqual(item['step_name'], '步骤6')
+        self.assertTrue(item['path'].endswith('selenium-screenshot-1.png'))
 
     def test_stage_failure_marks_label_and_zero_step(self):
         self._failure_shot()
@@ -2551,13 +2551,14 @@ class StepShotAnalysisTest(unittest.TestCase):
         self.assertEqual(items[0]['step_no'], 0)
         self.assertEqual(items[0]['step_name'], '')
 
-    def test_only_step_shots_without_failure(self):
+    def test_step_shots_alone_are_not_sent(self):
         self._step_shot(2)
         items = debug_analysis._analysis_shots(self.folder, self._state())
-        self.assertEqual([i['kind'] for i in items], ['step'])
+        self.assertEqual(items, [])
 
-    def test_empty_and_zero_byte_files_are_skipped(self):
-        self._step_shot(2, b'')
+    def test_empty_failure_shot_is_skipped(self):
+        self._step_shot(2)
+        self._failure_shot(data=b'')
         items = debug_analysis._analysis_shots(self.folder, self._state())
         self.assertEqual(items, [])
 
@@ -2567,8 +2568,9 @@ class StepShotAnalysisTest(unittest.TestCase):
         state = self._state()
         items = debug_analysis._analysis_shots(self.folder, state)
         packet = debug_analysis._packet(self.folder, state, items)
-        self.assertEqual([s['kind'] for s in packet['screenshots']], ['step', 'failure'])
+        self.assertEqual([s['kind'] for s in packet['screenshots']], ['failure'])
         self.assertEqual(packet['screenshots'][0]['order'], 1)
+        self.assertEqual(packet['screenshots'][0]['step_no'], 6)
         self.assertNotIn('path', packet['screenshots'][0])
         self.assertNotIn('screenshots', debug_analysis._packet(self.folder, state))
 
@@ -2577,8 +2579,7 @@ class StepShotAnalysisTest(unittest.TestCase):
         self._failure_shot()
         items = debug_analysis._analysis_shots(self.folder, self._state())
         meta = debug_analysis._shots_meta(self.folder, items)
-        self.assertEqual(meta[0]['path'], 'debug/shots/step-0002.png')
-        self.assertEqual(meta[-1]['path'], 'rf-0/selenium-screenshot-1.png')
+        self.assertEqual([m['path'] for m in meta], ['rf-0/selenium-screenshot-1.png'])
 
     def test_own_failure_shot_beats_rf_dir(self):
         """listener 自己留的 debug/shots/failure.png 优先于 rf-0 里的 Selenium 图。"""
@@ -3271,6 +3272,38 @@ class ActionNormalizeTest(unittest.TestCase):
         }])
         self.assertIn('patch', fixes[0])
         self.assertNotIn('action', fixes[0])
+
+
+class CommandNormalizeTest(unittest.TestCase):
+    """纯建议也要能带一条可复制的手工命令：缺库等场景至少让用户知道怎么执行。"""
+
+    def _fixes(self, fixes):
+        return debug_analysis._normalize({'fixes': fixes})['fixes']
+
+    def test_command_kept_for_advice_only_fix(self):
+        command = '& "D:\\autotest - 副本\\venv\\Scripts\\python.exe" -m pip install opencv-python'
+        fixes = self._fixes([{
+            'label': '补齐 cv2 依赖', 'advice': '给工作区 Python 安装 opencv-python',
+            'command': command,
+        }])
+        self.assertEqual(command, fixes[0]['command'])
+        self.assertNotIn('patch', fixes[0])
+        self.assertNotIn('action', fixes[0])
+
+    def test_multiline_command_kept(self):
+        command = '& "C:\\venv\\Scripts\\python.exe" -m pip install opencv-python\r\n& "C:\\venv\\Scripts\\python.exe" -c "import cv2"'
+        fixes = self._fixes([{'label': '装库并验证', 'advice': '安装后导入检查', 'command': command}])
+        self.assertEqual(command.replace('\r\n', '\n'), fixes[0]['command'])
+
+    def test_blank_or_oversize_command_dropped(self):
+        long_command = 'x' * (debug_analysis.LIMIT_COMMAND + 1)
+        for command in ('', '   ', None, long_command, {'cmd': 'x'}):
+            fixes = self._fixes([{'label': '建议', 'advice': '说明', 'command': command}])
+            self.assertNotIn('command', fixes[0], command)
+
+    def test_prompt_requires_command_when_action_cannot_be_given(self):
+        self.assertIn('command', debug_analysis.SYSTEM_PROMPT)
+        self.assertIn('pip install', debug_analysis.SYSTEM_PROMPT)
 
 
 class ApplyFixTest(unittest.TestCase):

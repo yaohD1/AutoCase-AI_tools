@@ -322,6 +322,29 @@ batchDeleteTestcases(ids) {
   revertDebugFix(id, index) {
     return api.post(`/automation/testrun/debug/${id}/revert-fix`, { index }, { timeout: 60000 })
   },
+  // 自愈 Agent：任务书（只读）→ 用户确认 → 自动备份 / 应用 / 审查 / 重跑验证 / 回滚
+  createFixTask(id, payload) {
+    return api.post(`/automation/testrun/debug/${id}/fix-tasks`, payload || {}, { timeout: 30000 })
+  },
+  listFixTasks(id) {
+    return api.get(`/automation/testrun/debug/${id}/fix-tasks`)
+  },
+  getFixTask(id, taskId) {
+    return api.get(`/automation/testrun/debug/${id}/fix-tasks/${taskId}`)
+  },
+  startFixTask(id, taskId) {
+    return api.post(`/automation/testrun/debug/${id}/fix-tasks/${taskId}/start`, {}, { timeout: 20000 })
+  },
+  cancelFixTask(id, taskId) {
+    return api.post(`/automation/testrun/debug/${id}/fix-tasks/${taskId}/cancel`, {}, { timeout: 15000 })
+  },
+  rollbackFixTask(id, taskId) {
+    return api.post(`/automation/testrun/debug/${id}/fix-tasks/${taskId}/rollback`, {}, { timeout: 60000 })
+  },
+  continueFixTask(id, taskId, payload) {
+    // 让 AI 针对新失败生成下一份 draft 任务书，可能等一次模型调用（最长 300s）
+    return api.post(`/automation/testrun/debug/${id}/fix-tasks/${taskId}/continue`, payload || {}, { timeout: 330000 })
+  },
   // 产物（失败截图）直接走 URL：<img src> 用不了 axios 的 baseURL，这里补上 /api 前缀
   testRunArtifactUrl(id, path) {
     return `/api/automation/testrun/runs/${id}/artifact?path=${encodeURIComponent(path)}`

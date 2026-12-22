@@ -16,7 +16,7 @@ from app.models.project_memory import ProjectMemory
 from app.models.recording_generation import RecordingGeneration
 from app.models.test_run import TestRun
 from app.services import debug_dock, debug_panel
-from app.services.recording import chromedriver, debug_analysis, diagnose, report_html, runner
+from app.services.recording import chromedriver, debug_analysis, diagnose, report_html, runner, self_heal
 
 testrun_bp = Blueprint('testrun', __name__)
 logger = logging.getLogger(__name__)
@@ -474,6 +474,95 @@ def revert_debug_fix(run_id):
         logger.exception('撤销 AI 改法失败')
         return jsonify({'error': '撤销改法失败：%s' % exc}), 500
     return jsonify(data)
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/fix-tasks', methods=['POST'])
+def create_fix_task(run_id):
+    """生成自愈任务书（只读，不改文件）：真实 diff + 验证方式 + 风险标记。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        data = self_heal.create_task(run_id, body.get('index'), body.get('note') or '')
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('生成自愈任务书失败')
+        return jsonify({'error': '生成任务书失败：%s' % exc}), 500
+    return jsonify(data), 201
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/fix-tasks', methods=['GET'])
+def list_fix_tasks(run_id):
+    """这次调试的全部任务书（前端刷新后据此恢复进度显示）。"""
+    try:
+        return jsonify({'items': self_heal.list_tasks(run_id)})
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('读取自愈任务列表失败')
+        return jsonify({'error': '读取任务列表失败：%s' % exc}), 500
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/fix-tasks/<task_id>', methods=['GET'])
+def get_fix_task(run_id, task_id):
+    try:
+        task = self_heal.get_task(run_id, task_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('读取自愈任务失败')
+        return jsonify({'error': '读取任务失败：%s' % exc}), 500
+    if not task:
+        return jsonify({'error': '任务书不存在'}), 404
+    return jsonify(task)
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/fix-tasks/<task_id>/start', methods=['POST'])
+def start_fix_task(run_id, task_id):
+    """用户确认任务书后启动自愈 agent：备份 → 应用 → 审查 → 重跑验证 → 定稿/修订/回滚。"""
+    try:
+        data = self_heal.start_task(current_app._get_current_object(), run_id, task_id)
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('启动自愈任务失败')
+        return jsonify({'error': '启动自愈任务失败：%s' % exc}), 500
+    return jsonify(data), 202
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/fix-tasks/<task_id>/cancel', methods=['POST'])
+def cancel_fix_task(run_id, task_id):
+    """放弃任务书，或取消正在跑的修复并回滚。"""
+    try:
+        data = self_heal.cancel_task(run_id, task_id)
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('取消自愈任务失败')
+        return jsonify({'error': '取消自愈任务失败：%s' % exc}), 500
+    return jsonify(data), 202
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/fix-tasks/<task_id>/rollback', methods=['POST'])
+def rollback_fix_task(run_id, task_id):
+    """手动撤销：已定稿 / 已应用未验证的任务恢复到修改前。"""
+    try:
+        data = self_heal.rollback_task(run_id, task_id)
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('撤销自愈任务失败')
+        return jsonify({'error': '撤销自愈任务失败：%s' % exc}), 500
+    return jsonify(data)
+
+
+@testrun_bp.route('/automation/testrun/debug/<run_id>/fix-tasks/<task_id>/continue', methods=['POST'])
+def continue_fix_task(run_id, task_id):
+    """用户决定继续修新失败：AI 根据 residual failure 生成新的 draft 任务书（只读，不执行）。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        data = self_heal.continue_task(current_app._get_current_object(), run_id, task_id, body.get('note') or '')
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('生成后续自愈任务书失败')
+        return jsonify({'error': '生成后续任务书失败：%s' % exc}), 500
+    return jsonify(data), 201
 
 
 @testrun_bp.route('/automation/testrun/debug/<run_id>/analyze', methods=['POST'])

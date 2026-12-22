@@ -44,8 +44,7 @@ STAGE_TRACE_LINE_CHARS = 240
 STAGE_FILE_MAX_FILES = 3
 STAGE_FILE_MAX_RANGES = 3
 STAGE_FILE_RADIUS = 10
-# 失败前最多带几张「步骤完成后」的截图：再多图会把注意力分散，总图数 = 3 + 1 张失败图。
-PREV_STEP_SHOTS = 3
+# 只给模型失败瞬间那一张截图：图越多输入变量越多，agent 多轮调用时越容易跑偏。
 # 一次 20～60 秒（带截图更慢），HTTP 请求扛不住，所以异步 + 轮询。
 ASK_TIMEOUT = 180
 
@@ -58,6 +57,8 @@ LIMIT_EVIDENCE_CHAR = 50   # 每条依据多少字
 LIMIT_FIXES = 2            # 建议最多几条
 LIMIT_LABEL = 30           # 建议标题（一个动作）
 LIMIT_ADVICE = 90          # 方向说明 / 改法细节
+LIMIT_VERIFY = 60          # 这条改法怎么验证（可选）
+LIMIT_COMMAND = 500        # 需要用户手动执行的完整命令（可选）
 # 结构化改法（patch）的上限：给模型看的是原文，裁太狠会把有效行截断；
 # 但一条改法塞几百行代码说明模型在胡写，宁可直接丢掉 patch 只留建议。
 LIMIT_PATCH_CHARS = 2000   # before / after 各自最多多少字符
@@ -86,8 +87,8 @@ SYSTEM_PROMPT = (
     '\n'
     '材料：框架与环境、用例与文件、失败步骤与耗时、失败关键字链、错误原文、\n'
     '出错行上下文、该关键字的全文、最近几步及其状态、可能的失败瞬间定位探测 probe；\n'
-    '可能附多张截图，顺序与 packet 里的 screenshots 一致：前面几张是失败前最近几步\n'
-    '完成后、下一步开始前截的画面（label 标明「第 N 步完成后」），最后一张是失败瞬间。\n'
+    '最多附一张截图：失败瞬间的页面画面（packet.screenshots 只有这一项，kind=failure）；\n'
+    '失败前步骤的画面不提供，别假设自己看过。\n'
     '`probe` 是失败瞬间在当前页面重查原定位的结果：ok / locator / source / count /\n'
     'matches[{visible, enabled, covered, covered_by, text, role, name, tag}] / page{url,title}，\n'
     'ok=false 时看 error。它是页面侧事实（没有 DOM），优先于截图里的猜测。\n'
@@ -132,11 +133,11 @@ SYSTEM_PROMPT = (
     '读者是写这条用例的测试工程师，界面就在失败现场旁边。多写一个字都是噪音。\n'
     '\n'
     '硬规则：\n'
-    '1. 有截图就先看截图。画面能看到的（遮住按钮的弹窗/菜单/遮罩、加载中、空白页、\n'
-    '   弹窗没关、跳到别的页）以画面为准，别只凭报错猜。画面里没有异常再按报错判断。\n'
-    '   步骤状态 ok 只表示关键字没抛异常，不代表业务成功。先逐张看失败前的截图：\n'
-    '   若画面里出现明确错误提示（红色 toast、弹窗、校验信息等），即使该步状态为 ok，\n'
-    '   也要把根因归到那一步的业务失败，并原文引用画面里的提示文字（如「网元名称不可重复」）。\n'
+    '1. 有截图就先看截图。截图只有失败瞬间这一张：画面能看到的（遮住按钮的弹窗/菜单/遮罩、\n'
+    '   加载中、空白页、弹窗没关、跳到别的页）以画面为准，别只凭报错猜。画面里没有异常再按报错判断。\n'
+    '   步骤状态 ok 只表示关键字没抛异常，不代表业务成功。失败前的画面只能靠 probe.toasts\n'
+    '   和步骤表还原：toasts 里若有明确业务报错（红色 toast、弹窗、校验信息等），即使对应步骤\n'
+    '   状态是 ok，也要把根因归到那一步的业务失败，并原文引用提示文字（如「网元名称不可重复」）。\n'
     '   若带 probe（失败瞬间重查原定位的结果），元素在不在/命中几个/可见/禁用/被遮挡\n'
     '   以 probe 为准，不要只凭截图判断：count=0 是原定位没匹配到元素；count>1 是定位不唯一；\n'
     '   count=1 时看 matches[0] 的 visible（false=不可见）、covered（true=被遮挡，covered_by 是谁）、\n'
@@ -192,9 +193,13 @@ SYSTEM_PROMPT = (
     '    先点明真正的失败原因（例如「新增网元点了确定但重名，页面提示『网元名称不可重复』，\n'
     '    弹窗没关挡住了左侧菜单」），再补一句证据即可。不要复述步骤流程（「第N步之后…流程进入…」）、\n'
     '    不要描述报错本身、不要列排查过程。材料不足时直接说「从现有材料只能确定到这里」，不要编。\n'
-    '  fixes: 第 4 段「推荐的改法」。1~2 条，按「最可能先试」排序，每项 {label, advice, patch?, action?}：\n'
+    '  fixes: 第 4 段「推荐的改法」。1~2 条，按「最可能先试」排序，每项 {label, advice, command?, verify?, patch?, action?}：\n'
     '    label 是一个动作（不超过 30 字，动词开头，例如「把 ${一级菜单日常运维} 的定义换成新定位」）；\n'
     '    advice 说清改哪个文件、第几行、改成什么、为什么（不超过 90 字）；\n'
+    '    command 可选但重要：只要这条改法需要用户手动在终端执行命令（例如缺库要 pip install），必须给出完整、\n'
+    '      可直接粘贴运行的命令，并使用 workspace_python.path；不要只写包名或让用户自己拼。\n'
+    '      例：& "<workspace_python.path>" -m pip install opencv-python。没有手工命令时整个字段省略；\n'
+    '    verify 可选：不超过 60 字，说明这条改法怎么验证（例如「重跑该用例，确认第 6 步点击菜单通过」）；\n'
     '    patch 只在能确定「文件 + 行 + 替换文本」时给出，否则整个字段省略，只给 label/advice：\n'
     '      {file, edits: [{kind, line, end_line?, before?, after, anchor?}]}\n'
     '      · file 必须原样取自 writable_files；一个 patch 只改一个文件，要改多个文件就拆多条 fix；\n'
@@ -224,9 +229,10 @@ SYSTEM_PROMPT = (
     '        只有 local_libraries 里确实有对应库、或能确定包名时才给，不要编造包名/路径。\n'
     '      · 缺库类问题（library_imports / stage_library_imports 有 ok=false，或 keyword_lookup 的\n'
     '        library_unavailable=true）：优先给 action 修环境；同时可以另给一条 patch 去掉吞错的\n'
-    '        Run Keyword And Ignore Error，让失败不再被掩盖。没有确定依据就 patch/action 都不给，只留建议。\n'
+    '        Run Keyword And Ignore Error，让失败不再被掩盖。无法给 action 时，command 必须给出完整安装命令。\n'
+    '        没有确定依据就 patch/action 都不给，只留建议；但只要是用户能手动执行的修法，就尽量把命令写进 command。\n'
     '  category: 定位失效 / 元素状态 / 等待时序 / 环境不可达 / 前置条件缺失 / 断言过期 / 脚本实现错误 / 测试数据问题 / 其它\n'
-    '    若上一步截图显示业务报错（重名/校验失败等），按性质归到「测试数据问题」或「前置条件缺失」。\n'
+    '    若 toasts 或失败截图显示业务报错（重名/校验失败等），按性质归到「测试数据问题」或「前置条件缺失」。\n'
     '  verdict: script（要改脚本）/ env（环境或站点）/ data（测试数据）/ unknown\n'
     '  evidence: 最多 3 条、每条不超过 40 字。只写界面上看不到、但材料里能验证的事实\n'
     '    （例如「这一步只花了 518ms，等待没有真正执行」「上一步刚点过保存」）。禁止抄报错原文和代码行。\n'
@@ -377,7 +383,7 @@ def _work(app, run_id, model):
                 raise AnalyzeError('这次调试执行不存在或已被清理')
             images = _analysis_shots(folder, state)
             shot_paths = [item['path'] for item in images]
-            # 先记下截图清单：即使后面模型调用/解析抛异常，异常分支也能展示「本该看哪几张」。
+            # 先记下截图清单：即使后面模型调用/解析抛异常，异常分支也能展示「本该看哪张」。
             _write(folder, dict(_read(folder / 'analysis.json') or {},
                                 shots=_shots_meta(folder, images)))
             # 浏览器/驱动层面的环境失败不交给模型：问一遍只会得到「改脚本」，
@@ -832,7 +838,7 @@ def _packet(folder, state, images=None):
     """组装这一行的现场。取不到的材料只是缺席，不阻断。
 
     images 是 _analysis_shots 的返回：有图时把元数据（不含路径）写进
-    packet['screenshots']，模型据此把第几张图和第几步对上。
+    packet['screenshots']，模型据此知道这张失败截图对应哪一步。
     """
     frame = state.get('frame') or {}
     error = (state.get('error') or '').strip()
@@ -1332,46 +1338,16 @@ def _shot_rel(folder, images):
         return ''
 
 
-def _step_shot_sort_key(path):
-    """`step-0002.png` 按数字排序；解析不出数字的排到最前（旧/异常文件）。"""
-    match = _STEP_SHOT_RE.search(Path(path).name)
-    try:
-        return int(match.group(1)) if match else -1
-    except ValueError:
-        return -1
-
-
-_STEP_SHOT_RE = re.compile(r'^step-(\d+)\.png$')
-
-
 def _analysis_shots(folder, state):
-    """给 AI 的截图清单：失败前最近几步「完成后」的画面 + 失败瞬间画面，按顺序。
+    """给 AI 的截图清单：只带失败瞬间那一张。
 
-    每项 {path(绝对), kind('step'|'failure'), step_no, label, step_name}；
-    空文件/不存在的跳过。失败瞬间图沿用 SeleniumLibrary 留下的最近一张
-    selenium-screenshot-*.png（没有就只给步骤图）。
+    每项 {path(绝对), kind('failure'), step_no, label, step_name}；
+    空文件/不存在的跳过。失败前步骤的截图（shots/step-*.png）仍留在磁盘上，
+    但不再塞给模型——agent 多轮调用时输入越少、变量越少越稳。
+    失败瞬间图沿用 SeleniumLibrary 留下的最近一张 selenium-screenshot-*.png。
     """
     folder = Path(folder)
     out = []
-    step_dir = folder / 'shots'
-    if step_dir.is_dir():
-        steps = sorted(step_dir.glob('step-*.png'), key=_step_shot_sort_key)
-        for path in steps[-PREV_STEP_SHOTS:]:
-            no = _step_shot_sort_key(path)
-            if no <= 0:
-                continue
-            try:
-                if path.stat().st_size <= 0:
-                    continue
-            except OSError:
-                continue
-            out.append({
-                'path': str(path),
-                'kind': 'step',
-                'step_no': no,
-                'label': '第 %d 步完成后' % no,
-                'step_name': _step_name(state.get('steps') or [], no),
-            })
     failure = _shots(folder)
     if failure:
         current = _int(state.get('current'))
@@ -1565,6 +1541,12 @@ def _normalize(reply, error=''):
         if not label and not advice:
             continue
         out = {'label': label, 'advice': advice}
+        verify = _clip(fix.get('verify'), LIMIT_VERIFY)
+        if verify:
+            out['verify'] = verify
+        command = _clean_command(fix.get('command'))
+        if command:
+            out['command'] = command
         # 旧字段（批量诊断那套）：前端折叠区还认，没有就不写，不塞空串。
         for key in ('where', 'before', 'after'):
             value = str(fix.get(key) or '').strip()
@@ -1580,6 +1562,16 @@ def _normalize(reply, error=''):
         fixes.append(out)
     item['fixes'] = fixes
     return item
+
+
+def _clean_command(value):
+    """需要用户手动执行的可复制命令：只做清理和长度保护；截断的命令比没有更糟，超限直接丢弃。"""
+    if not isinstance(value, str):
+        return ''
+    text = value.replace('\r\n', '\n').replace('\r', '\n').strip()
+    if not text or '\x00' in text or len(text) > LIMIT_COMMAND:
+        return ''
+    return text
 
 
 def _clean_rel_path(value):

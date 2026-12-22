@@ -105,7 +105,7 @@
     <div v-if="state.status === 'failed'" class="rd-fail">
       <span class="rd-fail-dot"></span>
       <div class="rd-fail-body">
-        <div class="rd-fail-title">{{ failTitle }}{{ state.browser === 'open' ? ' · 浏览器窗口还开着' : '' }}</div>
+        <div class="rd-fail-title">{{ failTitle }}{{ state.browser === 'open' && !healVerifyStarted ? ' · 浏览器窗口还开着' : '' }}</div>
         <div class="rd-fail-text">{{ state.error || '这一步执行失败' }}</div>
         <div class="rd-fail-hint">{{ failHint }}</div>
       </div>
@@ -150,8 +150,8 @@
         <span class="rd-ai-meta">
           {{ analysis.model || '（未记录模型）' }}<template v-if="analysis.elapsed"> · {{ analysis.elapsed }}s</template>
         </span>
-        <!-- 模型看到的画面：失败前最近几步的截图（按顺序）+ 失败瞬间截图。放在头行最右，
-             不占高度；点开看原图，对不上结论时能立刻发现是「模型看错了图」还是「结论本身错」。
+        <!-- 模型看到的画面：只有失败瞬间这一张。放在头行最右，不占高度；点开看原图，
+             对不上结论时能立刻发现是「模型看错了图」还是「结论本身错」。
              老记录没有 shots 数组时退回原来的单张 shotUrl。 -->
         <div v-if="aiShots.length" class="rd-ai-shots">
           <a v-for="item in aiShots" :key="item.order" class="rd-ai-shot" :href="item.url"
@@ -217,6 +217,13 @@
                   <span v-if="!fix.patch && !fix.action" class="rd-ai-advice-only"
                         title="这条改法需要人工处理（例如重新录制定位），没有可直接执行的脚本或环境修改">仅建议</span>
                 </div>
+                <!-- 纯建议也可以带一条可复制的手工命令（如缺库时的 pip install）。 -->
+                <div v-if="fix.command" class="rd-ai-command">
+                  <span class="rd-ai-command-k">命令</span>
+                  <code class="rd-ai-command-text">{{ fix.command }}</code>
+                  <button type="button" class="rd-mini rd-ai-command-copy"
+                          title="复制这条命令" @click="copyCommand(fix.command)">复制</button>
+                </div>
                 <!-- 结构化改法：写清改哪个文件、第几行、改成什么，能确定才给「执行」按钮。
                      动作型改法（copy_file / install_library）显示源→目标或包名，同样可执行/撤销；
                      纯方向建议（没有 patch/action）没有按钮，只显示文字和「仅建议」标记。 -->
@@ -226,13 +233,16 @@
                     <span class="rd-ai-patch-pos">{{ patchPosition(fix.patch) }}</span>
                     <span v-if="fix.applied && fix.reverted" class="rd-ai-patch-state is-reverted">已撤销</span>
                     <span v-else-if="fix.applied" class="rd-ai-patch-state is-done">已执行</span>
+                    <button v-if="taskOfFix(i)" type="button" class="rd-sh-chip" :class="'is-' + taskOfFix(i).status"
+                              :title="'查看任务书：' + ((taskOfFix(i).brief && taskOfFix(i).brief.title) || '')"
+                              @click="openTask(taskOfFix(i))">{{ taskStatusText(taskOfFix(i).status) }}</button>
                     <div class="rd-ai-patch-acts">
                       <button v-if="fix.applied && !fix.reverted" type="button" class="rd-mini"
                               :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
                               @click="revertFix(i)">撤销</button>
                       <button v-else-if="!fix.applied" type="button" class="rd-mini is-primary"
-                              :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
-                              @click="applyFix(i, fix)">{{ applyingFix === i ? '执行中…' : '执行修改' }}</button>
+                              :disabled="taskBusy === 'new-' + i || !canApplyFix" :title="taskHint"
+                              @click="createTask(i)">{{ taskBusy === 'new-' + i ? '生成中…' : '生成任务书' }}</button>
                     </div>
                   </div>
                   <div v-for="(edit, ei) in fix.patch.edits" :key="ei" class="rd-ai-patch-edit">
@@ -254,13 +264,16 @@
                     <span class="rd-ai-patch-file" :title="actionSummary(fix.action)">{{ actionSummary(fix.action) }}</span>
                     <span v-if="fix.applied && fix.reverted" class="rd-ai-patch-state is-reverted">已撤销</span>
                     <span v-else-if="fix.applied" class="rd-ai-patch-state is-done">已执行</span>
+                    <button v-if="taskOfFix(i)" type="button" class="rd-sh-chip" :class="'is-' + taskOfFix(i).status"
+                              :title="'查看任务书：' + ((taskOfFix(i).brief && taskOfFix(i).brief.title) || '')"
+                              @click="openTask(taskOfFix(i))">{{ taskStatusText(taskOfFix(i).status) }}</button>
                     <div class="rd-ai-patch-acts">
                       <button v-if="fix.applied && !fix.reverted" type="button" class="rd-mini"
                               :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
                               @click="revertFix(i)">撤销</button>
                       <button v-else-if="!fix.applied" type="button" class="rd-mini is-primary"
-                              :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
-                              @click="applyFix(i, fix)">{{ applyingFix === i ? '执行中…' : '执行修改' }}</button>
+                              :disabled="taskBusy === 'new-' + i || !canApplyFix" :title="taskHint"
+                              @click="createTask(i)">{{ taskBusy === 'new-' + i ? '生成中…' : '生成任务书' }}</button>
                     </div>
                   </div>
                   <div class="rd-ai-action-body">{{ actionDetail(fix.action) }}</div>
@@ -293,6 +306,301 @@
         </div>
       </div>
     </section>
+
+    <!-- 自愈 Agent：任务书（只读）→ 用户确认 → 备份 / 应用 / 审查 / 重跑验证 → 定稿或回滚。
+         居中弹窗展示，不占页面纵向排版：正文自己滚，底部操作始终可见。
+         不依赖 state.status === 'failed'：验证重跑会收掉旧调试现场，任务书、进度与结果要一直在。 -->
+    <Teleport to="body">
+      <div v-if="activeTask" class="rd-sh-mask" @mousedown.self="dismissTask(activeTask)">
+        <section class="rd-sh-dialog" :class="'is-' + activeTask.status" role="dialog" aria-modal="true" aria-labelledby="rd-sh-title">
+          <header class="rd-sh-head">
+            <span id="rd-sh-title" class="rd-sh-title">自愈任务书</span>
+            <span class="rd-sh-chip" :class="'is-' + activeTask.status">{{ taskStatusText(activeTask.status) }}</span>
+            <span class="rd-sh-name" :title="(activeTask.brief && activeTask.brief.title) || ''">{{ (activeTask.brief && activeTask.brief.title) || '修复' }}</span>
+            <span class="rd-sh-meta">
+              <template v-if="activeTask.model">{{ activeTask.model }} · </template>第 {{ activeTask.fix_index + 1 }} 条改法
+              <template v-if="activeTask.source === 'followup'"> · 后续任务书</template>
+              <template v-if="activeTask.elapsed"> · {{ taskElapsedText(activeTask.elapsed) }}</template>
+            </span>
+            <button v-if="!isTaskTerminal(activeTask.status)" type="button" class="rd-sh-x"
+                    title="收起（任务保留，可随时从右下角继续）" aria-label="收起任务书"
+                    @click.stop="minimizeTask(activeTask)">—</button>
+            <button v-else type="button" class="rd-sh-x" title="关闭（任务记录保留）" aria-label="关闭任务书"
+                    @click.stop="closeTask(activeTask)">×</button>
+          </header>
+
+          <!-- ① 任务书：只读预览，确认后才改文件 -->
+          <div v-if="activeTask.status === 'draft'" class="rd-sh-scroll">
+            <div class="rd-sh-body">
+              <div class="rd-sh-block">
+                <div class="rd-sh-label">根因</div>
+                <p class="rd-sh-text">{{ activeTask.brief.root_cause || '（没有记录根因）' }}</p>
+              </div>
+              <div v-if="activeTask.brief.advice" class="rd-sh-block">
+                <div class="rd-sh-label">补充建议</div>
+                <p class="rd-sh-text">{{ activeTask.brief.advice }}</p>
+              </div>
+              <div v-if="activeTask.brief.evidence && activeTask.brief.evidence.length" class="rd-sh-block">
+                <div class="rd-sh-label">依据</div>
+                <ul class="rd-sh-list">
+                  <li v-for="(item, i) in activeTask.brief.evidence" :key="i">{{ item }}</li>
+                </ul>
+              </div>
+              <div class="rd-sh-block">
+                <div class="rd-sh-label">要改什么</div>
+                <div v-for="(ch, ci) in activeTask.brief.changes" :key="ci" class="rd-sh-change">
+                  <span class="rd-sh-kind">{{ changeKindText(ch.kind) }}</span>
+                  <code class="rd-sh-file" :title="changeTarget(ch)">{{ changeTarget(ch) }}</code>
+                  <span class="rd-sh-change-sum">{{ ch.summary }}</span>
+                </div>
+                <div v-for="(d, di) in activeTask.brief.diffs" :key="'bd' + di" class="rd-sh-diffbox">
+                  <div class="rd-sh-diff-head">
+                    <code>{{ d.file }}</code>
+                    <span class="rd-sh-plus">+{{ d.added || 0 }}</span>
+                    <span class="rd-sh-minus">-{{ d.removed || 0 }}</span>
+                  </div>
+                  <div class="rd-sh-diff">
+                    <div v-for="(line, li) in diffLines(d.unified)" :key="li" class="rd-sh-diff-line" :class="diffLineClass(line)">{{ line || ' ' }}</div>
+                  </div>
+                </div>
+              </div>
+              <div v-if="activeTask.brief.risks && activeTask.brief.risks.length" class="rd-sh-block">
+                <div class="rd-sh-label">风险提示</div>
+                <div class="rd-sh-risks">
+                  <span v-for="(r, ri) in activeTask.brief.risks" :key="ri" class="rd-sh-risk" :class="'is-' + (r.level || 'warn')">
+                    <b>{{ r.level === 'danger' ? '高风险' : '注意' }}</b>{{ r.text }}
+                  </span>
+                </div>
+              </div>
+              <div v-if="activeTask.brief.verify" class="rd-sh-block">
+                <div class="rd-sh-label">验证方式</div>
+                <div class="rd-sh-verify">
+                  <div class="rd-sh-vrow"><span class="rd-sh-vk">重跑用例</span><code>{{ activeTask.brief.verify.case_id }}</code></div>
+                  <div class="rd-sh-vrow"><span class="rd-sh-vk">通过标准</span><span>{{ activeTask.brief.verify.expect }}</span></div>
+                  <div v-if="activeTask.brief.verify.hint" class="rd-sh-vrow"><span class="rd-sh-vk">模型建议</span><span>{{ activeTask.brief.verify.hint }}</span></div>
+                </div>
+              </div>
+              <p class="rd-sh-rollback-note">↩ {{ activeTask.brief.rollback || '执行前自动备份，失败自动回滚' }}</p>
+            </div>
+          </div>
+
+          <!-- ② 执行中：阶段 stepper + 当前步骤 + 已用时 -->
+          <div v-else-if="activeTask.status === 'running'" class="rd-sh-scroll">
+            <div class="rd-sh-body">
+              <ol class="rd-sh-steps">
+                <li v-for="s in TASK_STEPS" :key="s.key" class="rd-sh-step" :class="'is-' + taskStepState(activeTask, s.key)">
+                  <span class="rd-sh-step-dot"></span>
+                  <span class="rd-sh-step-name">{{ s.label }}<template v-if="s.key === 'apply' && activeTask.progress.attempt">（{{ attemptCountText(activeTask) }}）</template></span>
+                </li>
+              </ol>
+              <div class="rd-sh-progress" :class="{ 'is-rollback': activeTask.progress.stage === 'rollback' }">
+                <span class="rd-sh-spin" aria-hidden="true"></span>
+                <span class="rd-sh-progress-text">{{ activeTask.progress.text || '正在执行…' }}</span>
+                <span v-if="activeTask.progress.attempt" class="rd-sh-attempt-no">{{ attemptCountText(activeTask) }}尝试</span>
+                <span class="rd-sh-elapsed">已用时 {{ taskElapsedText(activeTask.progress.elapsed) }}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- ③ 终态：结果横幅 + 修改结论/审查回滚 + 风险语句 + 执行记录 -->
+          <div v-else class="rd-sh-scroll">
+            <div class="rd-sh-body">
+              <div class="rd-sh-result" :class="'is-' + activeTask.status">
+                <div class="rd-sh-result-main">
+                  <span class="rd-sh-result-ico">{{ taskResultIcon(activeTask.status) }}</span>
+                  <div class="rd-sh-result-body">
+                    <div class="rd-sh-result-title">{{ taskResultTitle(activeTask) }}</div>
+                    <div v-if="taskResultSummary(activeTask)" class="rd-sh-result-text">{{ taskResultSummary(activeTask) }}</div>
+                  </div>
+                </div>
+                <div v-if="taskResidual(activeTask)" class="rd-sh-followup">
+                  <span class="rd-sh-followup-tag">新失败</span>
+                  <div class="rd-sh-followup-text">
+                    <template v-if="residualStepText(taskResidual(activeTask))">
+                      重跑停在<b>{{ residualStepText(taskResidual(activeTask)) }}</b><template v-if="residualErrorText(taskResidual(activeTask))">：{{ residualErrorText(taskResidual(activeTask)) }}</template>
+                    </template>
+                    <template v-else>{{ residualErrorText(taskResidual(activeTask)) || '重跑用例失败，没有更多错误信息。' }}</template>
+                    <span class="rd-sh-followup-note">这属于新问题，不是上一轮修复要解决的原因。</span>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="taskConclusionVisible(activeTask)" class="rd-sh-conclusion">
+                <div class="rd-sh-col">
+                  <div class="rd-sh-col-label">修改结论</div>
+                  <div class="rd-sh-col-row">
+                    <span class="rd-sh-col-tag" :class="taskModInfo(activeTask).cls">{{ taskModInfo(activeTask).tag }}</span>
+                    <span>{{ taskChangesSummary(activeTask) || '没有记录具体改动' }}</span>
+                  </div>
+                  <div class="rd-sh-col-row">
+                    <span class="rd-sh-col-tag" :class="taskVerifyInfo(activeTask).cls">{{ taskVerifyInfo(activeTask).tag }}</span>
+                    <span>{{ taskVerifyInfo(activeTask).text }}</span>
+                  </div>
+                  <div v-if="taskDecisionInfo(activeTask)" class="rd-sh-col-row">
+                    <span class="rd-sh-col-tag" :class="taskDecisionInfo(activeTask).cls">{{ taskDecisionInfo(activeTask).tag }}</span>
+                    <span>{{ taskDecisionInfo(activeTask).text }}</span>
+                  </div>
+                </div>
+                <div class="rd-sh-col">
+                  <div class="rd-sh-col-label">审查与回滚</div>
+                  <div class="rd-sh-col-row">
+                    <span class="rd-sh-col-tag" :class="taskReviewInfo(activeTask).cls">{{ taskReviewInfo(activeTask).tag }}</span>
+                    <span>{{ taskReviewInfo(activeTask).text }}</span>
+                  </div>
+                  <ul v-if="taskReviewInfo(activeTask).issues && taskReviewInfo(activeTask).issues.length" class="rd-sh-col-issues">
+                    <li v-for="(it, ii) in taskReviewInfo(activeTask).issues" :key="ii">{{ it }}</li>
+                  </ul>
+                  <div class="rd-sh-col-row">
+                    <span class="rd-sh-col-tag" :class="taskBackupInfo(activeTask).cls">{{ taskBackupInfo(activeTask).tag }}</span>
+                    <span>{{ taskBackupInfo(activeTask).text }}</span>
+                  </div>
+                  <div v-if="taskRisks(activeTask).length" class="rd-sh-col-row">
+                    <span class="rd-sh-col-tag is-warn">提示</span>
+                    <span>发现 {{ taskRisks(activeTask).length }} 处风险语句，已在下方标红并由 AI 解释，可手动撤销</span>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="taskRisks(activeTask).length" class="rd-sh-riskbox">
+                <div class="rd-sh-riskbox-head">
+                  <span class="rd-sh-riskbox-badge">风险语句</span>
+                  <span class="rd-sh-riskbox-title">{{ taskRisks(activeTask).length }} 处需要人工确认，可结合 AI 解释判断是否保留</span>
+                </div>
+                <div v-for="(r, ri) in taskRisks(activeTask)" :key="ri" class="rd-sh-risk-item">
+                  <div class="rd-sh-risk-top">
+                    <code v-if="r.code" class="rd-sh-risk-code">{{ r.code }}</code>
+                    <span class="rd-sh-risk-text">{{ r.text || '风险语句' }}</span>
+                  </div>
+                  <div class="rd-sh-risk-explain"><b>AI 解释：</b>{{ r.explanation || 'AI 未给出解释，请结合 diff 和失败场景确认是否确有必要。' }}</div>
+                  <div v-if="r.safer" class="rd-sh-risk-safer"><b>更稳建议：</b>{{ r.safer }}</div>
+                </div>
+              </div>
+
+              <div v-if="rollbackConflicts(activeTask).length" class="rd-sh-conflicts">
+                <div class="rd-sh-label">这些文件没有回滚成功（可能被外部改过，未覆盖）</div>
+                <ul class="rd-sh-list">
+                  <li v-for="(c, ci) in rollbackConflicts(activeTask)" :key="ci"><code>{{ c.path }}</code> · {{ c.reason }}</li>
+                </ul>
+              </div>
+
+              <div v-if="activeTask.attempts && activeTask.attempts.length" class="rd-sh-attempts">
+                <div class="rd-sh-label">{{ attemptsLabel(activeTask) }}</div>
+                <div v-for="a in activeTask.attempts" :key="a.no" class="rd-sh-attempt" :class="'is-' + (a.outcome || 'pending')">
+                  <button type="button" class="rd-sh-attempt-head" :aria-expanded="isAttemptOpen(activeTask, a)"
+                          @click="toggleAttempt(activeTask, a)">
+                    <span class="rd-sh-attempt-no">#{{ a.no }}</span>
+                    <span class="rd-sh-attempt-src">{{ attemptSourceText(a.source) }}</span>
+                    <span class="rd-sh-attempt-out">{{ attemptOutcomeText(a) }}</span>
+                    <span class="rd-sh-caret" :class="{ 'is-open': isAttemptOpen(activeTask, a) }">›</span>
+                  </button>
+                  <div v-if="isAttemptOpen(activeTask, a)" class="rd-sh-attempt-body">
+                    <div v-if="a.apply && a.apply.ok === false" class="rd-sh-att-line">
+                      <span class="rd-sh-att-k">应用</span><span class="is-bad">{{ a.apply.error || '应用失败' }}</span>
+                    </div>
+                    <div v-if="a.review" class="rd-sh-att-line">
+                      <span class="rd-sh-att-k">审查</span>
+                      <span :class="reviewVerdictClass(a.review)">{{ reviewVerdictText(a.review) }}</span>
+                    </div>
+                    <ul v-if="a.review && a.review.issues && a.review.issues.length" class="rd-sh-issues">
+                      <li v-for="(it, ii) in a.review.issues" :key="ii">{{ it }}</li>
+                    </ul>
+                    <div v-if="a.run" class="rd-sh-att-line">
+                      <span class="rd-sh-att-k">重跑</span>
+                      <span :class="runClass(a.run)">{{ runText(a.run) }}</span>
+                    </div>
+                    <div v-if="a.run && a.run.failed_step" class="rd-sh-att-line">
+                      <span class="rd-sh-att-k">失败步</span>
+                      <span class="is-bad">第 {{ a.run.failed_step.no }} 步{{ a.run.failed_step.name ? ' · ' + a.run.failed_step.name : '' }}</span>
+                    </div>
+                    <div v-if="a.run && (a.run.row_error || a.run.error)" class="rd-sh-att-err">{{ a.run.row_error || a.run.error }}</div>
+                    <div v-for="(d, di) in a.diffs || []" :key="di" class="rd-sh-diffbox">
+                      <div class="rd-sh-diff-head">
+                        <code>{{ d.file }}</code>
+                        <span class="rd-sh-plus">+{{ d.added || 0 }}</span>
+                        <span class="rd-sh-minus">-{{ d.removed || 0 }}</span>
+                      </div>
+                      <div class="rd-sh-diff">
+                        <div v-for="(line, li) in diffLines(d.unified)" :key="li" class="rd-sh-diff-line" :class="diffLineClass(line)">{{ line || ' ' }}</div>
+                      </div>
+                    </div>
+                    <div v-if="!a.diffs || !a.diffs.length" class="rd-sh-att-line">
+                      <span class="rd-sh-att-k">改动</span><span class="is-muted">{{ attemptChangesText(a) }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 底部操作固定：弹窗正文再长也不会把「执行修复 / 放弃」顶出屏幕。 -->
+          <footer class="rd-sh-foot">
+            <template v-if="activeTask.status === 'draft'">
+              <div class="rd-sh-note">
+                <input v-model="taskNote" class="rd-sh-note-input" type="text" maxlength="500"
+                       placeholder="补充要求（可选）：比如只改定位，不要动等待逻辑" @keyup.enter="startTask(activeTask)" />
+              </div>
+              <div class="rd-sh-acts">
+                <button type="button" class="rd-mini is-primary" :disabled="!!taskBusy" @click="startTask(activeTask)">
+                  {{ taskBusy === 'start-' + activeTask.id ? '启动中…' : '执行修复' }}
+                </button>
+                <button type="button" class="rd-mini" :disabled="!!taskBusy" @click="cancelTask(activeTask)">放弃</button>
+                <span class="rd-sh-hint">确认后会关闭当前调试现场并自动重跑该用例；一份任务书只执行一次，重跑发现问题会停下交给你决定，原问题未解决或异常才自动回滚</span>
+              </div>
+            </template>
+            <template v-else-if="activeTask.status === 'running'">
+              <div class="rd-sh-acts">
+                <button type="button" class="rd-mini is-danger" :disabled="taskBusy === 'cancel-' + activeTask.id || activeTask.cancel_requested"
+                        @click="cancelTask(activeTask)">{{ activeTask.cancel_requested ? '正在取消并回滚…' : '取消并回滚' }}</button>
+                <span class="rd-sh-hint">取消后会停止正在进行的验证运行，并自动回滚到修改前</span>
+              </div>
+            </template>
+            <template v-else>
+              <div class="rd-sh-acts">
+                <template v-if="activeTask.status === 'passed'">
+                  <button type="button" class="rd-mini is-primary" :disabled="!!taskBusy" @click="restartAfterHeal">重新调试</button>
+                  <button type="button" class="rd-mini is-danger" :disabled="!!taskBusy" @click="rollbackTask(activeTask)">撤销这次修复</button>
+                  <span class="rd-sh-hint">修改已保留；「撤销这次修复」会按备份恢复到修改前</span>
+                </template>
+                <template v-else-if="activeTask.status === 'fixed_with_followup'">
+                  <button type="button" class="rd-mini is-danger" :disabled="!!taskBusy" @click="rollbackTask(activeTask)">撤销这次修复</button>
+                  <button type="button" class="rd-mini" :disabled="!!taskBusy" @click="keepHeal(activeTask)">保留修复</button>
+                  <button type="button" class="rd-mini is-primary" :disabled="!!taskBusy" @click="continueHeal(activeTask)">
+                    {{ taskBusy === 'continue-' + activeTask.id ? '生成中…' : '继续修复新问题（生成新任务书）' }}
+                  </button>
+                  <span class="rd-sh-hint">保留会留下这次修改；继续不会自动改，先生成新任务书给你确认</span>
+                </template>
+                <template v-else-if="activeTask.status === 'applied_unverified'">
+                  <button type="button" class="rd-mini is-danger" :disabled="!!taskBusy" @click="rollbackTask(activeTask)">撤销修改</button>
+                  <span class="rd-sh-hint">修改已保留但还没验证；可以手动跑一次这条用例确认</span>
+                </template>
+                <template v-else-if="activeTask.status === 'rolled_back'">
+                  <button type="button" class="rd-mini is-primary" :disabled="!!taskBusy" @click="retryTask(activeTask)">再试一次</button>
+                  <span class="rd-sh-hint">用同一份改法重新生成任务书，再次确认后才会执行</span>
+                </template>
+                <template v-else>
+                  <button type="button" class="rd-mini" @click="closeTask(activeTask)">关闭</button>
+                </template>
+              </div>
+            </template>
+          </footer>
+        </section>
+      </div>
+    </Teleport>
+
+    <!-- 收起后的任务入口：仍在右下角显示进度/结果，点一下重新打开弹窗。 -->
+    <button v-if="minimizedTask" type="button" class="rd-sh-dock" :class="'is-' + minimizedTask.status"
+            :title="'打开自愈任务书：' + ((minimizedTask.brief && minimizedTask.brief.title) || '')"
+            @click="openTask(minimizedTask)">
+      <span class="rd-sh-dock-dot"></span>
+      <span class="rd-sh-dock-title">{{ dockTitle(minimizedTask) }}</span>
+      <span class="rd-sh-dock-text">
+        <template v-if="minimizedTask.status === 'running'">
+          {{ minimizedTask.progress.text || '执行中…' }} · {{ taskElapsedText(minimizedTask.progress.elapsed) }}
+        </template>
+        <template v-else-if="minimizedTask.status === 'fixed_with_followup'">仍有新失败 · {{ (minimizedTask.brief && minimizedTask.brief.title) || '查看' }}</template>
+        <template v-else>{{ taskStatusText(minimizedTask.status) }} · {{ (minimizedTask.brief && minimizedTask.brief.title) || '查看' }}</template>
+      </span>
+    </button>
 
     <div class="rd-body">
       <aside class="rd-side" :class="{ 'is-wide': sideExpanded }">
@@ -765,6 +1073,26 @@ async function copyLocator(text) {
     ElMessage.warning('复制失败，请手动选中复制')
   }
 }
+async function copyCommand(text) {
+  const value = String(text || '')
+  if (!value) return
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value)
+    } else {
+      const box = document.createElement('textarea')
+      box.value = value
+      box.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;'
+      document.body.appendChild(box)
+      box.select()
+      document.execCommand('copy')
+      box.remove()
+    }
+    ElMessage.success('已复制命令')
+  } catch (error) {
+    ElMessage.warning('复制失败，请手动选中复制')
+  }
+}
 async function togglePick() {
   if (!runId.value || pickBusy.value) return
   const next = pickOn.value ? 'stop' : 'start'
@@ -1189,7 +1517,7 @@ watch(shotUrl, () => { shotBroken.value = false })
 const shotTip = computed(() => (analysis.value?.vision === false
   ? '失败时的画面。当前模型没有开启图片输入，这次结论只依据文字'
   : '失败时的画面，AI 分析参考的就是这一张；点开看原图'))
-// 后端按「失败前几步完成后 + 失败瞬间」的顺序给 shots，这里拼成可点的缩略图。
+// 后端只给失败瞬间这一张（老记录可能还带步骤图），这里拼成可点的缩略图。
 const aiShots = computed(() => {
   const list = analysis.value?.shots
   if (!Array.isArray(list) || !list.length || !runId.value) return []
@@ -1208,7 +1536,7 @@ const toolCallsTip = computed(() => (analysis.value?.tool_calls || [])
   .join(' → '))
 const analysisHint = computed(() => (analyzing.value || analysisRunning.value
   ? '正在分析，别重复点'
-  : '让模型看这一步的错误、脚本原文和失败前几步截图；页面还在时会直接查元素、验证定位，给出原因和可一键执行的改法'))
+  : '让模型看这一步的错误、脚本原文和失败瞬间截图；页面还在时会直接查元素、验证定位，给出原因和可一键执行的改法'))
 
 // ---------- AI 改法：结构化 patch 的展示与执行 ----------
 // 只有带 patch（文件 + 行 + 原文/新内容）的改法才可执行；执行走 /apply-fix，
@@ -1417,6 +1745,602 @@ async function analyzeFailure() {
   }
 }
 
+// ---------- 自愈 Agent：任务书 → 自动修复 → 重跑验证 → 定稿 / 回滚 ----------
+// 任务书只读：点「生成任务书」不改文件；确认「执行修复」后由后端 agent 线程
+// 备份 → 应用 → 审查（只提示）→ 重跑失败用例；一份任务书只执行一次，
+// 通过或原问题已解决但仍有新失败则保留修改，原问题未解决 / 取消 / 异常自动回滚。
+// 前端只负责展示与轮询：任务状态落在后端 JSON 里，刷新页面按 run 重新加载。
+const fixTasks = ref([])
+const activeTaskId = ref('')
+const taskBusy = ref('')
+const taskNote = ref('')
+const taskExpanded = ref({})
+// 用户点过「保留修复」的任务：只在当前页面会话里从右下角入口隐藏，不改后端记录。
+const keptTaskIds = ref([])
+let taskPollTimer = null
+let tasksForRun = ''
+
+const TASK_TERMINAL = ['passed', 'rolled_back', 'cancelled', 'applied_unverified', 'fixed_with_followup', 'failed']
+const TASK_STATUS_TEXT = {
+  draft: '待确认', running: '执行中', passed: '已通过', rolled_back: '已回滚',
+  cancelled: '已取消', applied_unverified: '未验证', fixed_with_followup: '修复已生效', failed: '失败',
+}
+const TASK_STEPS = [
+  { key: 'backup', label: '备份' },
+  { key: 'apply', label: '应用修改' },
+  { key: 'review', label: '审查改动' },
+  { key: 'verify', label: '运行验证' },
+  { key: 'done', label: '判定' },
+]
+const TASK_STAGE_INDEX = { backup: 0, apply: 1, review: 2, verify: 3, revise: 3, done: 4 }
+
+const activeTask = computed(() => fixTasks.value.find(t => t.id === activeTaskId.value) || null)
+// 弹窗收起后仍留一个右下角入口：优先执行中的，其次待确认的，最后是最近一次终态结果。
+const minimizedTask = computed(() => {
+  if (activeTaskId.value || !fixTasks.value.length) return null
+  const live = fixTasks.value.filter(t => !keptTaskIds.value.includes(t.id))
+  if (!live.length) return null
+  const running = live.filter(t => t.status === 'running')
+  if (running.length) return running[running.length - 1]
+  const drafts = live.filter(t => t.status === 'draft')
+  if (drafts.length) return drafts[drafts.length - 1]
+  return live[live.length - 1]
+})
+// 验证重跑一开始旧调试现场（浏览器）就被收掉了；旧 run 的 state.json 仍是 failed/browser=open，
+// 靠任务记录判断「是否已经接管」，免得横幅继续说「浏览器窗口还开着」。
+const healVerifyStarted = computed(() => fixTasks.value.some(t =>
+  (t.attempts || []).some(a => a.run)
+  || (t.status === 'running' && t.progress && t.progress.stage === 'verify')
+  || ['passed', 'applied_unverified', 'fixed_with_followup'].includes(t.status)))
+
+function isTaskTerminal(status) { return TASK_TERMINAL.includes(status) }
+function taskStatusText(status) { return TASK_STATUS_TEXT[status] || status || '' }
+// 一条改法可能先后生成多份任务书（回滚后「再试一次」）：列表行上的徽标取最新一份。
+function taskOfFix(index) {
+  const list = fixTasks.value.filter(t => t.fix_index === index)
+  return list.length ? list[list.length - 1] : null
+}
+const taskHint = computed(() => {
+  if (!canApplyFix.value) return '调试正在执行，先暂停或停止再生成任务书'
+  if (editing.value && dirty.value) return '当前有未保存的编辑草稿，先保存或取消编辑再生成'
+  return '生成任务书：先看真实 diff 和验证方式，确认后才改文件'
+})
+
+function upsertTask(task) {
+  if (!task || !task.id) return
+  const list = fixTasks.value.slice()
+  const idx = list.findIndex(t => t.id === task.id)
+  if (idx >= 0) list[idx] = task
+  else list.push(task)
+  fixTasks.value = list
+}
+
+function openTask(task) {
+  if (!task) return
+  activeTaskId.value = task.id
+  taskNote.value = task.note || ''
+  if (fixTasks.value.some(t => t.status === 'running')) startTaskPoll()
+}
+function closeTask(task) {
+  if (task && task.status === 'running') return
+  if (!task || activeTaskId.value === task.id) activeTaskId.value = ''
+}
+// 收起不是取消/放弃：不改后端任务状态，只关闭弹窗，右下角入口可随时再打开。
+function minimizeTask(task) {
+  if (!task || taskBusy.value) return
+  if (activeTaskId.value === task.id) activeTaskId.value = ''
+}
+function dismissTask(task) {
+  if (!task || taskBusy.value) return
+  if (isTaskTerminal(task.status)) closeTask(task)
+  else minimizeTask(task)
+}
+
+async function createTask(index, note) {
+  if (!runId.value || taskBusy.value === 'new-' + index) return
+  if (!canApplyFix.value) {
+    ElMessage.warning('调试正在执行，先暂停或停止再生成任务书')
+    return
+  }
+  if (editing.value && dirty.value) {
+    ElMessage.warning('当前有未保存的编辑草稿，先保存或取消编辑再生成任务书')
+    return
+  }
+  taskBusy.value = 'new-' + index
+  try {
+    const payload = { index, note: typeof note === 'string' ? note : '' }
+    const { data } = await api.createFixTask(runId.value, payload)
+    if (!data || !data.id) throw new Error('生成任务书失败')
+    upsertTask(data)
+    activeTaskId.value = data.id
+    taskNote.value = data.note || ''
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    taskBusy.value = ''
+  }
+}
+
+async function startTask(task) {
+  if (!task || !runId.value || task.status !== 'draft' || taskBusy.value) return
+  if (!canApplyFix.value) {
+    ElMessage.warning('调试正在执行，先暂停或停止再执行修复')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      '执行修复会结束当前暂停的调试现场（浏览器关闭），并自动重跑该用例验证。'
+      + '流程：备份 → 应用修改 → 审查改动 → 重跑验证；一份任务书只执行一次，'
+      + '重跑若原问题已解决但出现新失败会保留修改交给你决定；原问题未解决、取消或异常会自动回滚到修改前。',
+      '执行自愈修复',
+      { type: 'warning', confirmButtonText: '执行修复', cancelButtonText: '取消' }
+    )
+  } catch { return }
+  taskBusy.value = 'start-' + task.id
+  try {
+    let cur = task
+    const note = (taskNote.value || '').trim()
+    if (note !== (task.note || '')) {
+      // 补充要求通过同一个 draft 写回：后端复用未开始的任务书并更新 note，不会新建任务。
+      const { data } = await api.createFixTask(runId.value, { index: task.fix_index, note })
+      if (data && data.id) { cur = data; upsertTask(data) }
+    }
+    const { data } = await api.startFixTask(runId.value, cur.id)
+    upsertTask(data || { ...cur, status: 'running' })
+    activeTaskId.value = cur.id
+    startTaskPoll()
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    taskBusy.value = ''
+  }
+}
+
+async function cancelTask(task) {
+  if (!task || !runId.value) return
+  if (taskBusy.value === 'cancel-' + task.id) return
+  const running = task.status === 'running'
+  if (running) {
+    try {
+      await ElMessageBox.confirm(
+        '取消后会停止正在进行的验证运行，并自动回滚到修改前。',
+        '取消并回滚',
+        { type: 'warning', confirmButtonText: '取消并回滚', cancelButtonText: '继续执行' }
+      )
+    } catch { return }
+  }
+  taskBusy.value = 'cancel-' + task.id
+  try {
+    const { data } = await api.cancelFixTask(runId.value, task.id)
+    if (data && data.id) upsertTask(data)
+    if (running) {
+      startTaskPoll()
+      ElMessage.info('正在取消并回滚…')
+    } else {
+      ElMessage.info('已放弃任务书，没有改动任何文件')
+    }
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    taskBusy.value = ''
+  }
+}
+
+async function rollbackTask(task) {
+  if (!task || !runId.value || taskBusy.value) return
+  const text = task.status === 'passed'
+    ? '撤销这次修复，把文件和环境恢复成修改前的内容？撤销后要重新调试才会用回旧脚本。'
+    : '撤销这次修复，把文件和环境恢复成修改前的内容？'
+  try {
+    await ElMessageBox.confirm(text, '撤销这次修复', {
+      type: 'warning', confirmButtonText: '撤销修改', cancelButtonText: '取消',
+    })
+  } catch { return }
+  taskBusy.value = 'rollback-' + task.id
+  try {
+    const { data } = await api.rollbackFixTask(runId.value, task.id)
+    if (data && data.id) upsertTask(data)
+    await refreshTaskFiles(data || task)
+    ElMessage.success((data && data.result && data.result.message) || '已撤销修改，文件恢复为修改前内容')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    taskBusy.value = ''
+  }
+}
+
+async function retryTask(task) {
+  if (!task) return
+  await createTask(task.fix_index, task.note || '')
+}
+
+// 「保留修复」只是确认保留当前修改，不回滚也不再改文件。
+function keepHeal(task) {
+  if (!task) return
+  if (!keptTaskIds.value.includes(task.id)) keptTaskIds.value = [...keptTaskIds.value, task.id]
+  if (activeTaskId.value === task.id) activeTaskId.value = ''
+  ElMessage.success('已保留这次修复，不再改动文件')
+}
+
+// 「继续修复新问题」只生成下一份 draft 任务书（只读，不执行），仍需用户再次确认。
+async function continueHeal(task) {
+  if (!task || !runId.value || taskBusy.value) return
+  taskBusy.value = 'continue-' + task.id
+  try {
+    const { data } = await api.continueFixTask(runId.value, task.id, { note: (taskNote.value || '').trim() })
+    if (!data || !data.id) throw new Error('生成后续任务书失败')
+    upsertTask(data)
+    activeTaskId.value = data.id
+    taskNote.value = data.note || ''
+    ElMessage.success('已生成后续任务书，确认后才会执行')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    taskBusy.value = ''
+  }
+}
+
+async function restartAfterHeal() {
+  await restart({ keepBreaks: false })
+}
+
+// 执行/回滚/取消之后：把任务涉及的文件从磁盘重新读一遍，代码视图不会停在旧内容上。
+async function refreshTaskFiles(task) {
+  const files = new Set()
+  for (const ch of (task && task.brief && task.brief.changes) || []) {
+    if (ch.kind === 'patch' && ch.file) files.add(ch.file)
+    else if (ch.action && ch.action.to) files.add(ch.action.to)
+  }
+  // 旧修订或后续任务可能改到任务书之外的 writable 文件：执行记录和最终结果里的 diff 也算上。
+  for (const a of (task && task.attempts) || []) {
+    for (const d of a.diffs || []) if (d.file) files.add(d.file)
+  }
+  for (const d of (task && task.result && task.result.diffs) || []) if (d.file) files.add(d.file)
+  for (const f of files) await refreshAfterFix(f)
+  await loadCode()
+}
+
+async function loadTasks() {
+  const rid = runId.value
+  if (!rid) {
+    tasksForRun = ''
+    fixTasks.value = []
+    activeTaskId.value = ''
+    taskNote.value = ''
+    keptTaskIds.value = []
+    stopTaskPoll()
+    return
+  }
+  if (tasksForRun !== rid) {
+    tasksForRun = rid
+    fixTasks.value = []
+    activeTaskId.value = ''
+    taskNote.value = ''
+    keptTaskIds.value = []
+    stopTaskPoll()
+  }
+  try {
+    const { data } = await api.listFixTasks(rid)
+    if (runId.value !== rid) return
+    const items = (data && data.items) || []
+    fixTasks.value = items
+    if (!items.length) { activeTaskId.value = ''; return }
+    const cur = items.find(t => t.id === activeTaskId.value)
+    if (!cur) {
+      // 刷新/重进页面：执行中、待确认的任务自动打开；历史终态只放在右下角入口，不自动弹窗打扰。
+      const running = items.filter(t => t.status === 'running')
+      const drafts = items.filter(t => t.status === 'draft')
+      const pick = running.length ? running[running.length - 1] : (drafts.length ? drafts[drafts.length - 1] : null)
+      activeTaskId.value = pick ? pick.id : ''
+      taskNote.value = pick ? (pick.note || '') : ''
+    }
+    if (items.some(t => t.status === 'running')) startTaskPoll()
+  } catch (error) {
+    // 任务列表读不到不该打断调试主流程；重新进入页面或下一轮操作时会再读。
+  }
+}
+
+function stopTaskPoll() {
+  if (taskPollTimer) { clearInterval(taskPollTimer); taskPollTimer = null }
+}
+function startTaskPoll() {
+  stopTaskPoll()
+  taskPollTimer = setInterval(pollRunningTasks, 1000)
+}
+async function pollRunningTasks() {
+  const rid = runId.value
+  if (!rid) { stopTaskPoll(); return }
+  const running = fixTasks.value.filter(t => t.status === 'running')
+  if (!running.length) { stopTaskPoll(); return }
+  for (const item of running) {
+    try {
+      const { data } = await api.getFixTask(rid, item.id)
+      if (runId.value !== rid) return
+      if (!data || !data.id) continue
+      const prev = fixTasks.value.find(t => t.id === item.id)
+      upsertTask(data)
+      if (isTaskTerminal(data.status)) await onTaskFinished(prev, data)
+    } catch (error) {
+      if (error && error.response && error.response.status === 404) {
+        fixTasks.value = fixTasks.value.filter(t => t.id !== item.id)
+        if (activeTaskId.value === item.id) activeTaskId.value = ''
+      }
+      // 网络抖动：下一轮再试。
+    }
+  }
+  if (!fixTasks.value.some(t => t.status === 'running')) stopTaskPoll()
+}
+
+async function onTaskFinished(prev, task) {
+  if (!task) return
+  await refreshTaskFiles(task)
+  if (prev && prev.status === 'running') {
+    const status = task.status
+    const msg = (task.result && task.result.message) || ''
+    if (status === 'passed') ElMessage.success(msg || '已修改并通过重跑验证')
+    else if (status === 'fixed_with_followup') ElMessage.warning(msg || '原问题已解决，但用例仍有新失败，修改已保留')
+    else if (status === 'applied_unverified') ElMessage.warning(msg || '修改已应用，但验证运行没能跑起来')
+    else if (status === 'rolled_back') ElMessage.warning(msg || '没有通过验证，已恢复原文件')
+    else if (status === 'cancelled') ElMessage.info(msg || '已取消并回滚到修改前')
+    else if (status === 'failed') ElMessage.error(msg || '自愈任务失败')
+  }
+  // 旧调试现场可能已经被验证运行收掉（state 变 stopped），重新读一次页面状态。
+  refresh()
+}
+
+function taskElapsedText(sec) {
+  const n = Number(sec)
+  if (!Number.isFinite(n) || n < 0) return '0s'
+  if (n < 60) return `${Math.round(n)}s`
+  const m = Math.floor(n / 60)
+  const s = Math.round(n - m * 60)
+  return `${m}m${String(s).padStart(2, '0')}s`
+}
+function taskStepState(task, key) {
+  const stage = (task && task.progress && task.progress.stage) || ''
+  if (stage === 'done') return 'done'
+  if (stage === 'rollback') return 'pending'
+  const cur = TASK_STAGE_INDEX[stage]
+  if (cur == null) return 'pending'
+  const idx = TASK_STEPS.findIndex(s => s.key === key)
+  if (idx < cur) return 'done'
+  if (idx === cur) return 'active'
+  return 'pending'
+}
+function taskMaxAttempts(task) {
+  const n = Number(task && task.progress && task.progress.max_attempts)
+  if (Number.isFinite(n) && n > 0) return n
+  const count = (task && task.attempts && task.attempts.length) || 0
+  return Math.max(1, count)
+}
+function attemptCountText(task) {
+  const n = Number(task && task.progress && task.progress.attempt) || 0
+  const max = taskMaxAttempts(task)
+  return max > 1 ? `第 ${n}/${max} 次` : `第 ${n} 次`
+}
+function attemptsLabel(task) {
+  const count = (task && task.attempts && task.attempts.length) || 0
+  const max = taskMaxAttempts(task)
+  return max > 1 ? `尝试记录（${count} / ${max}）` : `执行记录（${count} 次）`
+}
+function attemptSourceText(source) {
+  if (source === 'revision') return 'AI 修订'
+  if (source === 'followup') return '后续任务书'
+  return '任务书初版'
+}
+function taskResultTitle(task) {
+  const r = (task && task.result) || {}
+  if (r.headline) return r.headline
+  const s = task && task.status
+  if (s === 'passed') return '已修改并通过重跑验证'
+  if (s === 'fixed_with_followup') return '原问题已解决，但用例仍未通过'
+  if (s === 'rolled_back') return '已恢复原文件'
+  if (s === 'cancelled') return '已取消'
+  if (s === 'applied_unverified') return '修改已应用，但还没验证'
+  if (s === 'failed') return '任务失败'
+  return taskStatusText(s)
+}
+function taskResultSummary(task) {
+  const r = (task && task.result) || {}
+  return r.summary || r.message || ''
+}
+function taskResultIcon(status) {
+  if (status === 'passed' || status === 'fixed_with_followup') return '✓'
+  if (status === 'applied_unverified') return '!'
+  if (status === 'failed') return '✕'
+  if (status === 'rolled_back') return '↩'
+  if (status === 'cancelled') return '–'
+  return '·'
+}
+function taskResidual(task) {
+  if (!task || task.status !== 'fixed_with_followup') return null
+  const r = task.result && task.result.residual
+  if (!r || typeof r !== 'object') return null
+  const step = r.failed_step || {}
+  if (!r.error && !r.run_error && !r.row_error && !step.no && !step.name) return null
+  return r
+}
+function residualStepText(residual) {
+  const step = (residual && residual.failed_step) || {}
+  if (!step.no && !step.name) return ''
+  return `第 ${step.no || '?'} 步${step.name ? '「' + step.name + '」' : ''}`
+}
+function residualErrorText(residual) {
+  const text = String((residual && (residual.error || residual.run_error || residual.row_error)) || '').trim()
+  return text.length > 320 ? text.slice(0, 320) + '…' : text
+}
+function taskRisks(task) {
+  const list = task && task.result && task.result.risks
+  return Array.isArray(list) ? list : []
+}
+function taskChanges(task) {
+  const brief = (task && task.brief) || {}
+  if (Array.isArray(brief.changes) && brief.changes.length) return brief.changes
+  const first = (task && task.attempts && task.attempts[0]) || {}
+  return Array.isArray(first.changes) ? first.changes : []
+}
+function taskChangesSummary(task) {
+  return taskChanges(task).map(ch => {
+    const summary = String((ch && ch.summary) || '').trim()
+    if (summary) return summary
+    if (ch && ch.action) return changeKindText(ch.kind) + ' ' + (ch.action.to || ch.action.name || '')
+    return String((ch && ch.file) || '').trim()
+  }).filter(Boolean).join('；')
+}
+function taskConclusionVisible(task) {
+  if (!task || !task.result) return false
+  const r = task.result
+  return !!(r.headline || r.summary || typeof r.resolved === 'boolean' || r.review || (Array.isArray(r.risks) && r.risks.length))
+}
+function taskModInfo(task) {
+  const s = task && task.status
+  if (['passed', 'fixed_with_followup', 'applied_unverified'].includes(s)) return { tag: '已生效', cls: 'is-good' }
+  if (s === 'rolled_back' || s === 'cancelled') return { tag: '已撤销', cls: 'is-muted' }
+  return { tag: '未生效', cls: 'is-muted' }
+}
+function taskVerifyInfo(task) {
+  const r = (task && task.result) || {}
+  const s = task && task.status
+  if (s === 'passed') return { tag: '已验证', cls: 'is-good', text: '用例重跑通过，原失败步骤已通过' }
+  if (s === 'fixed_with_followup') return { tag: '已验证', cls: 'is-good', text: '原失败原因已消除，重跑已越过原失败点' }
+  if (s === 'applied_unverified') return { tag: '未验证', cls: 'is-warn', text: '修改已应用，但验证运行没有完成' }
+  if (s === 'rolled_back') {
+    if (r.headline === '已撤销这次修复') return { tag: '已撤销', cls: 'is-muted', text: '修复已手动撤销，文件和环境已恢复' }
+    if (r.resolved === false) return { tag: '未解决', cls: 'is-bad', text: '重跑仍是原来的失败原因，修改未保留' }
+    return { tag: '未通过', cls: 'is-warn', text: '没有通过验证，已恢复原文件' }
+  }
+  if (s === 'cancelled') return { tag: '已取消', cls: 'is-muted', text: '没有完成验证，修改已恢复' }
+  if (s === 'failed') return { tag: '未完成', cls: 'is-bad', text: '任务异常结束，没有可用的验证结果' }
+  return { tag: '结果', cls: 'is-muted', text: taskResultSummary(task) }
+}
+function taskDecisionInfo(task) {
+  const s = task && task.status
+  if (s === 'fixed_with_followup') return { tag: '待决定', cls: 'is-warn', text: '用例仍被新问题阻塞，保留或继续修复由你决定' }
+  if (s === 'passed') return { tag: '已定稿', cls: 'is-good', text: '修改已保存，可重新调试或手动撤销' }
+  if (s === 'applied_unverified') return { tag: '待确认', cls: 'is-warn', text: '修改已保留，可手动跑一次确认或撤销' }
+  if (s === 'rolled_back') return { tag: '已回滚', cls: 'is-muted', text: '文件和环境已恢复为修改前' }
+  if (s === 'cancelled') return { tag: '已取消', cls: 'is-muted', text: '已停止运行并回滚到修改前' }
+  if (s === 'failed') return { tag: '未完成', cls: 'is-bad', text: '任务异常结束，未留下有效修复' }
+  return null
+}
+function taskReviewInfo(task) {
+  const r = (task && task.result) || {}
+  const review = r.review
+  if (!review) return { tag: '审查', cls: 'is-muted', text: '这次任务没有保留审查结论', issues: [] }
+  const issues = Array.isArray(review.issues) ? review.issues.filter(Boolean) : []
+  if (review.verdict === 'approve') return { tag: '审查', cls: 'is-good', text: 'reviewer 通过，未发现绕过失败的修改', issues }
+  if (review.verdict === 'flag') return { tag: '审查', cls: 'is-warn', text: '有审查意见（仅提示，不拦截运行）', issues }
+  if (review.verdict === 'skipped') return { tag: '审查', cls: 'is-muted', text: '未完成 AI 审查' + (review.error ? '：' + review.error : ''), issues }
+  return { tag: '审查', cls: 'is-muted', text: review.verdict || '没有审查结论', issues }
+}
+function taskBackupInfo(task) {
+  const s = task && task.status
+  const rb = task && task.result && task.result.rollback
+  if (rb && Array.isArray(rb.conflicts) && rb.conflicts.length) {
+    return { tag: '回滚', cls: 'is-bad', text: `有 ${rb.conflicts.length} 个文件未回滚成功，详见下方` }
+  }
+  if (['passed', 'fixed_with_followup', 'applied_unverified'].includes(s)) {
+    return { tag: '回滚', cls: 'is-good', text: '执行前已保存备份，可随时撤销这次修复' }
+  }
+  if (s === 'rolled_back') return { tag: '回滚', cls: 'is-good', text: '已按备份恢复原文件和环境' }
+  if (s === 'cancelled') return { tag: '回滚', cls: 'is-good', text: '已取消并按备份恢复原文件' }
+  if (s === 'failed') return { tag: '回滚', cls: 'is-muted', text: '任务失败，没有留下需要撤销的修改' }
+  return { tag: '回滚', cls: 'is-muted', text: '执行前会自动备份' }
+}
+function attemptOutcomeText(a) {
+  const out = (a && a.outcome) || ''
+  const map = {
+    passed: '通过，已定稿',
+    fixed_with_followup: '原问题已解决，仍有新失败',
+    failed: '重跑失败',
+    rejected: '审查拦截，未运行（旧流程）',
+    apply_failed: '应用失败，未运行',
+    unverified: '环境问题，未完成验证',
+    error: '环境问题，未完成验证',
+  }
+  return map[out] || out || '进行中'
+}
+function reviewVerdictText(review) {
+  if (!review) return ''
+  if (review.verdict === 'approve') return '通过'
+  if (review.verdict === 'flag') return '有审查意见（仅提示）'
+  if (review.verdict === 'skipped') return '未审查' + (review.error ? `（${review.error}）` : '')
+  return review.verdict || ''
+}
+function reviewVerdictClass(review) {
+  if (!review) return ''
+  if (review.verdict === 'approve') return 'is-good'
+  if (review.verdict === 'flag') return 'is-warn'
+  return 'is-muted'
+}
+function runClass(run) {
+  const s = run && run.status
+  if (s === 'passed') return 'is-good'
+  if (['env_error', 'error', 'timeout', 'cancelled'].includes(s)) return 'is-warn'
+  return 'is-bad'
+}
+function dockTitle(task) {
+  const s = task && task.status
+  if (s === 'running') return '自愈修复中'
+  if (s === 'draft') return '任务书待确认'
+  if (s === 'fixed_with_followup') return '修复已生效 · 待决定'
+  return '自愈任务'
+}
+function runText(run) {
+  if (!run) return ''
+  const map = { passed: '通过', failed: '失败', env_error: '环境错误', error: '运行异常', cancelled: '已取消', timeout: '超时' }
+  let text = map[run.status] || run.status || ''
+  if (run.elapsed) text += ` · 用时 ${taskElapsedText(run.elapsed)}`
+  return text
+}
+function attemptChangesText(a) {
+  const list = (a && a.changes) || []
+  return list.map(c => c.summary).filter(Boolean).join('；') || '（没有可展示的 diff）'
+}
+function rollbackConflicts(task) {
+  const rb = task && task.result && task.result.rollback
+  return (rb && rb.conflicts) || []
+}
+function diffLines(text) {
+  return String(text || '').replace(/\r\n/g, '\n').split('\n')
+}
+function diffLineClass(line) {
+  if (line.startsWith('+++') || line.startsWith('---')) return 'is-file'
+  if (line.startsWith('@@')) return 'is-hunk'
+  if (line.startsWith('+')) return 'is-add'
+  if (line.startsWith('-')) return 'is-del'
+  return 'is-ctx'
+}
+function changeKindText(kind) {
+  if (kind === 'patch') return '改脚本'
+  if (kind === 'copy_file') return '复制文件'
+  if (kind === 'install_library') return '安装库'
+  return kind || '修改'
+}
+function changeTarget(ch) {
+  if (!ch) return ''
+  if (ch.kind === 'patch') return ch.file || ''
+  const a = ch.action || {}
+  if (a.kind === 'copy_file') return `${a.from || ''} → ${a.to || ''}`
+  if (a.kind === 'install_library') {
+    if (a.source) return a.source
+    return `${a.name || ''}${a.version ? `==${a.version}` : ''}`
+  }
+  return ch.summary || ''
+}
+function attemptKey(taskId, no) { return `${taskId}:${no}` }
+// 默认展开最后一次尝试：失败原因和 diff 一眼能看到，前面的尝试点一下再展开。
+function isAttemptOpen(task, a) {
+  const key = attemptKey(task.id, a.no)
+  if (key in taskExpanded.value) return !!taskExpanded.value[key]
+  const list = task.attempts || []
+  return list.length > 0 && a.no === list[list.length - 1].no
+}
+function toggleAttempt(task, a) {
+  const key = attemptKey(task.id, a.no)
+  taskExpanded.value = { ...taskExpanded.value, [key]: !isAttemptOpen(task, a) }
+}
+
 const doneCount = computed(() => (state.value.steps || [])
   .filter(item => item.status === 'ok' || item.status === 'failed').length)
 
@@ -1443,6 +2367,9 @@ const STAGE_TEXT = {
 const failTitle = computed(() => STAGE_TEXT[state.value.stage]
   || `第 ${state.value.current || '?'} 步失败`)
 const failHint = computed(() => {
+  if (healVerifyStarted.value) {
+    return '旧调试现场已被自愈验证运行收掉（浏览器已关闭）；修复进度和重跑结果见下方任务卡片。'
+  }
   const stage = state.value.stage || ''
   if (stage.endsWith('setup')) {
     return '前置挂了，用例主体一步都没执行，收尾也还没跑，所以窗口还在。'
@@ -2150,6 +3077,8 @@ watch(() => state.value.file, () => {
   loadCode()
 })
 
+watch(runId, () => { loadTasks() })
+
 onMounted(async () => {
   if (!runId.value) {
     ElMessage.warning('没有调试会话，先回执行页选一条用例')
@@ -2160,6 +3089,7 @@ onMounted(async () => {
   document.addEventListener('click', onPickDocClick, true)
   const data = await refresh()
   if (data) await loadCode()
+  await loadTasks()
   startPoll()
   // 窄屏的步骤条是横向滚动的：首屏就把当前步滚进可视区，否则停在第 5 步时
   // 打开看到的还是前两步，得自己往右拖。
@@ -2175,6 +3105,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   document.removeEventListener('click', onPickDocClick, true)
   stopPoll()
+  stopTaskPoll()
   // 调试栏只是一个展示窗口：关掉它不该把还在跑的调试一起掐死，主界面那边还要继续
   // 单步。真正结束调试的入口是主窗口的「退出」，或者调试栏上的「退出拼接」（它会先
   // 恢复浏览器、再关窗口）。
@@ -2359,7 +3290,7 @@ onBeforeUnmount(() => {
 }
 /* 失败截图缩略图：24px 见方，只证明「分析时看的是这张」，要看细节点开原图。
    放头行是为了不把面板撑高——用户要的是结论，不是一张图占掉三行。 */
-/* 多张截图并排（失败前几步 + 失败瞬间）。最多 4 张 × 24px，仍只占头行一排。 */
+/* 截图缩略图（现在只有失败瞬间这一张，老记录可能带多张）。仍只占头行一排。 */
 .rd-ai-shots { flex: none; display: flex; align-items: center; gap: 4px; }
 .rd-ai-shot {
   flex: none; width: 24px; height: 24px; border-radius: 4px; overflow: hidden;
@@ -2414,6 +3345,18 @@ onBeforeUnmount(() => {
   border-radius: 4px; vertical-align: 1px; white-space: nowrap;
   color: var(--muted); background: var(--bg-sunken); border: 1px solid var(--line-faint);
 }
+/* 仅建议也能带一条可直接复制的手工命令（缺库 pip install 等），避免只给包名让用户自己拼。 */
+.rd-ai-command {
+  margin-top: 5px; display: flex; align-items: flex-start; gap: 8px;
+  padding: 6px 8px; border: 1px solid var(--line-soft); border-radius: 6px;
+  background: var(--bg-sunken);
+}
+.rd-ai-command-k { flex: none; font-size: 11px; line-height: 1.8; color: var(--muted); }
+.rd-ai-command-text {
+  flex: 1; min-width: 0; font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 11.5px; line-height: 1.8; color: var(--ink); white-space: pre-wrap; word-break: break-all;
+}
+.rd-ai-command-copy { flex: none; }
 /* 结构化改法卡片：文件/行号 + 红绿 diff + 执行按钮。纯方向建议不渲染这块。 */
 .rd-ai-patch {
   margin-top: 5px;
@@ -3097,4 +4040,352 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .rd-rail-open:hover { border-color: var(--accent); color: var(--accent); }
+/* ---------- 自愈 Agent：任务书 / 进度 / 结果弹窗 ---------- */
+/* 居中弹窗，不再挤在纵向页面底部：正文独立滚动，底部操作固定可见。
+   不依赖 state.status === 'failed'：验证重跑会把旧调试现场收掉，任务书要一直在。 */
+.rd-sh-mask {
+  position: fixed; inset: 0; z-index: 1900;
+  display: flex; align-items: center; justify-content: center;
+  padding: 12px; background: rgba(16, 24, 40, .46);
+}
+.rd-sh-dialog {
+  display: flex; flex-direction: column;
+  width: min(880px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  overflow: hidden;
+  border: 1px solid var(--line-soft);
+  border-top: 3px solid var(--accent);
+  border-radius: 14px;
+  background: var(--bg-card);
+  box-shadow: 0 24px 64px rgba(16, 24, 40, .28);
+}
+.rd-sh-dialog.is-passed, .rd-sh-dialog.is-fixed_with_followup { border-top-color: var(--ok); }
+.rd-sh-dialog.is-rolled_back, .rd-sh-dialog.is-cancelled { border-top-color: var(--muted); }
+.rd-sh-dialog.is-applied_unverified { border-top-color: var(--warn); }
+.rd-sh-dialog.is-failed { border-top-color: var(--danger); }
+
+.rd-sh-head {
+  flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 11px 16px; border-bottom: 1px solid var(--line-soft);
+  background: var(--bg-card);
+}
+.rd-sh-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+.rd-sh-scroll {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 12px 16px 14px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.rd-sh-scroll > .rd-sh-body { margin-top: 0; }
+.rd-sh-foot {
+  flex: none; display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 16px 12px; border-top: 1px solid var(--line-soft);
+  background: var(--bg-card);
+}
+.rd-sh-name {
+  min-width: 0; max-width: 46%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12.5px; color: var(--ink-2);
+}
+.rd-sh-meta {
+  margin-left: auto; font-size: 11.5px; color: var(--muted);
+  font-family: var(--mono, ui-monospace, monospace); white-space: nowrap;
+}
+.rd-sh-x {
+  flex: none; width: 22px; height: 22px; line-height: 1;
+  border: 0; border-radius: 6px; background: transparent;
+  color: var(--muted); font-size: 15px; cursor: pointer;
+}
+.rd-sh-x:hover { background: var(--bg-sunken); color: var(--ink); }
+
+/* 状态徽标：任务书头部与 AI 改法行里共用（后者可点，重新打开任务卡片）。 */
+.rd-sh-chip {
+  flex: none;
+  display: inline-block;
+  padding: 0 6px; border: 0; border-radius: 4px;
+  font-family: inherit; font-size: 10.5px; line-height: 1.7;
+  background: var(--bg-sunken); color: var(--muted);
+  white-space: nowrap;
+}
+button.rd-sh-chip { cursor: pointer; }
+button.rd-sh-chip:hover { filter: brightness(.96); text-decoration: underline; }
+.rd-sh-chip.is-draft, .rd-sh-chip.is-running { background: var(--accent-soft); color: var(--accent-ink); }
+.rd-sh-chip.is-passed, .rd-sh-chip.is-fixed_with_followup { background: var(--ok-soft); color: var(--ok); }
+.rd-sh-chip.is-rolled_back, .rd-sh-chip.is-cancelled { background: var(--bg-sunken); color: var(--muted); }
+.rd-sh-chip.is-applied_unverified { background: var(--warn-soft); color: var(--warn); }
+.rd-sh-chip.is-failed { background: var(--danger-soft); color: var(--danger); }
+
+.rd-sh-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.rd-sh-block { min-width: 0; }
+.rd-sh-label { font-size: 11.5px; font-weight: 600; color: var(--muted); margin-bottom: 3px; }
+.rd-sh-text { margin: 0; font-size: 12.5px; line-height: 1.7; color: var(--ink); white-space: pre-wrap; word-break: break-word; }
+.rd-sh-list { margin: 0; padding-left: 16px; }
+.rd-sh-list li { font-size: 12px; line-height: 1.7; color: var(--ink-2); word-break: break-word; }
+
+.rd-sh-change { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font-size: 12px; line-height: 1.8; }
+.rd-sh-kind {
+  flex: none; padding: 0 5px; border-radius: 4px;
+  font-size: 10.5px; background: var(--accent-soft); color: var(--accent-ink);
+}
+.rd-sh-file { font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: 11.5px; color: var(--ink); word-break: break-all; }
+.rd-sh-change-sum { color: var(--muted); }
+
+.rd-sh-diffbox {
+  margin-top: 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-sunken);
+}
+.rd-sh-diff-head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 11px; color: var(--muted);
+}
+.rd-sh-diff-head code {
+  min-width: 0; flex: 1;
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 11px; color: var(--ink-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rd-sh-plus { flex: none; color: var(--ok); font-family: var(--mono, ui-monospace, monospace); }
+.rd-sh-minus { flex: none; color: var(--danger); font-family: var(--mono, ui-monospace, monospace); }
+.rd-sh-diff { padding: 4px 0; overflow-x: auto; background: var(--bg-card); }
+.rd-sh-diff-line {
+  padding: 0 8px;
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 11.5px; line-height: 1.65;
+  white-space: pre;
+  color: var(--ink-2);
+}
+.rd-sh-diff-line.is-file { color: var(--muted); }
+.rd-sh-diff-line.is-hunk { color: var(--accent-ink); background: var(--accent-soft); }
+.rd-sh-diff-line.is-add { background: rgba(52, 199, 89, .10); color: var(--ok); }
+.rd-sh-diff-line.is-del { background: rgba(255, 69, 58, .08); color: var(--danger); }
+
+.rd-sh-risks { display: flex; flex-direction: column; gap: 4px; }
+.rd-sh-risk {
+  font-size: 11.5px; line-height: 1.6;
+  padding: 4px 8px; border-radius: 6px;
+  border: 1px solid transparent;
+  word-break: break-word;
+}
+.rd-sh-risk b { margin-right: 6px; font-weight: 600; }
+.rd-sh-risk.is-warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-line); }
+.rd-sh-risk.is-danger { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-line); }
+
+.rd-sh-verify { display: flex; flex-direction: column; gap: 2px; }
+.rd-sh-vrow { display: flex; gap: 8px; font-size: 12px; line-height: 1.7; color: var(--ink-2); }
+.rd-sh-vk { flex: none; width: 52px; color: var(--muted); }
+.rd-sh-vrow code { font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: 11.5px; color: var(--ink); word-break: break-all; }
+
+.rd-sh-rollback-note { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+.rd-sh-note { display: flex; }
+.rd-sh-note-input {
+  flex: 1; min-width: 0;
+  height: 30px; padding: 0 9px;
+  border: 1px solid var(--line-ctl); border-radius: 7px;
+  background: var(--bg-card); color: var(--ink);
+  font-size: 12px; outline: none;
+}
+.rd-sh-note-input::placeholder { color: var(--faint); }
+.rd-sh-note-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+
+.rd-sh-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rd-sh-acts .rd-mini.is-primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+.rd-sh-acts .rd-mini.is-primary:hover:not(:disabled) { background: var(--accent-hover, var(--accent)); color: #fff; }
+.rd-sh-acts .rd-mini.is-danger { border-color: var(--danger-line); color: var(--danger); }
+.rd-sh-acts .rd-mini.is-danger:hover:not(:disabled) { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.rd-sh-hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+
+/* 收起后的右下角任务入口。 */
+.rd-sh-dock {
+  position: fixed; right: 16px; bottom: 16px; z-index: 1800;
+  display: flex; align-items: center; gap: 8px;
+  max-width: min(460px, calc(100vw - 32px));
+  padding: 8px 12px; border: 1px solid var(--line-ctl); border-radius: 10px;
+  background: var(--bg-card); color: var(--ink);
+  box-shadow: 0 10px 30px rgba(16, 24, 40, .18);
+  font-family: inherit; font-size: 12px; text-align: left; cursor: pointer;
+}
+.rd-sh-dock:hover { border-color: var(--accent); box-shadow: 0 12px 34px rgba(16, 24, 40, .22); }
+.rd-sh-dock.is-running, .rd-sh-dock.is-draft { border-color: var(--accent); }
+.rd-sh-dock.is-passed, .rd-sh-dock.is-fixed_with_followup { border-color: var(--ok); }
+.rd-sh-dock.is-applied_unverified { border-color: var(--warn); }
+.rd-sh-dock.is-failed { border-color: var(--danger); }
+.rd-sh-dock-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.rd-sh-dock.is-running .rd-sh-dock-dot { background: var(--accent); animation: rd-sh-pulse 1.2s ease-in-out infinite; }
+.rd-sh-dock.is-draft .rd-sh-dock-dot { background: var(--accent); }
+.rd-sh-dock.is-passed .rd-sh-dock-dot, .rd-sh-dock.is-fixed_with_followup .rd-sh-dock-dot { background: var(--ok); }
+.rd-sh-dock.is-applied_unverified .rd-sh-dock-dot { background: var(--warn); }
+.rd-sh-dock.is-failed .rd-sh-dock-dot { background: var(--danger); }
+.rd-sh-dock-title { flex: none; font-weight: 600; color: var(--ink); white-space: nowrap; }
+.rd-sh-dock-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+@keyframes rd-sh-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.8); } }
+@media (max-width: 720px) {
+  .rd-sh-conclusion { grid-template-columns: 1fr; }
+  .rd-sh-followup { margin-left: 0; }
+}
+@media (max-width: 560px) {
+  .rd-sh-mask { padding: 8px; }
+  .rd-sh-dialog { width: calc(100vw - 16px); max-height: calc(100vh - 16px); }
+  .rd-sh-head { padding: 10px 12px; }
+  .rd-sh-scroll { padding: 10px 12px 12px; }
+  .rd-sh-foot { padding: 9px 12px 11px; }
+}
+
+.rd-sh-steps { display: flex; align-items: center; margin: 0; padding: 0; list-style: none; flex-wrap: wrap; row-gap: 4px; }
+.rd-sh-step { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--faint); }
+.rd-sh-step + .rd-sh-step::before {
+  content: ''; width: 14px; height: 1px; margin: 0 5px; background: var(--line-ctl);
+}
+.rd-sh-step-dot { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--faint); background: transparent; flex: none; }
+.rd-sh-step.is-done { color: var(--ink-2); }
+.rd-sh-step.is-done .rd-sh-step-dot { border-color: var(--ok); background: var(--ok); }
+.rd-sh-step.is-done + .rd-sh-step::before { background: var(--ok); }
+.rd-sh-step.is-active { color: var(--accent-ink); font-weight: 600; }
+.rd-sh-step.is-active .rd-sh-step-dot { border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+.rd-sh-progress {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 7px 10px; border-radius: 7px;
+  background: var(--accent-soft);
+  font-size: 12px; color: var(--accent-ink);
+}
+.rd-sh-progress.is-rollback { background: var(--warn-soft); color: var(--warn); }
+.rd-sh-spin {
+  flex: none; width: 12px; height: 12px; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent;
+  animation: rd-sh-rot .8s linear infinite;
+}
+@keyframes rd-sh-rot { to { transform: rotate(360deg); } }
+.rd-sh-progress-text { flex: 1; min-width: 0; line-height: 1.55; word-break: break-word; }
+.rd-sh-attempt-no { flex: none; font-size: 11px; padding: 0 6px; border-radius: 4px; background: var(--bg-card); color: var(--accent-ink); }
+.rd-sh-progress.is-rollback .rd-sh-attempt-no { color: var(--warn); }
+.rd-sh-elapsed { flex: none; font-family: var(--mono, ui-monospace, monospace); font-size: 11.5px; opacity: .85; }
+
+.rd-sh-result {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 12px 14px; border-radius: 10px;
+  border: 1px solid var(--line-soft); border-left: 3px solid var(--muted);
+  background: var(--bg-sunken);
+}
+.rd-sh-result-main { display: flex; align-items: flex-start; gap: 10px; }
+.rd-sh-result-ico {
+  flex: none; width: 22px; height: 22px; margin-top: 1px; border-radius: 50%;
+  font-size: 12px; font-weight: 700; line-height: 22px; text-align: center;
+  background: var(--muted); color: var(--bg-card);
+}
+.rd-sh-result-body { flex: 1; min-width: 0; }
+.rd-sh-result.is-passed, .rd-sh-result.is-fixed_with_followup {
+  background: var(--ok-soft); border-color: var(--ok-line); border-left-color: var(--ok);
+}
+.rd-sh-result.is-passed .rd-sh-result-ico, .rd-sh-result.is-fixed_with_followup .rd-sh-result-ico { background: var(--ok); }
+.rd-sh-result.is-applied_unverified { background: var(--warn-soft); border-color: var(--warn-line); border-left-color: var(--warn); }
+.rd-sh-result.is-applied_unverified .rd-sh-result-ico { background: var(--warn); }
+.rd-sh-result.is-failed { background: var(--danger-soft); border-color: var(--danger-line); border-left-color: var(--danger); }
+.rd-sh-result.is-failed .rd-sh-result-ico { background: var(--danger); }
+.rd-sh-result.is-rolled_back, .rd-sh-result.is-cancelled {
+  background: var(--bg-sunken); border-color: var(--line-soft); border-left-color: var(--muted);
+}
+.rd-sh-result-title { font-size: 14px; line-height: 1.5; font-weight: 700; color: var(--ink); }
+.rd-sh-result.is-passed .rd-sh-result-title, .rd-sh-result.is-fixed_with_followup .rd-sh-result-title { color: var(--ok); }
+.rd-sh-result.is-applied_unverified .rd-sh-result-title { color: var(--warn); }
+.rd-sh-result.is-failed .rd-sh-result-title { color: var(--danger); }
+.rd-sh-result-text { margin-top: 4px; font-size: 12.5px; line-height: 1.7; color: var(--ink-2); word-break: break-word; }
+
+.rd-sh-followup {
+  display: flex; align-items: flex-start; gap: 8px;
+  margin-left: 32px; padding: 8px 10px; border-radius: 7px;
+  border: 1px solid var(--warn-line); background: var(--warn-soft);
+}
+.rd-sh-followup-tag {
+  flex: none; padding: 0 6px; border-radius: 4px;
+  background: var(--warn); color: var(--bg-card);
+  font-size: 10.5px; font-weight: 700; line-height: 1.7;
+}
+.rd-sh-followup-text { flex: 1; min-width: 0; font-size: 12px; line-height: 1.65; color: var(--ink-2); word-break: break-word; }
+.rd-sh-followup-text b { color: var(--ink); font-weight: 600; }
+.rd-sh-followup-note { display: block; margin-top: 2px; font-size: 11.5px; color: var(--warn); }
+
+.rd-sh-conclusion { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+.rd-sh-col { min-width: 0; padding: 9px 11px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--bg-sunken); }
+.rd-sh-col-label { margin-bottom: 4px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.rd-sh-col-row { display: flex; align-items: baseline; gap: 6px; font-size: 12px; line-height: 1.75; color: var(--ink-2); word-break: break-word; }
+.rd-sh-col-tag { flex: none; font-size: 11px; font-weight: 600; }
+.rd-sh-col-tag.is-good { color: var(--ok); }
+.rd-sh-col-tag.is-warn { color: var(--warn); }
+.rd-sh-col-tag.is-bad { color: var(--danger); }
+.rd-sh-col-tag.is-muted { color: var(--muted); }
+.rd-sh-col-issues { margin: 0 0 2px; padding-left: 16px; }
+.rd-sh-col-issues li { font-size: 11.5px; line-height: 1.65; color: var(--warn); word-break: break-word; }
+
+.rd-sh-riskbox {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px; border: 1px solid var(--danger-line); border-left: 3px solid var(--danger);
+  border-radius: 8px; background: var(--bg-card);
+}
+.rd-sh-riskbox-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rd-sh-riskbox-badge {
+  flex: none; padding: 0 6px; border-radius: 4px;
+  background: var(--danger-soft); color: var(--danger);
+  font-size: 10.5px; font-weight: 700; line-height: 1.7;
+}
+.rd-sh-riskbox-title { font-size: 11.5px; font-weight: 600; color: var(--danger); }
+.rd-sh-risk-item { min-width: 0; }
+.rd-sh-risk-item + .rd-sh-risk-item { padding-top: 8px; border-top: 1px solid var(--line-soft); }
+.rd-sh-risk-top { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 3px; }
+.rd-sh-risk-code {
+  min-width: 0; max-width: 100%; padding: 1px 6px; border-radius: 4px;
+  background: var(--danger-soft); color: var(--danger);
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 11.5px; font-weight: 600; white-space: pre-wrap; word-break: break-all;
+}
+.rd-sh-risk-text { font-size: 11.5px; font-weight: 600; color: var(--ink); word-break: break-word; }
+.rd-sh-risk-explain, .rd-sh-risk-safer { font-size: 12px; line-height: 1.7; color: var(--ink-2); word-break: break-word; }
+.rd-sh-risk-explain b, .rd-sh-risk-safer b { font-weight: 600; }
+.rd-sh-risk-explain b { color: var(--danger); }
+.rd-sh-risk-safer { margin-top: 3px; }
+.rd-sh-risk-safer b { color: var(--warn); }
+
+.rd-sh-conflicts { padding: 6px 8px; border-radius: 6px; background: var(--danger-soft); }
+.rd-sh-conflicts .rd-sh-label { color: var(--danger); }
+.rd-sh-conflicts code { font-family: var(--mono, ui-monospace, monospace); font-size: 11.5px; color: var(--danger); }
+
+.rd-sh-attempts { display: flex; flex-direction: column; gap: 5px; }
+.rd-sh-attempt { border: 1px solid var(--line-soft); border-radius: 7px; background: var(--bg-card); overflow: hidden; }
+.rd-sh-attempt-head {
+  width: 100%; display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; border: 0; background: var(--bg-sunken);
+  font-family: inherit; font-size: 11.5px; color: var(--ink-2); text-align: left; cursor: pointer;
+}
+.rd-sh-attempt-head:hover { color: var(--ink); }
+.rd-sh-attempt-no { flex: none; font-family: var(--mono, ui-monospace, monospace); font-weight: 600; color: var(--ink); }
+.rd-sh-attempt-src { flex: none; color: var(--muted); }
+.rd-sh-attempt-out { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
+.rd-sh-attempt.is-passed .rd-sh-attempt-out { color: var(--ok); }
+.rd-sh-attempt.is-fixed_with_followup .rd-sh-attempt-out,
+.rd-sh-attempt.is-unverified .rd-sh-attempt-out { color: var(--warn); }
+.rd-sh-attempt.is-failed .rd-sh-attempt-out,
+.rd-sh-attempt.is-rejected .rd-sh-attempt-out,
+.rd-sh-attempt.is-apply_failed .rd-sh-attempt-out,
+.rd-sh-attempt.is-error .rd-sh-attempt-out { color: var(--danger); }
+.rd-sh-caret { flex: none; color: var(--muted); transition: transform .15s; }
+.rd-sh-caret.is-open { transform: rotate(90deg); }
+.rd-sh-attempt-body { padding: 7px 8px 8px; display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--line-soft); }
+.rd-sh-att-line { display: flex; gap: 8px; font-size: 12px; line-height: 1.65; color: var(--ink-2); word-break: break-word; }
+.rd-sh-att-k { flex: none; width: 36px; color: var(--muted); font-size: 11.5px; }
+.rd-sh-att-line .is-good { color: var(--ok); }
+.rd-sh-att-line .is-bad { color: var(--danger); }
+.rd-sh-att-line .is-warn { color: var(--warn); }
+.rd-sh-att-line .is-muted { color: var(--muted); }
+.rd-sh-issues { margin: 0; padding-left: 44px; }
+.rd-sh-issues li { font-size: 11.5px; line-height: 1.65; color: var(--warn); word-break: break-word; }
+.rd-sh-att-err {
+  margin: 0 0 0 44px; padding: 5px 8px; border-radius: 5px;
+  background: var(--bg-sunken); color: var(--danger);
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 11.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+  max-height: 120px; overflow: auto;
+}
 </style>
