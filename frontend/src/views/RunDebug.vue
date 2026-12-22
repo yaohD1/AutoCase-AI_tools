@@ -134,7 +134,7 @@
       </div>
     </div>
 
-    <!-- AI 分析结果：只回答「为什么挂、怎么改」，不写脚本（模型看不见 DOM，补丁不可信）。 -->
+    <!-- AI 分析结果：回答「为什么挂、怎么改」；失败现场还在时模型可调只读页面工具查元素/验证定位。 -->
     <section v-if="state.status === 'failed' && analysis && analysisOpen" class="rd-ai">
       <header class="rd-ai-head">
         <span class="rd-ai-title">AI 分析</span>
@@ -144,6 +144,8 @@
           <span v-if="diagnosisTag" class="rd-ai-tag" :class="diagnosisTagClass">{{ diagnosisTag }}</span>
           <span v-else-if="analysis.category" class="rd-ai-tag">{{ analysis.category }}</span>
           <span v-if="analysis.confidence" class="rd-ai-tag muted">置信度 {{ confidenceText }}</span>
+          <span v-if="analysis.tool_calls && analysis.tool_calls.length" class="rd-ai-tag muted"
+                :title="toolCallsTip">查页面 {{ analysis.tool_calls.length }} 次</span>
         </template>
         <span class="rd-ai-meta">
           {{ analysis.model || '（未记录模型）' }}<template v-if="analysis.elapsed"> · {{ analysis.elapsed }}s</template>
@@ -165,7 +167,7 @@
       </header>
 
       <div v-if="analysis.status === 'running'" class="rd-ai-pending">
-        把这一行的现场（错误、脚本原文、失败前几步截图、失败截图、定位探测）交给模型，通常 20~60 秒。分析不写脚本，只给结论。
+        {{ analysis.progress || '正在把这一行的现场交给模型；需要时会直接查询当前页面里的元素和定位。通常 20~60 秒，查询较多时会久一点。' }}
       </div>
       <div v-else-if="analysis.status === 'failed'" class="rd-ai-pending bad">
         {{ analysis.error || '分析失败，稍后再试一次' }}
@@ -1028,7 +1030,7 @@ const canStop = computed(() => !finished.value && state.value.status !== 'starti
 
 // ---------- AI 分析 ----------
 // 失败横幅右边那个按钮：把这一行的现场（错误、脚本原文、失败截图）交给模型，
-// 只出结论和改法，不写脚本——模型看得见截图、看不见 DOM，编出来的定位跑不通。
+// 只出结论和改法，不写脚本——但现场还活着时模型能调只读页面工具查真实元素、验证定位。
 // 模型用「录制时选的那个」：后端从生成记录里取，取不到再回落设置里的默认模型。
 const analysis = computed(() => state.value.analysis || null)
 const analyzing = ref(false)
@@ -1199,9 +1201,14 @@ const aiShots = computed(() => {
       + (blind ? '（当前模型没有开启图片输入，这次结论只依据文字）' : '；AI 分析参考的就是这张画面，点开看原图'),
   }))
 })
+const toolCallsTip = computed(() => (analysis.value?.tool_calls || [])
+  .map((item) => (item.tool === 'find_elements' ? '查页面元素'
+    : item.tool === 'get_candidates' ? '生成并验证候选定位'
+      : item.tool === 'check_locator' ? '验证定位' : item.tool))
+  .join(' → '))
 const analysisHint = computed(() => (analyzing.value || analysisRunning.value
   ? '正在分析，别重复点'
-  : '让模型看这一步的错误、脚本原文和失败前几步截图，给出原因和改法（有把握的改法可一键执行）'))
+  : '让模型看这一步的错误、脚本原文和失败前几步截图；页面还在时会直接查元素、验证定位，给出原因和可一键执行的改法'))
 
 // ---------- AI 改法：结构化 patch 的展示与执行 ----------
 // 只有带 patch（文件 + 行 + 原文/新内容）的改法才可执行；执行走 /apply-fix，

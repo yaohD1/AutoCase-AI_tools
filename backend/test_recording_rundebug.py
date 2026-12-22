@@ -1549,6 +1549,305 @@ class DebugAnalysisTest(unittest.TestCase):
         self.assertNotIn('images', worker.ask.call_args_list[1].kwargs)
 
 
+    def test_ask_runs_page_tools_then_returns_final(self):
+        """模型先调页面工具、拿到 tool_transcript 后再给最终分析：一轮循环要接得上。"""
+        from unittest import mock
+
+        from flask import Flask
+
+        from app.services import oc_text
+
+        class _Tools(object):
+            available = True
+
+            def __init__(self):
+                self.calls = []
+
+            def run(self, name, args):
+                self.calls.append((name, args))
+                return {'ok': True, 'items': [{'ref': 'e1', 'text': '保存'}]}
+
+            def trace(self):
+                return [{'tool': name, 'args': args, 'ok': True} for name, args in self.calls]
+
+        worker = mock.Mock()
+        worker.ask.side_effect = [
+            '{"tool": "find_elements", "args": {"text": "保存"}}',
+            '{"error_meaning": "保存按钮没找到", "cause": "按钮改名了", "fixes": []}',
+        ]
+        tools = _Tools()
+        progress = []
+        app = Flask(__name__)
+        with mock.patch.object(oc_text.TextWorker, 'shared',
+                               classmethod(lambda cls, cfg=None: worker)):
+            with app.app_context():
+                reply, vision = debug_analysis._ask(
+                    {'page_tools': ['find_elements']}, 'x/y', [],
+                    tools=tools, on_progress=progress.append)
+        self.assertEqual(reply['cause'], '按钮改名了')
+        self.assertEqual(tools.calls, [('find_elements', {'text': '保存'})])
+        self.assertEqual(worker.ask.call_count, 2)
+        # 第一轮带工具协议；第二轮带上第一轮的工具结果。
+        self.assertIn('只读页面查询工具', worker.ask.call_args_list[0].args[1])
+        second = json.loads(worker.ask.call_args_list[1].args[2])
+        self.assertIn('tool_transcript', second)
+        self.assertIn('e1', json.dumps(second['tool_transcript'], ensure_ascii=False))
+        self.assertTrue(progress)
+        self.assertFalse(vision)
+
+    def test_ask_reports_unknown_tool_and_continues(self):
+        from unittest import mock
+
+        from flask import Flask
+
+        from app.services import oc_text
+
+        class _Tools(object):
+            available = True
+
+            def run(self, name, args):
+                return {'ok': True}
+
+        worker = mock.Mock()
+        worker.ask.side_effect = [
+            '{"tool": "click_element", "args": {}}',
+            '{"error_meaning": "元素没找到", "cause": "页面改版", "fixes": []}',
+        ]
+        app = Flask(__name__)
+        with mock.patch.object(oc_text.TextWorker, 'shared',
+                               classmethod(lambda cls, cfg=None: worker)):
+            with app.app_context():
+                reply, _vision = debug_analysis._ask({}, 'x/y', [], tools=_Tools())
+        self.assertEqual(reply['cause'], '页面改版')
+        second = json.loads(worker.ask.call_args_list[1].args[2])
+        result = second['tool_transcript'][-1]['content']['tool_result']
+        self.assertFalse(result['ok'])
+        self.assertIn('未知工具', result['error'])
+
+    def test_ask_without_tools_keeps_single_shot_prompt(self):
+        from unittest import mock
+
+        from flask import Flask
+
+        from app.services import oc_text
+
+        worker = mock.Mock()
+        worker.ask.return_value = '{"reason": "元素没出现"}'
+        app = Flask(__name__)
+        with mock.patch.object(oc_text.TextWorker, 'shared',
+                               classmethod(lambda cls, cfg=None: worker)):
+            with app.app_context():
+                reply, vision = debug_analysis._ask({}, 'x/y', [])
+        self.assertEqual(reply['reason'], '元素没出现')
+        self.assertFalse(vision)
+        self.assertEqual(worker.ask.call_count, 1)
+        self.assertNotIn('只读页面查询工具', worker.ask.call_args.args[1])
+
+    def test_ask_resets_text_worker_after_vision_timeout(self):
+        """带图那轮超时：重启 serve 丢掉挂死的上游连接，再退回纯文本重试，别接着卡死。"""
+        from unittest import mock
+
+        from flask import Flask
+
+        from app.services import oc_text
+
+        class _Tools(object):
+            available = True
+
+            def run(self, name, args):
+                return {'ok': True}
+
+            def trace(self):
+                return []
+
+        worker = mock.Mock()
+        worker.ask.side_effect = [
+            RuntimeError('模型调用超时或断开：HTTPConnectionPool(host=127.0.0.1): Read timed out. (read timeout=180)'),
+            '{"tool": "find_elements", "args": {"text": "保存"}}',
+            '{"error_meaning": "x", "cause": "按钮改名了", "fixes": []}',
+        ]
+        app = Flask(__name__)
+        with mock.patch.object(oc_text.TextWorker, 'shared',
+                               classmethod(lambda cls, cfg=None: worker)):
+            with mock.patch.object(oc_text.TextWorker, 'shutdown') as shutdown:
+                with app.app_context():
+                    reply, vision = debug_analysis._ask(
+                        {'page_tools': ['find_elements']}, 'x/y', ['a.png'], tools=_Tools())
+        self.assertEqual(shutdown.call_count, 1)
+        self.assertFalse(vision)
+        self.assertEqual(worker.ask.call_count, 3)
+        # 第一轮带图；超时后降级成纯文本，不再带 images。
+        self.assertIn('images', worker.ask.call_args_list[0].kwargs)
+        self.assertNotIn('images', worker.ask.call_args_list[1].kwargs)
+        self.assertEqual(reply['cause'], '按钮改名了')
+
+    def test_ask_does_not_restart_worker_when_image_unsupported(self):
+        """模型明确说不收图是能力问题，不是卡死：直接退回纯文本，不用重启 serve。"""
+        from unittest import mock
+
+        from flask import Flask
+
+        from app.services import oc_text
+
+        worker = mock.Mock()
+        worker.ask.side_effect = [
+            RuntimeError('当前模型没有开启图片输入'),
+            '{"error_meaning": "x", "cause": "y", "fixes": []}',
+        ]
+        app = Flask(__name__)
+        with mock.patch.object(oc_text.TextWorker, 'shared',
+                               classmethod(lambda cls, cfg=None: worker)):
+            with mock.patch.object(oc_text.TextWorker, 'shutdown') as shutdown:
+                with app.app_context():
+                    reply, vision = debug_analysis._ask({}, 'x/y', ['a.png'])
+        self.assertFalse(shutdown.called)
+        self.assertFalse(vision)
+        self.assertEqual(reply['cause'], 'y')
+
+    def test_ask_resets_worker_when_stall_escapes(self):
+        """纯文本那轮也超时：这次分析虽然失败，也要重启 serve，别把卡死的连接留给下一次。"""
+        from unittest import mock
+
+        from flask import Flask
+
+        from app.services import oc_text
+
+        worker = mock.Mock()
+        worker.ask.side_effect = RuntimeError('模型调用超时或断开：Read timed out. (read timeout=180)')
+        app = Flask(__name__)
+        with mock.patch.object(oc_text.TextWorker, 'shared',
+                               classmethod(lambda cls, cfg=None: worker)):
+            with mock.patch.object(oc_text.TextWorker, 'shutdown') as shutdown:
+                with app.app_context():
+                    with self.assertRaises(RuntimeError):
+                        debug_analysis._ask({}, 'x/y', [])
+        self.assertEqual(shutdown.call_count, 1)
+
+    def test_ask_no_tools_disables_question(self):
+        """opencode 的 question 工具必须关掉：模型一「反问用户」，opencode 就一直等回答，卡到超时。"""
+        from app.services.opencode_runner import ASK_NO_TOOLS
+
+        for name in ('question', 'bash', 'edit', 'write', 'read', 'glob', 'grep', 'task',
+                     'webfetch', 'todowrite', 'websearch', 'skill', 'apply_patch', 'submit_plan'):
+            self.assertIs(ASK_NO_TOOLS.get(name), False, name)
+
+    def test_ask_nudges_model_when_it_skips_tools(self):
+        """模型没查页面就直接下结论：工具可用、失败又和定位有关时，催它先查一次再收答案。"""
+        from unittest import mock
+
+        from flask import Flask
+
+        from app.services import oc_text
+
+        class _Tools(object):
+            available = True
+
+            def __init__(self):
+                self.calls = []
+
+            def run(self, name, args):
+                self.calls.append((name, args))
+                return {'ok': True, 'items': [{'ref': 'e1', 'text': '日常运维'}]}
+
+            def trace(self):
+                return [{'tool': n, 'args': a, 'ok': True} for n, a in self.calls]
+
+        worker = mock.Mock()
+        worker.ask.side_effect = [
+            '{"error_meaning": "找不到", "cause": "定位失效", "fixes": []}',
+            '{"tool": "find_elements", "args": {"text": "日常运维"}}',
+            '{"error_meaning": "找不到", "cause": "定位失效", "fixes": []}',
+        ]
+        tools = _Tools()
+        app = Flask(__name__)
+        with mock.patch.object(oc_text.TextWorker, 'shared',
+                               classmethod(lambda cls, cfg=None: worker)):
+            with app.app_context():
+                reply, _vision = debug_analysis._ask(
+                    {'error': "Element with locator '//span[...]' not found.", 'probe': {'ok': True}},
+                    'x/y', [], tools=tools)
+        self.assertEqual(tools.calls, [('find_elements', {'text': '日常运维'})])
+        self.assertEqual(worker.ask.call_count, 3)
+        self.assertEqual(reply['cause'], '定位失效')
+        first = json.loads(worker.ask.call_args_list[0].args[2])
+        self.assertIn('tool_required', first)
+        second = json.loads(worker.ask.call_args_list[1].args[2])
+        self.assertIn('tool_transcript', second)
+        self.assertIn('hint', json.dumps(second['tool_transcript'], ensure_ascii=False))
+
+    def test_ask_does_not_nudge_non_locator_failure(self):
+        """缺库之类与页面无关的失败：模型直接给结论就收，不催它查页面。"""
+        from unittest import mock
+
+        from flask import Flask
+
+        from app.services import oc_text
+
+        class _Tools(object):
+            available = True
+
+            def run(self, name, args):
+                raise AssertionError('不该调用工具')
+
+            def trace(self):
+                return []
+
+        worker = mock.Mock()
+        worker.ask.return_value = '{"error_meaning": "缺库", "cause": "缺 cv2", "fixes": []}'
+        app = Flask(__name__)
+        with mock.patch.object(oc_text.TextWorker, 'shared',
+                               classmethod(lambda cls, cfg=None: worker)):
+            with app.app_context():
+                reply, _vision = debug_analysis._ask(
+                    {'error': "ModuleNotFoundError: No module named 'cv2'", 'probe': {'ok': False}},
+                    'x/y', [], tools=_Tools())
+        self.assertEqual(worker.ask.call_count, 1)
+        self.assertEqual(reply['cause'], '缺 cv2')
+
+    def test_ask_retries_reasoning_stream_glitch(self):
+        """4router 推理模型偶尔先推 reasoning-delta（opencode 报 reasoning part ... not found）：原样重发一次。"""
+        from unittest import mock
+
+        from flask import Flask
+
+        from app.services import oc_text
+
+        class _Tools(object):
+            available = True
+
+            def run(self, name, args):
+                return {'ok': True}
+
+            def trace(self):
+                return []
+
+        worker = mock.Mock()
+        worker.ask.side_effect = [
+            RuntimeError('模型返回错误：{\'name\': \'UnknownError\', \'data\': {\'message\': \'"reasoning part rs_abc:0 not found"\'}}'),
+            '{"tool": "find_elements", "args": {"text": "日常运维"}}',
+            '{"error_meaning": "x", "cause": "定位失效", "fixes": []}',
+        ]
+        app = Flask(__name__)
+        with mock.patch.object(oc_text.TextWorker, 'shared',
+                               classmethod(lambda cls, cfg=None: worker)):
+            with app.app_context():
+                reply, _vision = debug_analysis._ask({}, 'x/y', [], tools=_Tools())
+        self.assertEqual(worker.ask.call_count, 3)
+        self.assertEqual(reply['cause'], '定位失效')
+
+    def test_progress_updates_running_analysis_only(self):
+        (self.debug_dir / 'analysis.json').write_text(
+            json.dumps({'status': 'running', 'progress': ''}), encoding='utf-8')
+        debug_analysis._progress(self.debug_dir, '正在查看当前页面上的元素…')
+        data = json.loads((self.debug_dir / 'analysis.json').read_text(encoding='utf-8'))
+        self.assertEqual(data['progress'], '正在查看当前页面上的元素…')
+        (self.debug_dir / 'analysis.json').write_text(
+            json.dumps({'status': 'done', 'progress': ''}), encoding='utf-8')
+        debug_analysis._progress(self.debug_dir, '不该覆盖')
+        data = json.loads((self.debug_dir / 'analysis.json').read_text(encoding='utf-8'))
+        self.assertEqual(data['progress'], '')
+
+
 class AnalysisBrevityTest(unittest.TestCase):
     """面板只露三行：报错什么意思、为什么失败、怎么改。
 
@@ -2600,6 +2899,43 @@ class PickProtocolTest(unittest.TestCase):
         self.assertFalse(state['pick']['on'])
 
 
+    def test_ai_query_round_trip_through_files(self):
+        dbg = self._dbg()
+        seen = {}
+
+        def responder():
+            path = dbg.dir / 'ai_query.json'
+            deadline = time.time() + 5
+            data = None
+            while time.time() < deadline:
+                try:
+                    data = json.loads(path.read_text(encoding='utf-8'))
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.01)
+            if not data:
+                return
+            seen.update(data)
+            (dbg.dir / 'ai_query_result.json').write_text(json.dumps(
+                {'id': data['id'], 'ok': True, 'result': {'count': 1}},
+                ensure_ascii=False), encoding='utf-8')
+
+        thread = threading.Thread(target=responder)
+        thread.start()
+        res = dbg.ai_query('check', locator='xpath=//a', timeout=3)
+        thread.join(5)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['result']['count'], 1)
+        self.assertEqual(seen['action'], 'check')
+        self.assertEqual(seen['locator'], 'xpath=//a')
+
+    def test_ai_query_times_out_without_listener(self):
+        dbg = self._dbg()
+        res = dbg.ai_query('find', args={'text': 'x'}, timeout=1)
+        self.assertFalse(res['ok'])
+        self.assertIn('超时', res['error'])
+
+
 class ListenerPickTest(unittest.TestCase):
     """listener 侧拾取状态机：注入一次、点击写 snap、Esc 写 cancelled、按规格计数。"""
 
@@ -2725,6 +3061,64 @@ class ListenerPickTest(unittest.TestCase):
         self.assertEqual(data['counted'][0]['spec']['args'], ["xpath=//*[@id='ok']"])
         self.assertTrue(data['visible'])
         self.assertEqual(self.listener._pick_specs_id, 4)
+
+
+    def _ai_result(self):
+        return json.loads((self.dir / 'ai_query_result.json').read_text(encoding='utf-8'))
+
+    def test_ai_query_find_executes_once_and_writes_result(self):
+        calls = []
+
+        def script(source, args):
+            calls.append((source, args))
+            return {'total': 2, 'items': [{'tag': 'div', 'text': '日常运维'}],
+                    'page': {'url': 'http://a/'}}
+
+        driver = self._driver(script)
+        self.listener._driver = lambda: driver
+        (self.dir / 'ai_query.json').write_text(json.dumps(
+            {'id': 'q1', 'action': 'find', 'args': {'text': '日常运维', 'limit': 5}},
+            ensure_ascii=False), encoding='utf-8')
+        self.listener._ai_query_tick()
+        data = self._ai_result()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['id'], 'q1')
+        self.assertEqual(data['result']['total'], 2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1][0], {'text': '日常运维', 'limit': 5})
+        # 同一个 id 只处理一次
+        self.listener._ai_query_tick()
+        self.assertEqual(len(calls), 1)
+
+    def test_ai_query_check_parses_locator_and_probes(self):
+        calls = []
+
+        def script(source, args):
+            calls.append(args)
+            return {'count': 1, 'matches': [{'text': '日常运维', 'visible': True}],
+                    'page': {'url': 'http://a/'}}
+
+        driver = self._driver(script)
+        self.listener._driver = lambda: driver
+        (self.dir / 'ai_query.json').write_text(json.dumps(
+            {'id': 'q2', 'action': 'check', 'locator': "xpath=//*[@role='option']"},
+            ensure_ascii=False), encoding='utf-8')
+        self.listener._ai_query_tick()
+        data = self._ai_result()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['result']['count'], 1)
+        self.assertEqual(calls[0][0], 'xpath')
+        self.assertEqual(calls[0][1], "//*[@role='option']")
+
+    def test_ai_query_reports_unsupported_locator_strategy(self):
+        driver = self._driver(lambda source, args: {})
+        self.listener._driver = lambda: driver
+        (self.dir / 'ai_query.json').write_text(json.dumps(
+            {'id': 'q3', 'action': 'check', 'locator': 'dom:x'}, ensure_ascii=False), encoding='utf-8')
+        self.listener._ai_query_tick()
+        data = self._ai_result()
+        self.assertFalse(data['ok'])
+        self.assertIn('不支持', data['error'])
 
 
 class PatchNormalizeTest(unittest.TestCase):
@@ -3193,3 +3587,93 @@ class ActionApplyTest(unittest.TestCase):
 if __name__ == '__main__':
     unittest.main()
 
+
+class DebugPageToolsTest(unittest.TestCase):
+    """PageTools：find -> get_candidates -> check 的调度、快照留存与现场失效降级。"""
+
+    SNAP = {
+        'tag': 'div', 'id': 'menu-ops', 'text': '日常运维', 'text_flat': '日常运维',
+        'role': 'option', 'role_attr': 'option', 'aria_label': None, 'placeholder': None,
+        'testid': None, 'label': None, 'attr_name': None,
+        'class_raw': 'v-list-item v-list-group__header', 'css': '#menu-ops',
+    }
+
+    class _FakeDbg(object):
+        def __init__(self, snap):
+            self.snap = snap
+            self.queries = []
+            self.status = 'failed'
+
+        def state(self):
+            return {'status': self.status}
+
+        def ai_query(self, action, args=None, locator='', timeout=12):
+            self.queries.append({'action': action, 'args': args, 'locator': locator})
+            if action == 'find':
+                return {'ok': True, 'result': {
+                    'total': 1,
+                    'items': [{
+                        'tag': 'div', 'text': '日常运维', 'role': 'option', 'id': 'menu-ops',
+                        'class_raw': 'v-list-item v-list-group__header', 'clickable': True,
+                        'visible': True, 'covered': False, 'covered_by': '',
+                        'rect': {'x': 0, 'y': 0, 'w': 10, 'h': 10}, 'snap': self.snap,
+                    }],
+                    'page': {'url': 'http://x/#/dashboard', 'title': 'X'}}}
+            if action == 'check':
+                return {'ok': True, 'result': {
+                    'count': 1,
+                    'matches': [{'tag': 'div', 'text': '日常运维', 'id': 'menu-ops',
+                                 'role': 'option', 'visible': True, 'enabled': True,
+                                 'covered': False, 'covered_by': ''}],
+                    'page': {'url': 'http://x/#/dashboard', 'title': 'X'}}}
+            return {'ok': False, 'error': 'unknown'}
+
+    def _tools(self, fake):
+        from unittest import mock
+
+        from app.services.recording import debug_page_tools
+        patcher = mock.patch.object(debug_page_tools.rundebug, 'current', return_value=fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return debug_page_tools.PageTools('r1')
+
+    def test_find_candidates_check_round_trip(self):
+        fake = self._FakeDbg(self.SNAP)
+        tools = self._tools(fake)
+        self.assertTrue(tools.available)
+        found = tools.run('find_elements', {'text': '日常运维'})
+        self.assertTrue(found['ok'])
+        self.assertEqual(found['items'][0]['ref'], 'e1')
+        self.assertEqual(found['items'][0]['role'], 'option')
+        self.assertNotIn('snap', found['items'][0])
+        cands = tools.run('get_candidates', {'ref': 'e1'})
+        self.assertTrue(cands['ok'])
+        locs = [c['locator'] for c in cands['candidates']]
+        self.assertIn("xpath=//*[@id='menu-ops']", locs)
+        self.assertTrue(any(c['unique'] and c['count'] == 1 for c in cands['candidates']))
+        chk = tools.run('check_locator', {'locator': "xpath=//*[@role='option'][normalize-space(.)='日常运维']"})
+        self.assertTrue(chk['ok'])
+        self.assertEqual(chk['count'], 1)
+        self.assertTrue(chk['unique'])
+        self.assertEqual([c['tool'] for c in tools.trace()],
+                         ['find_elements', 'get_candidates', 'check_locator'])
+        self.assertTrue(all(c['ok'] for c in tools.trace()))
+        # 同一元素再 find 一次：ref 接着编号，旧 ref 仍指向原快照。
+        again = tools.run('find_elements', {'text': '日常运维'})
+        self.assertEqual(again['items'][0]['ref'], 'e2')
+        self.assertIn('e1', tools.snaps)
+
+    def test_unavailable_when_run_gone_or_resumed(self):
+        tools = self._tools(None)
+        self.assertFalse(tools.available)
+        res = tools.run('find_elements', {'text': 'x'})
+        self.assertFalse(res['ok'])
+        self.assertIn('调试已结束', res['error'])
+
+        fake = self._FakeDbg(self.SNAP)
+        tools = self._tools(fake)
+        fake.status = 'running'
+        res = tools.run('find_elements', {'text': 'x'})
+        self.assertFalse(res['ok'])
+        self.assertIn('已继续或结束', res['error'])
+        self.assertEqual(fake.queries, [])

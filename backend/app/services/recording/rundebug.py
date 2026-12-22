@@ -342,6 +342,8 @@ def _read_probe(folder):
 
 PICK_FILE = 'pick.json'
 PICK_SPECS_FILE = 'pick_specs.json'
+AI_QUERY_FILE = 'ai_query.json'
+AI_QUERY_RESULT_FILE = 'ai_query_result.json'
 
 
 def _read_json(path):
@@ -586,6 +588,9 @@ class DebugRun:
         self.pick_id = 0
         self.pick_on = False
         self.pick_step = None
+        # AI 只读页面查询：和 listener 走文件协议（请求/结果各一个 JSON），同一时刻只发一条。
+        self._ai_lock = threading.Lock()
+        self._ai_seq = 0
 
     # ---------- 准备 ----------
 
@@ -771,6 +776,44 @@ class DebugRun:
             raise DebugError('不认识的拾取命令：%s' % action)
         self._write_control()
         return self.state()
+
+    # ---------- AI 只读页面查询 ----------
+
+    def ai_query(self, action, args=None, locator='', timeout=12):
+        """给停在失败现场的 listener 发一条只读页面查询，等它写回结果。
+
+        返回 {'ok': True, 'result': ...} 或 {'ok': False, 'error': ...}。
+        查询只在 listener 停在失败闸门里时有人处理；用户点了继续/停止、浏览器已关闭，
+        或调用方等超时，都返回 ok=False，由调用方降级成「这轮没有页面工具」。
+        """
+        if not self.dir:
+            return {'ok': False, 'error': '没有调试目录'}
+        try:
+            wait = max(1.0, float(timeout))
+        except (TypeError, ValueError):
+            wait = 12.0
+        with self._ai_lock:
+            self._ai_seq += 1
+            qid = 'q%d' % self._ai_seq
+            req = {'id': qid, 'action': str(action or '')}
+            if args is not None:
+                req['args'] = args
+            if locator:
+                req['locator'] = str(locator)
+            try:
+                _atomic_write(self.dir / AI_QUERY_FILE, req)
+            except OSError as exc:
+                return {'ok': False, 'error': '写页面查询请求失败：%s' % exc}
+            path = self.dir / AI_QUERY_RESULT_FILE
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                data = _read_json(path)
+                if isinstance(data, dict) and data.get('id') == qid:
+                    if data.get('ok'):
+                        return {'ok': True, 'result': data.get('result')}
+                    return {'ok': False, 'error': str(data.get('error') or '页面查询失败')}
+                time.sleep(0.05)
+            return {'ok': False, 'error': '页面查询超时：调试可能已继续或浏览器已关闭'}
 
     # ---------- 断点 ----------
 

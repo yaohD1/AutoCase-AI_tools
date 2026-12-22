@@ -39,10 +39,15 @@ class PartialResult(RuntimeError):
         self.partial = partial or {}
 
 
-# 一次性文本调用时关闭的内置工具，避免模型在解析意图时去读写文件。
+# 一次性文本调用时关闭的内置工具，避免模型在解析意图时去读写文件、联网或反问用户。
+# 必须列全 opencode 的内置工具（/experimental/tool/ids：invalid, question, bash, read, glob,
+# grep, edit, write, task, webfetch, todowrite, websearch, skill, apply_patch, submit_plan）：
+# 漏掉 question 时，模型会调它「反问用户」，opencode 一直等回答，整次调用就卡到超时。
 ASK_NO_TOOLS = {
-    'bash': False, 'edit': False, 'write': False, 'read': False, 'glob': False,
-    'grep': False, 'list': False, 'webfetch': False, 'task': False, 'todowrite': False,
+    'invalid': False, 'question': False, 'bash': False, 'read': False, 'glob': False,
+    'grep': False, 'edit': False, 'write': False, 'task': False, 'webfetch': False,
+    'todowrite': False, 'websearch': False, 'skill': False, 'apply_patch': False,
+    'submit_plan': False, 'list': False,
 }
 
 

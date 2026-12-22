@@ -37,6 +37,8 @@ CONTROL_FILE = 'control.json'
 PROBE_FILE = 'probe.json'
 PICK_FILE = 'pick.json'
 PICK_SPECS_FILE = 'pick_specs.json'
+AI_QUERY_FILE = 'ai_query.json'
+AI_QUERY_RESULT_FILE = 'ai_query_result.json'
 # 终态：调试页只在状态变了且落在这些值里时补写结束时间/总耗时。
 TERMINAL_STATUSES = ('done', 'failed', 'stopped', 'timeout', 'error')
 # 步骤截图：每步开始前（闸门放行后、真正执行前）截一张「上一步完成后的稳定画面」，
@@ -184,6 +186,143 @@ for (var m = 0; m < nodes.length && m < maxMatches; m++) {
 }
 return {count: nodes.length, matches: matches,
         page: {url: location.href, title: document.title}};
+"""
+
+# AI 只读页面查询（调试失败、闸门停住时由父进程的 AI 分析触发）：
+# 只查页面，不点击、不输入、不跳转。find 按可见文字/tag/role 找元素并带回快照
+# （候选定位由父进程用 locators.py 生成，listener 自己 import 不到项目代码）；
+# check 复用 PROBE_JS 数一条定位的命中数、可见性与遮挡。
+AI_FIND_JS = r"""
+var filter = arguments[0] || {};
+var needle = String(filter.text || '').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '').toLowerCase();
+var tagWanted = String(filter.tag || '').toLowerCase();
+var roleWanted = String(filter.role || '').toLowerCase();
+var visibleOnly = filter.visible_only !== false;
+var interactiveOnly = !!filter.interactive_only;
+var limit = Math.max(1, Math.min(30, Number(filter.limit) || 12));
+function clean(s) { return String(s || '').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, ''); }
+function cssPathOf(el) {
+  var parts = [];
+  var cur = el;
+  var depth = 0;
+  while (cur && cur.nodeType === 1 && depth < 8) {
+    if (cur.id) { parts.unshift('#' + cur.id); break; }
+    var tag = String(cur.tagName || '').toLowerCase();
+    var idx = 1;
+    var sib = cur;
+    while ((sib = sib.previousElementSibling)) { if (sib.tagName === cur.tagName) idx++; }
+    parts.unshift(tag + ':nth-of-type(' + idx + ')');
+    cur = cur.parentElement;
+    depth++;
+  }
+  return parts.join(' > ');
+}
+function detailOf(el, text, flat) {
+  var tag = String(el.tagName || '').toLowerCase();
+  var rect = el.getBoundingClientRect();
+  var style = window.getComputedStyle(el);
+  var visible = (rect.width > 0 || rect.height > 0) && style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+  var aria = el.getAttribute('aria-label') || '';
+  var ph = el.getAttribute('placeholder') || '';
+  var ttl = el.getAttribute('title') || '';
+  var roleAttr = el.getAttribute('role') || '';
+  var covered = null;
+  var coveredBy = '';
+  if (visible) {
+    var cx = rect.left + rect.width / 2;
+    var cy = rect.top + rect.height / 2;
+    if (cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight) {
+      var top = document.elementFromPoint(cx, cy);
+      covered = !(top === el || el.contains(top));
+      if (covered && top) coveredBy = String(top.tagName || '').toLowerCase() + (top.id ? '#' + top.id : '');
+    }
+  }
+  var clickable = false;
+  try { clickable = style.cursor === 'pointer'; } catch (e) {}
+  if (['a', 'button', 'select', 'textarea', 'option'].indexOf(tag) !== -1) clickable = true;
+  if (tag === 'input' && String(el.getAttribute('type') || '').toLowerCase() !== 'hidden') clickable = true;
+  if (roleAttr && ['button', 'link', 'option', 'menuitem', 'tab', 'checkbox', 'radio', 'switch'].indexOf(roleAttr) !== -1) clickable = true;
+  var cls = '';
+  try { cls = String(el.getAttribute('class') || '').slice(0, 240); } catch (e) {}
+  var noText = (tag === 'input' || tag === 'textarea' || tag === 'select');
+  var snap = {
+    tag: tag,
+    type: el.getAttribute('type'),
+    role: roleAttr,
+    role_attr: roleAttr,
+    name: (aria || ttl || (noText ? '' : text)).slice(0, 80) || null,
+    aria_label: aria || null,
+    placeholder: ph || null,
+    testid: el.getAttribute('data-testid') || null,
+    text: text.slice(0, 80) || null,
+    text_flat: flat.slice(0, 80) || null,
+    id: el.id || null,
+    attr_name: el.getAttribute('name') || null,
+    class_raw: cls || null,
+    css: cssPathOf(el),
+    css_stable: el.id ? ('#' + el.id) : '',
+    _doc_url: location.href,
+    _doc_title: document.title,
+    _vw: window.innerWidth,
+    _vh: window.innerHeight
+  };
+  return {
+    tag: tag,
+    text: text.slice(0, 80),
+    text_len: text.length,
+    role: roleAttr,
+    id: el.id || '',
+    attr_name: el.getAttribute('name') || '',
+    aria_label: aria,
+    placeholder: ph,
+    title: ttl,
+    testid: el.getAttribute('data-testid') || '',
+    class_raw: cls,
+    type: el.getAttribute('type') || '',
+    visible: !!visible,
+    covered: covered,
+    covered_by: coveredBy,
+    clickable: clickable,
+    rect: {x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height)},
+    snap: snap
+  };
+}
+var nodes = document.querySelectorAll('*');
+var found = [];
+for (var i = 0; i < nodes.length && found.length < 400; i++) {
+  var el = nodes[i];
+  var tag = String(el.tagName || '').toLowerCase();
+  if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'meta' || tag === 'link' || tag === 'head' || tag === 'html' || tag === 'body') continue;
+  if (tagWanted && tag !== tagWanted) continue;
+  if (roleWanted && String(el.getAttribute('role') || '').toLowerCase() !== roleWanted) continue;
+  var flat = clean(el.textContent || '');
+  var aria = el.getAttribute('aria-label') || '';
+  var ph = el.getAttribute('placeholder') || '';
+  var ttl = el.getAttribute('title') || '';
+  var hay = (flat + ' ' + aria + ' ' + ph + ' ' + ttl).toLowerCase();
+  if (needle && hay.indexOf(needle) === -1) continue;
+  if (needle && flat.length > needle.length + 60) continue;
+  var text = clean(el.innerText || '');
+  var d = detailOf(el, text, flat);
+  if (visibleOnly && !d.visible) continue;
+  if (interactiveOnly && !d.clickable) continue;
+  found.push(d);
+}
+found.sort(function (a, b) {
+  var at = (a.text.toLowerCase() === needle) ? 0 : 1;
+  var bt = (b.text.toLowerCase() === needle) ? 0 : 1;
+  if (at !== bt) return at - bt;
+  var ac = a.clickable ? 0 : 1;
+  var bc = b.clickable ? 0 : 1;
+  if (ac !== bc) return ac - bc;
+  var av = a.visible ? 0 : 1;
+  var bv = b.visible ? 0 : 1;
+  if (av !== bv) return av - bv;
+  if (a.text.length !== b.text.length) return a.text.length - b.text.length;
+  return (a.rect.w * a.rect.h) - (b.rect.w * b.rect.h);
+});
+var out = found.slice(0, limit);
+return {total: found.length, items: out, page: {url: location.href, title: document.title}};
 """
 
 # 调试现场拾取定位：逐条候选在当前页面里数命中数，并判断命中元素与目标的
@@ -665,6 +804,7 @@ class RfDebugListener:
         self._pick_done = set()      # 已写回 pick.json 的拾取 id
         self._pick_specs_id = 0      # 已计数的拾取 id
         self._pick_js = None         # recorder.js 正文缓存（按需读一次）
+        self._ai_query_done = set()  # 已处理的 AI 页面查询 id（同一个 id 只查一次）
         # 关键字时间线：每次进入关键字记 {ts, step, name}，用来把 toast 出现时间
         # 对齐到当时正在执行的顶层步骤/关键字（toast 可能很快就消失，失败时已看不到）。
         self._timeline = []
@@ -1000,6 +1140,60 @@ class RfDebugListener:
             if isinstance(specs_data, dict) and specs_data.get('id') == pick_id:
                 self._pick_count_tick(driver, pick_id, specs_data)
         return True
+
+    # ---------- AI 只读页面查询（失败闸门里由父进程触发） ----------
+
+    def _ai_query_write(self, data):
+        if not self.dir:
+            return
+        try:
+            _atomic_write(self._path(AI_QUERY_RESULT_FILE), data)
+        except OSError:
+            pass
+
+    def _ai_query_tick(self):
+        """读 ai_query.json，执行一次只读页面查询，写回 ai_query_result.json。
+
+        action=find  -> AI_FIND_JS：按文字/tag/role 找元素并带回快照；
+        action=check -> PROBE_JS：数一条 xpath/css 定位的命中数、可见性与遮挡。
+        同一个 id 只处理一次；只读页面，不点击、不输入、不跳转。
+        """
+        try:
+            req = self._read_json(AI_QUERY_FILE)
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(req, dict):
+            return
+        qid = req.get('id')
+        if qid is None or qid in self._ai_query_done:
+            return
+        self._ai_query_done.add(qid)
+        action = str(req.get('action') or '').strip()
+        out = {'id': qid, 'action': action, 'ok': False, 'result': None, 'error': '',
+               'at': time.strftime('%Y-%m-%d %H:%M:%S')}
+        try:
+            driver = self._driver()
+            if driver is None:
+                raise RuntimeError('浏览器不可用')
+            if action == 'find':
+                res = driver.execute_script(AI_FIND_JS, req.get('args') or {})
+                out['result'] = res
+                out['ok'] = True
+            elif action == 'check':
+                locator = str(req.get('locator') or '').strip()
+                strategy, value = _parse_locator(locator)
+                if not strategy:
+                    raise RuntimeError(value or '无法解析定位')
+                res = driver.execute_script(PROBE_JS, strategy, value, PROBE_MAX_MATCHES)
+                if isinstance(res, dict) and res.get('error'):
+                    raise RuntimeError('页面探测失败：%s' % res.get('error'))
+                out['result'] = res
+                out['ok'] = True
+            else:
+                raise RuntimeError('不认识的查询动作：%s' % action)
+        except Exception as exc:  # noqa: BLE001 - 查询失败只回错误，不能影响闸门
+            out['error'] = str(exc)[:300]
+        self._ai_query_write(out)
 
     def _read_json(self, name):
         path = self._path(name)
@@ -1428,6 +1622,11 @@ class RfDebugListener:
             try:
                 self._pick_tick(ctrl)
             except Exception:  # noqa: BLE001 - 拾取是辅助能力，出错不能让闸门崩
+                pass
+            # 停住期间处理 AI 的只读页面查询：只查 DOM，不点不输入。
+            try:
+                self._ai_query_tick()
+            except Exception:  # noqa: BLE001 - 查询是辅助能力，出错不能让闸门崩
                 pass
             time.sleep(POLL_SECONDS)
 

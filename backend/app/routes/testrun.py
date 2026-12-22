@@ -480,8 +480,9 @@ def revert_debug_fix(run_id):
 def analyze_debug_run(run_id):
     """让 AI 分析「这一行为什么挂」。
 
-    只读：产出结论和改法，**不写脚本**——理由和 /runs/<id>/diagnose 一样，
-    模型看不见 DOM，编出来的定位补丁跑起来照样失败。
+    只读：产出结论和改法，**不写脚本**。调试现场还活着时，模型可以调只读页面工具
+    （find_elements / get_candidates / check_locator）查真实页面并现场验证定位，
+    再据此给出定位补丁；现场已关、没有工具时只能看截图，不许编 XPath。
     异步：一条几十秒，接口立刻回 202；结果跟着 /debug/<run_id> 的轮询带回去。
     """
     body = request.get_json(silent=True) or {}
