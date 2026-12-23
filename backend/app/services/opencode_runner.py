@@ -48,6 +48,9 @@ ASK_NO_TOOLS = {
     'grep': False, 'edit': False, 'write': False, 'task': False, 'webfetch': False,
     'todowrite': False, 'websearch': False, 'skill': False, 'apply_patch': False,
     'submit_plan': False, 'list': False,
+    # 调试页面查询 MCP 只在 debug_analysis 的原生工具请求里临时打开；其他文本调用
+    # 必须显式关掉，否则 OpenCode 会把 MCP 工具默认一起挂给模型。
+    'autocase-debug-page*': False,
 }
 
 
@@ -146,7 +149,7 @@ class OpenCodeRunner:
             raise ValueError('auth_state_path does not exist')
         return resolved
 
-    def _config_path(self):
+    def _config_path(self, include_debug_mcp=False):
         # 显式指定优先（测试和自建脚本就是这么用的）。
         configured = self.app_config.get('OPENCODE_CONFIG')
         if configured:
@@ -157,7 +160,7 @@ class OpenCodeRunner:
         # 默认走「进仓库的 opencode.json + 本地的 opencode.models.json」合并结果。
         # 模型页改完配置后，下一次启动 serve 就会读到新的 provider。
         from app.services import models_config
-        return models_config.runtime_config()
+        return models_config.runtime_config(include_debug_mcp=include_debug_mcp)
 
     def _cancel_path(self, generation_id):
         root = Path(self.app_config['AUTOMATION_CONTROL_FOLDER']).resolve()

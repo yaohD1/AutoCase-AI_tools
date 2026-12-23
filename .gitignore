@@ -97,7 +97,9 @@ opencode.emit-*.json
 # 模型配置：本地那份含明文密钥，绝不进仓库；runtime 是两份合并出来的临时产物
 opencode.models.json
 opencode.runtime.json
+opencode.runtime.debug.json
 opencode.runtime.emit-*.json
+storage/debug-page-mcp/
 
 # WorkBuddy 的本地记忆：每个会话一份工作记录，跟代码无关。
 # 已经跟踪的历史 md 不受影响，这里只挡新生成的。

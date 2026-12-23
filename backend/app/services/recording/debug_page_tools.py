@@ -41,12 +41,20 @@ class PageTools(object):
 
     同一个 run 的多次 find / check 共享缓存和 ref 序号：模型第二次 find 返回的 ref
     接着编号（e4、e5…），之前拿到的 ref 仍然能查到原来的元素快照。
+
+    ``dbg`` 可以由 MCP 子进程注入：那种场景下当前进程没有 ``rundebug`` 内存注册表，
+    但会传入一个只实现文件协议的 DebugRun 对象。
     """
 
-    def __init__(self, run_id, query_timeout=QUERY_TIMEOUT):
+    # 后端分析器据此决定是否优先走 OpenCode 原生 MCP 工具；测试里的假工具没有这个
+    # 属性，仍走原来的自定义 JSON 工具循环，保证兼容。
+    mcp_enabled = True
+
+    def __init__(self, run_id, query_timeout=QUERY_TIMEOUT, dbg=None):
         self.run_id = str(run_id or '')
         self.timeout = float(query_timeout)
-        self.dbg = rundebug.current(self.run_id) if self.run_id else None
+        self.dbg = dbg if dbg is not None else (
+            rundebug.current(self.run_id) if self.run_id else None)
         self._ref_seq = 0
         self.snaps = {}
         self.meta = {}
@@ -55,17 +63,39 @@ class PageTools(object):
 
     @property
     def available(self):
-        """这次调试的 listener 还挂在当前进程里（失败后浏览器现场还在）。"""
+        """这次调试的 listener 还挂着（失败后浏览器现场还在）。"""
         return self.dbg is not None
+
+    @property
+    def debug_dir(self):
+        """当前调试目录；给 MCP 桥接写上下文用。"""
+        folder = getattr(self.dbg, 'dir', None) if self.dbg is not None else None
+        return folder
 
     def trace(self):
         """给 analysis.json 的调用摘要：[{tool, args, ok}]。"""
         return list(self.calls)
 
+    def record_native_trace(self, trace):
+        """原生 MCP 工具调用发生在 OpenCode 侧，这里把结果并回分析记录。"""
+        for item in trace or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get('tool') or '').strip()
+            if not name:
+                continue
+            args = item.get('args') if isinstance(item.get('args'), dict) else {}
+            self.calls.append({'tool': name, 'args': _brief_args(args),
+                               'ok': bool(item.get('ok'))})
+
     def _alive(self):
         if self.dbg is None:
             return False
         try:
+            # DebugRun 有轻量的 phase()；MCP 子进程里不必走完整的 state() 快照。
+            phase = getattr(self.dbg, 'phase', None)
+            if callable(phase):
+                return (phase() or '') == 'failed'
             state = self.dbg.state()
         except Exception:  # noqa: BLE001 - 读状态失败就当现场没了
             return False

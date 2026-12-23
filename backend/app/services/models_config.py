@@ -41,6 +41,7 @@ import requests
 LOCAL_FILE = 'opencode.models.json'
 BASE_FILE = 'opencode.json'
 RUNTIME_FILE = 'opencode.runtime.json'
+DEBUG_RUNTIME_FILE = 'opencode.runtime.debug.json'
 MAX_MODELS_PER_PROVIDER = 200
 MAX_PROVIDERS = 50
 
@@ -65,6 +66,10 @@ def base_path():
 
 def runtime_path():
     return project_root() / RUNTIME_FILE
+
+
+def debug_runtime_path():
+    return project_root() / DEBUG_RUNTIME_FILE
 
 
 def global_path():
@@ -1352,12 +1357,15 @@ def _sync_generation_params(providers, local):
 
 
 
-def runtime_config():
+def runtime_config(include_debug_mcp=False):
     """把 opencode.json 和本地模型配置合成一份，给 OPENCODE_CONFIG 用。
 
     为什么不直接把 provider 写进 opencode.json：那份文件进仓库，密钥会跟着进去。
     为什么不在 /tmp 生成：配置里的 `{file:.opencode/prompts/...}` 是相对配置文件
     所在目录解析的，挪走会让 agent 提示词全部加载失败。
+
+    ``include_debug_mcp=True`` 只给 ``TextWorker`` 的常驻 serve 用：额外挂上调试页面
+    查询 MCP。其他生成/录制链路仍写普通 runtime，避免无谓拉起这个子进程。
     """
     with _LOCK:
         base = _read_json(base_path())
@@ -1375,7 +1383,12 @@ def runtime_config():
             merged['model'] = local['model']
         if local.get('disabled_providers'):
             merged['disabled_providers'] = list(local['disabled_providers'])
-        path = runtime_path()
+        if include_debug_mcp:
+            from app.services import debug_mcp_bridge
+            mcp = dict(merged.get('mcp') or {})
+            mcp[debug_mcp_bridge.SERVER_NAME] = debug_mcp_bridge.config_entry(project_root())
+            merged['mcp'] = mcp
+        path = debug_runtime_path() if include_debug_mcp else runtime_path()
         _write_json(path, merged)
         return path
 

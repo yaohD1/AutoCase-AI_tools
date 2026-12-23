@@ -27,7 +27,20 @@
   </div>
 
   <!-- 调试栏是独立工具窗：App 去掉了顶栏，这里也不用给那 56px 让位。 -->
-  <div v-else class="rd-page" :class="{ 'is-tool': isDockWindow }">
+  <div v-else class="rd-page" :class="{ 'is-tool': isDockWindow, 'is-resizing-dock': dockResizing }">
+    <!-- 拼接是两个顶层窗口，没有原生的 HTML 分割条；把右栏最左侧做成拖动热区，
+         拖动时按屏幕坐标换算比例，让后端同步调整两块窗口。双击恢复默认 62%。 -->
+    <div v-if="isDockWindow" class="rd-dock-resize" :class="{ 'is-dragging': dockResizing }"
+         role="separator" aria-orientation="vertical" tabindex="0"
+         :aria-label="'调整被测页面宽度，当前 ' + dockRatioPercent + '%'"
+         :aria-valuemin="dockMinPercent" :aria-valuemax="dockMaxPercent"
+         :aria-valuenow="dockRatioPercent"
+         title="拖动调整左右宽度，双击恢复 62%"
+         @pointerdown="startDockResize" @dblclick="resetDockRatio"
+         @keydown="onDockResizeKeydown">
+      <span class="rd-dock-resize-grip" aria-hidden="true"></span>
+      <span v-if="dockResizing" class="rd-dock-resize-tip" aria-hidden="true">{{ dockRatioPercent }}%</span>
+    </div>
     <header class="rd-head">
       <!-- 调试栏是独立窗口，没有「上一页」可回；留个返回箭头只会让人误以为能退。 -->
       <button v-if="!isDockWindow" type="button" class="rd-back" title="返回执行页" @click="leave">←</button>
@@ -45,7 +58,7 @@
         ⚠ {{ state.drift.length }} 步行号对不上
       </span>
       <div class="rd-actions">
-        <!-- 被测浏览器独占一块屏，调试页再全屏就互相盖住。拼接 = 浏览器缩到左边 62%，
+        <!-- 被测浏览器独占一块屏，调试页再全屏就互相盖住。拼接 = 浏览器缩到左边（默认 62%），
              本页开在独立的调试栏窗口里贴右边，两块铺满工作区。脚本里的
              Maximize Browser Window 会把浏览器撑回去，所以开完之后还要一直守着接缝。 -->
         <el-button v-if="!isDockWindow" size="small" :disabled="!runId" :loading="dockOpening"
@@ -101,29 +114,6 @@
       </div>
     </div>
 
-    <!-- 失败横幅：这是整个功能最要紧的一条信息——浏览器还在，可以去现场看。 -->
-    <div v-if="state.status === 'failed'" class="rd-fail">
-      <span class="rd-fail-dot"></span>
-      <div class="rd-fail-body">
-        <div class="rd-fail-title">{{ failTitle }}{{ state.browser === 'open' && !healVerifyStarted ? ' · 浏览器窗口还开着' : '' }}</div>
-        <div class="rd-fail-text">{{ state.error || '这一步执行失败' }}</div>
-        <div class="rd-fail-hint">{{ failHint }}</div>
-      </div>
-      <div class="rd-fail-acts">
-        <el-button size="small" :type="pickOn ? 'warning' : 'default'" plain
-                   :loading="pickBusy" :disabled="!canPick" :title="pickHint"
-                   @click="togglePick">{{ pickOn ? '结束拾取' : '拾取元素' }}</el-button>
-        <el-button size="small" type="primary" plain :loading="analyzing || analysisRunning"
-                   :title="analysisHint" @click="analyzeFailure">
-          <span v-if="!(analyzing || analysisRunning)" class="rd-ai-spark">✦</span>
-          {{ analysis && analysis.status === 'done' ? '重新分析' : 'AI 分析' }}
-        </el-button>
-        <el-button v-if="analysis" size="small" text @click="analysisOpen = !analysisOpen">
-          {{ analysisOpen ? '收起' : '展开' }}
-        </el-button>
-      </div>
-    </div>
-
     <!-- 超时 / 异常退出：没有浏览器现场可保，只说明原因；工具栏自动关闭前主窗口能看。 -->
     <div v-if="state.status === 'timeout' || state.status === 'error'" class="rd-fail">
       <span class="rd-fail-dot"></span>
@@ -134,184 +124,303 @@
       </div>
     </div>
 
-    <!-- AI 分析结果：回答「为什么挂、怎么改」；失败现场还在时模型可调只读页面工具查元素/验证定位。 -->
-    <section v-if="state.status === 'failed' && analysis && analysisOpen" class="rd-ai">
-      <header class="rd-ai-head">
-        <span class="rd-ai-title">AI 分析</span>
-        <span v-if="analysis.status === 'running'" class="rd-ai-state">分析中…</span>
-        <span v-else-if="analysis.status === 'failed'" class="rd-ai-state bad">失败</span>
-        <template v-else>
-          <span v-if="diagnosisTag" class="rd-ai-tag" :class="diagnosisTagClass">{{ diagnosisTag }}</span>
-          <span v-else-if="analysis.category" class="rd-ai-tag">{{ analysis.category }}</span>
-          <span v-if="analysis.confidence" class="rd-ai-tag muted">置信度 {{ confidenceText }}</span>
-          <span v-if="analysis.tool_calls && analysis.tool_calls.length" class="rd-ai-tag muted"
-                :title="toolCallsTip">查页面 {{ analysis.tool_calls.length }} 次</span>
-        </template>
-        <span class="rd-ai-meta">
-          {{ analysis.model || '（未记录模型）' }}<template v-if="analysis.elapsed"> · {{ analysis.elapsed }}s</template>
-        </span>
-        <!-- 模型看到的画面：只有失败瞬间这一张。放在头行最右，不占高度；点开看原图，
-             对不上结论时能立刻发现是「模型看错了图」还是「结论本身错」。
-             老记录没有 shots 数组时退回原来的单张 shotUrl。 -->
-        <div v-if="aiShots.length" class="rd-ai-shots">
-          <a v-for="item in aiShots" :key="item.order" class="rd-ai-shot" :href="item.url"
-             target="_blank" rel="noopener" :title="item.tip">
-            <img :src="item.url" :alt="item.label || '截图'" />
-          </a>
-        </div>
-        <a v-else-if="shotUrl && !shotBroken" class="rd-ai-shot" :href="shotUrl" target="_blank"
-           rel="noopener" :title="shotTip">
-          <img :src="shotUrl" alt="失败截图" @error="shotBroken = true" />
-        </a>
-        <span v-if="(aiShots.length || shotUrl) && analysis.vision === false" class="rd-ai-shot-note">模型未看图</span>
-      </header>
+    <!-- 失败摘要条：代码区保持主画布，完整报错和 AI 分析在当前窗口浮层里查看。 -->
+    <section v-if="state.status === 'failed'" class="rd-fail-strip">
+      <button type="button" class="rd-fail-strip-main"
+              :title="failTitle + ' · ' + diagSummary"
+              :aria-label="'查看失败详情：' + failTitle + '，' + diagSummary"
+              @click="showAnalysisOverlay">
+        <span class="rd-diag-dot"></span>
+        <span class="rd-fail-strip-title">{{ failTitle }}</span>
+        <span v-if="diagTagText" class="rd-ai-tag rd-fail-strip-tag" :class="diagnosisTagClass">{{ diagTagText }}</span>
+        <span class="rd-fail-strip-text">{{ diagSummary }}</span>
+      </button>
+      <div class="rd-fail-strip-acts">
+        <button type="button" class="rd-mini" :class="{ 'is-warn': pickOn }"
+                :disabled="!canPick" :title="pickHint" @click="togglePick">
+          {{ pickOn ? '结束拾取' : '拾取' }}
+        </button>
+        <button type="button" class="rd-mini primary" :title="analysisHint" @click="openOrRunAnalysis">
+          <span v-if="!(analyzing || analysisRunning)" class="rd-ai-spark">✦</span>
+          {{ analysisActionText }}
+        </button>
+      </div>
+    </section>
 
-      <div v-if="analysis.status === 'running'" class="rd-ai-pending">
-        {{ analysis.progress || '正在把这一行的现场交给模型；需要时会直接查询当前页面里的元素和定位。通常 20~60 秒，查询较多时会久一点。' }}
-      </div>
-      <div v-else-if="analysis.status === 'failed'" class="rd-ai-pending bad">
-        {{ analysis.error || '分析失败，稍后再试一次' }}
-      </div>
-      <div v-else class="rd-ai-body">
-        <!-- 固定四段，顺序就是排查顺序：报错翻译 → 出错位置 → 原因分析 → 推荐改法。
-             「位置」不来自模型：文件、行号、那一行代码由服务端从现场算出，
-             模型只负责把报错翻成人话、解释为什么、给方向。 -->
-        <p v-if="errorMeaning" class="rd-ai-line">
-          <span class="rd-ai-k">报错</span>
-          <span class="rd-ai-mean" v-html="errorMeaningHtml"></span>
-        </p>
-        <div v-if="loc" class="rd-ai-line">
-          <span class="rd-ai-k">位置</span>
-          <span class="rd-ai-loc">
-            <span class="rd-ai-file" :title="loc.file">
-              <span v-if="loc.dir" class="rd-ai-dir">{{ loc.dir }}/</span><b class="rd-ai-name">{{ loc.name }}</b>
-              <span class="rd-ai-ln">{{ locLine }}</span>
-              <span v-if="locCall" class="rd-ai-ln is-muted">{{ locCall }}</span>
+    <!-- AI 诊断浮层：只在当前调试窗口内打开，不再挤占代码主区。 -->
+    <Teleport to="body">
+      <Transition name="rd-ai-modal">
+        <div v-if="analysisOpen" class="rd-ai-mask" @mousedown.self="closeAnalysisOverlay">
+        <section ref="aiDialogEl" class="rd-ai-dialog" :class="{ 'is-live': analysisLive }" tabindex="-1" role="dialog" aria-modal="true"
+                 aria-labelledby="rd-ai-dialog-title" @keydown="onAiDialogKeydown">
+          <header class="rd-diag-head rd-ai-dialog-head">
+            <div class="rd-diag-top">
+              <span class="rd-diag-dot"></span>
+              <span id="rd-ai-dialog-title" class="rd-diag-title">{{ failTitle }}{{ state.browser === 'open' && !healVerifyStarted ? ' · 浏览器窗口还开着' : '' }}</span>
+              <div class="rd-diag-acts">
+                <el-button v-if="analyzing || analysisRunning" size="small" plain loading disabled>分析中…</el-button>
+                <el-button v-else size="small" type="primary" plain :title="analysisHint" @click="analyzeFailure">
+                  <span v-if="!(analyzing || analysisRunning)" class="rd-ai-spark">✦</span>
+                  {{ analysis ? '重新分析' : 'AI 分析' }}
+                </el-button>
+                <button type="button" class="rd-sh-x" title="关闭" aria-label="关闭失败详情"
+                        @click="closeAnalysisOverlay">×</button>
+              </div>
+            </div>
+            <div class="rd-diag-hint">{{ failHint }}</div>
+          </header>
+
+        <div class="rd-diag-body">
+          <!-- AI 分析的头行：状态标签、模型/耗时、失败截图缩略图；不再和失败标题抢一行 -->
+          <header v-if="analysis || analyzing" class="rd-ai-head">
+            <span class="rd-ai-title">✦ AI 分析</span>
+            <span v-if="analysisLive" class="rd-ai-live-inline"><i aria-hidden="true"></i>正在分析</span>
+            <span v-else-if="analysis && analysis.status === 'failed'" class="rd-ai-state bad">失败</span>
+            <template v-else-if="analysis">
+              <span v-if="diagnosisTag" class="rd-ai-tag" :class="diagnosisTagClass">{{ diagnosisTag }}</span>
+              <span v-else-if="analysis.category" class="rd-ai-tag">{{ analysis.category }}</span>
+              <span v-if="analysis.confidence" class="rd-ai-tag muted">置信度 {{ confidenceText }}</span>
+              <span v-if="analysis.tool_calls && analysis.tool_calls.length" class="rd-ai-tag muted"
+                    :title="toolCallsTip">查页面 {{ analysis.tool_calls.length }} 次</span>
+            </template>
+            <span class="rd-ai-meta">
+              {{ (analysis && analysis.model) || (analysisLive ? '正在准备模型…' : '（未记录模型）') }}<template v-if="!analysisLive && analysis && analysis.elapsed"> · {{ analysis.elapsed }}s</template>
             </span>
-            <code v-if="loc.text" class="rd-ai-src">{{ loc.text }}</code>
-          </span>
-        </div>
-        <p v-if="probeFacts" class="rd-ai-line">
-          <span class="rd-ai-k">定位</span>
-          <span class="rd-ai-probe" v-html="probeFactsHtml"></span>
-        </p>
-        <p v-if="toastFacts" class="rd-ai-line">
-          <span class="rd-ai-k">提示</span>
-          <span class="rd-ai-probe" v-html="toastFactsHtml"></span>
-        </p>
-        <p class="rd-ai-line">
-          <span class="rd-ai-k">原因</span>
-          <span class="rd-ai-reason" v-html="causeHtml || '（模型没有给出结论）'"></span>
-        </p>
+            <!-- 模型看到的画面：只有失败瞬间这一张。点开看原图，对不上结论时能立刻发现是「模型看错了图」还是「结论本身错」。
+                 老记录没有 shots 数组时退回原来的单张 shotUrl。 -->
+            <div v-if="aiShots.length" class="rd-ai-shots">
+              <button v-for="(item, si) in aiShots" :key="item.order" type="button" class="rd-ai-shot"
+                      :title="item.tip" :aria-label="'查看截图：' + (item.label || '截图')"
+                      @click="openShotViewer(si)">
+                <img :src="item.url" :alt="item.label || '截图'" />
+              </button>
+            </div>
+            <button v-else-if="shotUrl && !shotBroken" type="button" class="rd-ai-shot"
+                    :title="shotTip" aria-label="查看失败截图" @click="openShotViewer(0)">
+              <img :src="shotUrl" alt="失败截图" @error="shotBroken = true" />
+            </button>
+            <span v-if="(aiShots.length || shotUrl) && analysis && analysis.vision === false" class="rd-ai-shot-note">模型未看图</span>
+          </header>
 
-        <div v-if="analysis.fixes && analysis.fixes.length" class="rd-ai-line">
-          <span class="rd-ai-k">改法</span>
-          <div class="rd-ai-fixes">
-            <div v-for="(fix, i) in analysis.fixes" :key="i" class="rd-ai-fix-row">
-              <span class="rd-ai-num">{{ FIX_NUM[i] || i + 1 }}</span>
-              <div class="rd-ai-fix-text">
-                <div class="rd-ai-fix-head">
-                  <b v-if="fix.label" class="rd-ai-fix-label">{{ fix.label }}</b>
-                  <span v-if="fix.advice" class="rd-ai-sep">·</span>
-                  <span v-if="fix.advice" class="rd-ai-fix-advice">{{ fix.advice }}</span>
-                  <span v-if="!fix.patch && !fix.action" class="rd-ai-advice-only"
-                        title="这条改法需要人工处理（例如重新录制定位），没有可直接执行的脚本或环境修改">仅建议</span>
+          <!-- 分析中显示过程工作台；还没分析时只摆原始报错。 -->
+          <div v-if="analysisLive" class="rd-ai-process rd-ai-result-in">
+            <div class="rd-ai-process-top">
+              <div class="rd-ai-process-state">
+                <span class="rd-ai-live-dot" aria-hidden="true"></span>
+                <b>正在分析失败现场</b>
+              </div>
+              <span v-if="analysisLiveElapsedText" class="rd-ai-live-time">{{ analysisLiveElapsedText }}</span>
+            </div>
+            <div class="rd-ai-process-track" aria-hidden="true"><span></span></div>
+            <ol class="rd-ai-process-steps" aria-label="分析进度">
+              <li class="is-done"><span class="rd-ai-step-mark" aria-hidden="true">✓</span>读取现场</li>
+              <li class="is-active"><span class="rd-ai-step-mark" aria-hidden="true"></span>模型分析</li>
+              <li :class="{ 'is-active': analysisPageLookupActive, 'is-done': analysisPageLookupDone }">
+                <span class="rd-ai-step-mark" aria-hidden="true">{{ analysisPageLookupDone ? '✓' : '' }}</span>按需核对页面
+              </li>
+              <li><span class="rd-ai-step-mark" aria-hidden="true"></span>生成结论</li>
+            </ol>
+            <div class="rd-ai-activity" role="status" aria-live="polite">
+              <span class="rd-ai-activity-mark" aria-hidden="true">✦</span>
+              <div>
+                <div class="rd-ai-activity-title">当前进展</div>
+                <div class="rd-ai-activity-text">{{ analysisLiveProgress }}</div>
+              </div>
+            </div>
+            <div class="rd-ai-skeleton" aria-hidden="true">
+              <div class="rd-ai-skeleton-row">
+                <span class="rd-ai-skeleton-k">报错</span>
+                <span class="rd-ai-skeleton-lines"><i class="is-wide"></i><i class="is-mid"></i></span>
+              </div>
+              <div class="rd-ai-skeleton-row">
+                <span class="rd-ai-skeleton-k">原因</span>
+                <span class="rd-ai-skeleton-lines"><i class="is-full"></i><i class="is-wide"></i></span>
+              </div>
+              <div class="rd-ai-skeleton-row">
+                <span class="rd-ai-skeleton-k">改法</span>
+                <span class="rd-ai-skeleton-lines"><i class="is-full"></i></span>
+              </div>
+            </div>
+          </div>
+          <div v-else-if="!analysis" class="rd-ai-body">
+            <div class="rd-ai-line">
+              <span class="rd-ai-k">报错</span>
+              <div class="rd-ai-errwrap">
+                <div class="rd-ai-errbox">
+                  <code class="rd-ai-errtext">{{ rawErrorText }}</code>
+                  <button v-if="state.error" type="button" class="rd-mini rd-ai-errcopy"
+                          title="复制原始报错" @click="copyCommand(state.error, '已复制报错原文')">复制</button>
                 </div>
-                <!-- 纯建议也可以带一条可复制的手工命令（如缺库时的 pip install）。 -->
-                <div v-if="fix.command" class="rd-ai-command">
-                  <span class="rd-ai-command-k">命令</span>
-                  <code class="rd-ai-command-text">{{ fix.command }}</code>
-                  <button type="button" class="rd-mini rd-ai-command-copy"
-                          title="复制这条命令" @click="copyCommand(fix.command)">复制</button>
+              </div>
+            </div>
+          </div>
+          <div v-else-if="analysis.status === 'failed'" class="rd-ai-pending bad rd-ai-result-in">
+            {{ analysis.error || '分析失败，稍后再试一次' }}
+          </div>
+          <div v-else class="rd-ai-body rd-ai-result-in">
+            <!-- 固定几段，顺序就是排查顺序：报错（原文 + 翻译）→ 出错位置 → 原因 → 推荐改法。
+                 「位置」不来自模型：文件、行号、那一行代码由服务端从现场算出，
+                 模型只负责把报错翻成人话、解释为什么、给方向。 -->
+            <div class="rd-ai-line">
+              <span class="rd-ai-k">报错</span>
+              <div class="rd-ai-errwrap">
+                <div class="rd-ai-errbox">
+                  <code class="rd-ai-errtext">{{ rawErrorText }}</code>
+                  <button v-if="state.error" type="button" class="rd-mini rd-ai-errcopy"
+                          title="复制原始报错" @click="copyCommand(state.error, '已复制报错原文')">复制</button>
                 </div>
-                <!-- 结构化改法：写清改哪个文件、第几行、改成什么，能确定才给「执行」按钮。
-                     动作型改法（copy_file / install_library）显示源→目标或包名，同样可执行/撤销；
-                     纯方向建议（没有 patch/action）没有按钮，只显示文字和「仅建议」标记。 -->
-                <div v-if="fix.patch" class="rd-ai-patch">
-                  <div class="rd-ai-patch-head">
-                    <span class="rd-ai-patch-file" :title="fix.patch.file">{{ fix.patch.file }}</span>
-                    <span class="rd-ai-patch-pos">{{ patchPosition(fix.patch) }}</span>
-                    <span v-if="fix.applied && fix.reverted" class="rd-ai-patch-state is-reverted">已撤销</span>
-                    <span v-else-if="fix.applied" class="rd-ai-patch-state is-done">已执行</span>
-                    <button v-if="taskOfFix(i)" type="button" class="rd-sh-chip" :class="'is-' + taskOfFix(i).status"
-                              :title="'查看任务书：' + ((taskOfFix(i).brief && taskOfFix(i).brief.title) || '')"
-                              @click="openTask(taskOfFix(i))">{{ taskStatusText(taskOfFix(i).status) }}</button>
-                    <div class="rd-ai-patch-acts">
-                      <button v-if="fix.applied && !fix.reverted" type="button" class="rd-mini"
-                              :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
-                              @click="revertFix(i)">撤销</button>
-                      <button v-else-if="!fix.applied" type="button" class="rd-mini is-primary"
-                              :disabled="taskBusy === 'new-' + i || !canApplyFix" :title="taskHint"
-                              @click="createTask(i)">{{ taskBusy === 'new-' + i ? '生成中…' : '生成任务书' }}</button>
+                <div v-if="errorMeaning" class="rd-ai-mean rd-ai-errmean" v-html="errorMeaningHtml"></div>
+              </div>
+            </div>
+            <div v-if="loc" class="rd-ai-line">
+              <span class="rd-ai-k">位置</span>
+              <span class="rd-ai-loc">
+                <span class="rd-ai-file" :title="loc.file">
+                  <span v-if="loc.dir" class="rd-ai-dir">{{ loc.dir }}/</span><b class="rd-ai-name">{{ loc.name }}</b>
+                  <span class="rd-ai-ln">{{ locLine }}</span>
+                  <span v-if="locCall" class="rd-ai-ln is-muted">{{ locCall }}</span>
+                </span>
+                <code v-if="loc.text" class="rd-ai-src">{{ loc.text }}</code>
+              </span>
+            </div>
+            <p v-if="probeFacts" class="rd-ai-line">
+              <span class="rd-ai-k">定位</span>
+              <span class="rd-ai-probe" v-html="probeFactsHtml"></span>
+            </p>
+            <p v-if="toastFacts" class="rd-ai-line">
+              <span class="rd-ai-k">提示</span>
+              <span class="rd-ai-probe" v-html="toastFactsHtml"></span>
+            </p>
+            <p class="rd-ai-line">
+              <span class="rd-ai-k">原因</span>
+              <span class="rd-ai-reason" v-html="causeHtml || '（模型没有给出结论）'"></span>
+            </p>
+
+            <div v-if="analysis.fixes && analysis.fixes.length" class="rd-ai-line">
+              <span class="rd-ai-k">改法</span>
+              <div class="rd-ai-fixes">
+                <div v-for="(fix, i) in analysis.fixes" :key="i" class="rd-ai-fix-row">
+                  <span class="rd-ai-num">{{ i + 1 }}</span>
+                  <div class="rd-ai-fix-text">
+                    <div class="rd-ai-fix-head">
+                      <b v-if="fix.label" class="rd-ai-fix-label">{{ fix.label }}</b>
+                      <span v-if="fix.advice" class="rd-ai-sep">·</span>
+                      <span v-if="fix.advice" class="rd-ai-fix-advice">{{ fix.advice }}</span>
+                      <span v-if="!fix.patch && !fix.action" class="rd-ai-advice-only"
+                            title="这条改法需要人工处理（例如重新录制定位），没有可直接执行的脚本或环境修改">仅建议</span>
+                    </div>
+                    <!-- 纯建议也可以带一条可复制的手工命令（如缺库时的 pip install）。 -->
+                    <div v-if="fix.command" class="rd-ai-command">
+                      <span class="rd-ai-command-k">命令</span>
+                      <code class="rd-ai-command-text">{{ fix.command }}</code>
+                      <button type="button" class="rd-mini rd-ai-command-copy"
+                              title="复制这条命令" @click="copyCommand(fix.command)">复制</button>
+                    </div>
+                    <!-- 结构化改法：写清改哪个文件、第几行、改成什么，能确定才给「执行」按钮。
+                         动作型改法（copy_file / install_library）显示源→目标或包名，同样可执行/撤销；
+                         纯方向建议（没有 patch/action）没有按钮，只显示文字和「仅建议」标记。 -->
+                    <div v-if="fix.patch" class="rd-ai-patch">
+                      <div class="rd-ai-patch-head">
+                        <span class="rd-ai-patch-file" :title="fix.patch.file">{{ fix.patch.file }}</span>
+                        <span class="rd-ai-patch-pos">{{ patchPosition(fix.patch) }}</span>
+                        <span v-if="fix.applied && fix.reverted" class="rd-ai-patch-state is-reverted">已撤销</span>
+                        <span v-else-if="fix.applied" class="rd-ai-patch-state is-done">已执行</span>
+                        <button v-if="taskOfFix(i)" type="button" class="rd-sh-chip" :class="'is-' + taskOfFix(i).status"
+                                  :title="'查看任务书：' + ((taskOfFix(i).brief && taskOfFix(i).brief.title) || '')"
+                                  @click="openTask(taskOfFix(i))">{{ taskStatusText(taskOfFix(i).status) }}</button>
+                        <div class="rd-ai-patch-acts">
+                          <button v-if="fix.applied && !fix.reverted" type="button" class="rd-mini"
+                                  :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
+                                  @click="revertFix(i)">撤销</button>
+                          <button v-else-if="!fix.applied" type="button" class="rd-mini is-primary"
+                                  :class="{ 'is-busy': taskBusy === 'new-' + i }"
+                                  :disabled="taskBusy === 'new-' + i || !canApplyFix" :title="taskHint"
+                                  @click="createTask(i)"><span v-if="taskBusy === 'new-' + i" class="rd-btn-spin" aria-hidden="true"></span>{{ taskBusy === 'new-' + i ? '生成中…' : '生成任务书' }}</button>
+                        </div>
+                      </div>
+                      <div v-for="(edit, ei) in fix.patch.edits" :key="ei" class="rd-ai-patch-edit">
+                        <div v-for="(line, li) in patchLines(edit, 'before')" :key="`b${li}`" class="rd-ai-diff is-del">
+                          <span class="rd-ai-diff-ln">{{ edit.kind === 'insert' ? '' : edit.line + li }}</span>
+                          <span class="rd-ai-diff-sign">-</span>
+                          <code class="rd-ai-diff-src">{{ line }}</code>
+                        </div>
+                        <div v-for="(line, li) in patchLines(edit, 'after')" :key="`a${li}`" class="rd-ai-diff is-add">
+                          <span class="rd-ai-diff-ln">{{ patchAfterLine(edit, li) }}</span>
+                          <span class="rd-ai-diff-sign">+</span>
+                          <code class="rd-ai-diff-src">{{ line }}</code>
+                        </div>
+                      </div>
+                    </div>
+                    <div v-else-if="fix.action" class="rd-ai-patch rd-ai-action">
+                      <div class="rd-ai-patch-head">
+                        <span class="rd-ai-patch-pos">{{ fix.action.kind === 'copy_file' ? '复制文件' : '安装库' }}</span>
+                        <span class="rd-ai-patch-file" :title="actionSummary(fix.action)">{{ actionSummary(fix.action) }}</span>
+                        <span v-if="fix.applied && fix.reverted" class="rd-ai-patch-state is-reverted">已撤销</span>
+                        <span v-else-if="fix.applied" class="rd-ai-patch-state is-done">已执行</span>
+                        <button v-if="taskOfFix(i)" type="button" class="rd-sh-chip" :class="'is-' + taskOfFix(i).status"
+                                  :title="'查看任务书：' + ((taskOfFix(i).brief && taskOfFix(i).brief.title) || '')"
+                                  @click="openTask(taskOfFix(i))">{{ taskStatusText(taskOfFix(i).status) }}</button>
+                        <div class="rd-ai-patch-acts">
+                          <button v-if="fix.applied && !fix.reverted" type="button" class="rd-mini"
+                                  :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
+                                  @click="revertFix(i)">撤销</button>
+                          <button v-else-if="!fix.applied" type="button" class="rd-mini is-primary"
+                                  :class="{ 'is-busy': taskBusy === 'new-' + i }"
+                                  :disabled="taskBusy === 'new-' + i || !canApplyFix" :title="taskHint"
+                                  @click="createTask(i)"><span v-if="taskBusy === 'new-' + i" class="rd-btn-spin" aria-hidden="true"></span>{{ taskBusy === 'new-' + i ? '生成中…' : '生成任务书' }}</button>
+                        </div>
+                      </div>
+                      <div class="rd-ai-action-body">{{ actionDetail(fix.action) }}</div>
                     </div>
                   </div>
-                  <div v-for="(edit, ei) in fix.patch.edits" :key="ei" class="rd-ai-patch-edit">
-                    <div v-for="(line, li) in patchLines(edit, 'before')" :key="`b${li}`" class="rd-ai-diff is-del">
-                      <span class="rd-ai-diff-ln">{{ edit.kind === 'insert' ? '' : edit.line + li }}</span>
-                      <span class="rd-ai-diff-sign">-</span>
-                      <code class="rd-ai-diff-src">{{ line }}</code>
-                    </div>
-                    <div v-for="(line, li) in patchLines(edit, 'after')" :key="`a${li}`" class="rd-ai-diff is-add">
-                      <span class="rd-ai-diff-ln">{{ patchAfterLine(edit, li) }}</span>
-                      <span class="rd-ai-diff-sign">+</span>
-                      <code class="rd-ai-diff-src">{{ line }}</code>
-                    </div>
-                  </div>
                 </div>
-                <div v-else-if="fix.action" class="rd-ai-patch rd-ai-action">
-                  <div class="rd-ai-patch-head">
-                    <span class="rd-ai-patch-pos">{{ fix.action.kind === 'copy_file' ? '复制文件' : '安装库' }}</span>
-                    <span class="rd-ai-patch-file" :title="actionSummary(fix.action)">{{ actionSummary(fix.action) }}</span>
-                    <span v-if="fix.applied && fix.reverted" class="rd-ai-patch-state is-reverted">已撤销</span>
-                    <span v-else-if="fix.applied" class="rd-ai-patch-state is-done">已执行</span>
-                    <button v-if="taskOfFix(i)" type="button" class="rd-sh-chip" :class="'is-' + taskOfFix(i).status"
-                              :title="'查看任务书：' + ((taskOfFix(i).brief && taskOfFix(i).brief.title) || '')"
-                              @click="openTask(taskOfFix(i))">{{ taskStatusText(taskOfFix(i).status) }}</button>
-                    <div class="rd-ai-patch-acts">
-                      <button v-if="fix.applied && !fix.reverted" type="button" class="rd-mini"
-                              :disabled="applyingFix === i || !canApplyFix" :title="applyHint"
-                              @click="revertFix(i)">撤销</button>
-                      <button v-else-if="!fix.applied" type="button" class="rd-mini is-primary"
-                              :disabled="taskBusy === 'new-' + i || !canApplyFix" :title="taskHint"
-                              @click="createTask(i)">{{ taskBusy === 'new-' + i ? '生成中…' : '生成任务书' }}</button>
-                    </div>
-                  </div>
-                  <div class="rd-ai-action-body">{{ actionDetail(fix.action) }}</div>
+              </div>
+            </div>
+
+            <button v-if="hasDeep" type="button" class="rd-ai-more" @click="aiDetailOpen = !aiDetailOpen">
+              {{ aiDetailOpen ? '收起依据与改法' : deepLabel }}
+              <span :class="['rd-ai-caret', { 'is-open': aiDetailOpen }]">›</span>
+            </button>
+
+            <div v-if="aiDetailOpen && hasDeep" class="rd-ai-deep">
+              <div v-if="analysis.evidence && analysis.evidence.length" class="rd-ai-block">
+                <div class="rd-ai-label">依据</div>
+                <ul class="rd-ai-list">
+                  <li v-for="(item, i) in analysis.evidence" :key="i">{{ item }}</li>
+                </ul>
+              </div>
+              <div v-if="codeFixes.length" class="rd-ai-block">
+                <div class="rd-ai-label">脚本改法</div>
+                <div v-for="(fix, i) in codeFixes" :key="i" class="rd-ai-fix">
+                  <div v-if="fix.where" class="rd-ai-where">{{ fix.where }}</div>
+                  <pre v-if="fix.before" class="rd-ai-code bad">- {{ fix.before }}</pre>
+                  <pre v-if="fix.after" class="rd-ai-code good">+ {{ fix.after }}</pre>
                 </div>
               </div>
             </div>
           </div>
         </div>
 
-        <button v-if="hasDeep" type="button" class="rd-ai-more" @click="aiDetailOpen = !aiDetailOpen">
-          {{ aiDetailOpen ? '收起依据与改法' : deepLabel }}
-          <span :class="['rd-ai-caret', { 'is-open': aiDetailOpen }]">›</span>
-        </button>
-
-        <div v-if="aiDetailOpen && hasDeep" class="rd-ai-deep">
-          <div v-if="analysis.evidence && analysis.evidence.length" class="rd-ai-block">
-            <div class="rd-ai-label">依据</div>
-            <ul class="rd-ai-list">
-              <li v-for="(item, i) in analysis.evidence" :key="i">{{ item }}</li>
-            </ul>
-          </div>
-          <div v-if="codeFixes.length" class="rd-ai-block">
-            <div class="rd-ai-label">脚本改法</div>
-            <div v-for="(fix, i) in codeFixes" :key="i" class="rd-ai-fix">
-              <div v-if="fix.where" class="rd-ai-where">{{ fix.where }}</div>
-              <pre v-if="fix.before" class="rd-ai-code bad">- {{ fix.before }}</pre>
-              <pre v-if="fix.after" class="rd-ai-code good">+ {{ fix.after }}</pre>
-            </div>
-          </div>
+          <footer class="rd-ai-dialog-foot">
+            <span v-if="analysisLive" class="rd-ai-live-foot-note">收起后分析会在后台继续</span>
+            <button v-if="canJumpToFailureLine" type="button" class="rd-mini" @click="jumpToFailureLine">定位到代码</button>
+            <button type="button" class="rd-mini primary" @click="closeAnalysisOverlay">{{ analysisLive ? '收起' : '关闭' }}</button>
+          </footer>
+        </section>
         </div>
-      </div>
-    </section>
+      </Transition>
+    </Teleport>
+
+    <ElImageViewer v-if="shotViewer.open" :url-list="shotViewer.urls" :initial-index="shotViewer.index"
+                   :z-index="3000" teleported hide-on-click-modal
+                   :show-progress="shotViewer.urls.length > 1" @close="closeShotViewer" />
 
     <!-- 自愈 Agent：任务书（只读）→ 用户确认 → 备份 / 应用 / 审查 / 重跑验证 → 定稿或回滚。
          居中弹窗展示，不占页面纵向排版：正文自己滚，底部操作始终可见。
          不依赖 state.status === 'failed'：验证重跑会收掉旧调试现场，任务书、进度与结果要一直在。 -->
     <Teleport to="body">
-      <div v-if="activeTask" class="rd-sh-mask" @mousedown.self="dismissTask(activeTask)">
+      <Transition name="rd-sh-modal">
+        <div v-if="activeTask" class="rd-sh-mask" @mousedown.self="dismissTask(activeTask)">
         <section class="rd-sh-dialog" :class="'is-' + activeTask.status" role="dialog" aria-modal="true" aria-labelledby="rd-sh-title">
           <header class="rd-sh-head">
             <span id="rd-sh-title" class="rd-sh-title">自愈任务书</span>
@@ -584,7 +693,8 @@
             </template>
           </footer>
         </section>
-      </div>
+        </div>
+      </Transition>
     </Teleport>
 
     <!-- 收起后的任务入口：仍在右下角显示进度/结果，点一下重新打开弹窗。 -->
@@ -611,7 +721,7 @@
                   :title="sideExpanded ? '收起关键字名' : '展开显示关键字名'"
                   :aria-label="sideExpanded ? '收起关键字名' : '展开显示关键字名'"
                   :aria-expanded="sideExpanded"
-                  @click="toggleSide">{{ sideExpanded ? '«' : '»' }}</button>
+                  @click="toggleSide"><span class="rd-side-caret" :class="{ 'is-open': sideExpanded }"></span></button>
           <button type="button" class="rd-btn" :disabled="!canPlay"
                   :title="state.status === 'running' ? '暂停' : '继续'"
                   @click="togglePlay">
@@ -635,11 +745,13 @@
                                                  'has-break': breaks.has(item.no) }]"
               :data-no="item.no"
               :title="`第 ${item.no} 步 · 第 ${item.lineno} 行${item.ms != null ? ' · ' + msText(item.ms) : ''}\n${item.name || ''}\n点击在这里下断点 / 取消断点`"
-              @click="toggleBreak(item.no)">
-            <span class="rd-dot">
+              :aria-label="stepAria(item)" role="button" tabindex="0"
+              @click="toggleBreak(item.no)"
+              @keydown.enter.prevent="toggleBreak(item.no)"
+              @keydown.space.prevent="toggleBreak(item.no)">
+            <span v-if="sideExpanded" class="rd-dot">
               <template v-if="item.status === 'ok'">✓</template>
               <template v-else-if="item.status === 'failed'">!</template>
-              <template v-else-if="breaks.has(item.no)">●</template>
               <template v-else-if="isCurrent(item)">▶</template>
             </span>
             <span class="rd-no">{{ item.no }}</span>
@@ -869,7 +981,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, ElImageViewer } from 'element-plus'
 import api from '../api'
 import { dockUrl, openDockWindow } from '../utils/debugDock'
 
@@ -1073,7 +1185,7 @@ async function copyLocator(text) {
     ElMessage.warning('复制失败，请手动选中复制')
   }
 }
-async function copyCommand(text) {
+async function copyCommand(text, okMessage = '已复制命令') {
   const value = String(text || '')
   if (!value) return
   try {
@@ -1088,7 +1200,7 @@ async function copyCommand(text) {
       document.execCommand('copy')
       box.remove()
     }
-    ElMessage.success('已复制命令')
+    ElMessage.success(okMessage)
   } catch (error) {
     ElMessage.warning('复制失败，请手动选中复制')
   }
@@ -1128,14 +1240,211 @@ const workspace = computed(() => route.query.workspace || '')
 // ---------- 调试拼接 ----------
 // 被测浏览器是 robot 的子孙进程拉起的，本页是另一个顶层窗口。Win32 里没有「把 A 嵌进
 // B 的客户区」的安全做法（跨进程 SetParent 会丢焦点、缩放和 DPI 全乱），所以拼接就是
-// 两块窗口摆齐：浏览器 62%、调试页 38%，看起来是一整块。
+// 两块窗口摆齐（默认浏览器 62%、调试页 38%，可拖动调整），看起来是一整块。
 //
 // 真正的难点不是第一次摆位，而是脚本自己会把浏览器撑满——被测项目的登录前置里就有
 // Maximize Browser Window。所以摆位是幂等的，refresh 之后按节流反复调，被撑大就按回去。
 const isDockWindow = computed(() => route.query.dock === '1')
 const dockOpening = ref(false)
 const dockWin = ref(null)
-const dockRatio = 0.62
+const DOCK_RATIO_STORE_KEY = 'ac-dock-ratio'
+const DOCK_DEFAULT_RATIO = 0.62
+const DOCK_MIN_RATIO = 0.35
+const DOCK_MAX_RATIO = 0.85
+const dockLimits = ref({ min: DOCK_MIN_RATIO, max: DOCK_MAX_RATIO })
+function readStoredDockRatio() {
+  try {
+    const raw = localStorage.getItem(DOCK_RATIO_STORE_KEY)
+    if (raw == null || raw === '') return DOCK_DEFAULT_RATIO
+    const value = Number(raw)
+    if (!Number.isFinite(value)) return DOCK_DEFAULT_RATIO
+    return Math.max(DOCK_MIN_RATIO, Math.min(DOCK_MAX_RATIO, value))
+  } catch (error) {
+    return DOCK_DEFAULT_RATIO
+  }
+}
+function persistDockRatio(value) {
+  try {
+    localStorage.setItem(DOCK_RATIO_STORE_KEY, String(value))
+  } catch (error) {
+    // 隐私模式 / 存储禁用时只影响下次记住偏好，不影响本次拖动。
+  }
+}
+function clampDockRatio(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return DOCK_DEFAULT_RATIO
+  return Math.max(dockLimits.value.min, Math.min(dockLimits.value.max, number))
+}
+const dockRatio = ref(readStoredDockRatio())
+const dockResizing = ref(false)
+let dockUserAdjusted = false
+const dockRatioPercent = computed(() => Math.round(dockRatio.value * 100))
+const dockMinPercent = computed(() => Math.round(dockLimits.value.min * 100))
+const dockMaxPercent = computed(() => Math.round(dockLimits.value.max * 100))
+function syncDockRatioFromStorage() {
+  if (dockResizing.value) return
+  const next = readStoredDockRatio()
+  if (Math.abs(next - dockRatio.value) > 0.001) dockRatio.value = next
+}
+function applyDockResponse(data, syncRatio = true) {
+  if (!data) return
+  const min = Number(data.min_ratio)
+  const max = Number(data.max_ratio)
+  if (Number.isFinite(min) && Number.isFinite(max) && min > 0 && max >= min) {
+    dockLimits.value = { min, max }
+  }
+  if (!syncRatio || dockResizing.value) return
+  const actual = Number(data.ratio)
+  if (!Number.isFinite(actual)) return
+  const next = clampDockRatio(actual)
+  if (Math.abs(next - dockRatio.value) > 0.001) {
+    dockRatio.value = next
+    persistDockRatio(next)
+  }
+}
+function onDockRatioStorage(event) {
+  if (event.key !== DOCK_RATIO_STORE_KEY || event.newValue == null || dockResizing.value) return
+  const next = readStoredDockRatio()
+  if (Math.abs(next - dockRatio.value) > 0.001) dockRatio.value = next
+}
+function applyDockRatio(value) {
+  const next = clampDockRatio(value)
+  if (Math.abs(next - dockRatio.value) < 0.001) return false
+  dockRatio.value = next
+  dockUserAdjusted = true
+  persistDockRatio(next)
+  return true
+}
+
+// 拖动分割线：右栏最左侧是拖动热区，按屏幕坐标换算左右比例；后端每次最多
+// 调整两块窗口，节流到约 70ms，避免鼠标移动时把 SetWindowPos 打成暴雨。
+let dockResizeState = null
+let dockResizeTimer = null
+let dockResizeInFlight = false
+let dockResizeQueued = false
+let dockResizeLastSent = 0
+function sendDockRatio(force = false) {
+  if (!runId.value || !isDockWindow.value) return
+  if (dockResizeInFlight) {
+    dockResizeQueued = true
+    return
+  }
+  const wait = force ? 0 : Math.max(0, 70 - (performance.now() - dockResizeLastSent))
+  if (wait > 0) {
+    if (!dockResizeTimer) {
+      dockResizeTimer = setTimeout(() => {
+        dockResizeTimer = null
+        sendDockRatio(true)
+      }, wait)
+    }
+    return
+  }
+  if (dockResizeTimer) {
+    clearTimeout(dockResizeTimer)
+    dockResizeTimer = null
+  }
+  dockResizeInFlight = true
+  dockResizeLastSent = performance.now()
+  const ratio = dockRatio.value
+  api.debugDock(runId.value, ratio, false).then(({ data }) => {
+    // 拖动过程中或者已经有更新比例排队时，不能让旧响应把 dockRatio 改回去；
+    // 否则最后一次请求会拿着旧比例发出去，松手后又弹回原位。
+    applyDockResponse(data, !dockResizeQueued && !dockResizing.value)
+  }).catch(() => {}).finally(() => {
+    dockResizeInFlight = false
+    if (dockResizeQueued) {
+      dockResizeQueued = false
+      sendDockRatio(true)
+    }
+  })
+}
+function onDockResizeMove(event) {
+  if (!dockResizeState || event.pointerId !== dockResizeState.pointerId) return
+  const screenX = Number(event.screenX)
+  if (!Number.isFinite(screenX)) return
+  const delta = (screenX - dockResizeState.startScreenX) / dockResizeState.screenWidth
+  if (applyDockRatio(dockResizeState.startRatio + delta)) {
+    dockResizeState.moved = true
+    sendDockRatio(false)
+  }
+}
+function finishDockResize(event) {
+  if (!dockResizeState) return
+  if (event && event.pointerId !== dockResizeState.pointerId) return
+  const { captureEl, pointerId, moved } = dockResizeState
+  try {
+    if (captureEl && captureEl.hasPointerCapture && captureEl.hasPointerCapture(pointerId)) {
+      captureEl.releasePointerCapture(pointerId)
+    }
+  } catch (error) {
+    // 指针捕获可能已经被浏览器释放，忽略即可。
+  }
+  window.removeEventListener('pointermove', onDockResizeMove)
+  window.removeEventListener('pointerup', finishDockResize)
+  window.removeEventListener('pointercancel', finishDockResize)
+  dockResizeState = null
+  dockResizing.value = false
+  persistDockRatio(dockRatio.value)
+  if (moved) sendDockRatio(true)
+}
+function stopDockResize() {
+  if (dockResizeTimer) {
+    clearTimeout(dockResizeTimer)
+    dockResizeTimer = null
+  }
+  dockResizeQueued = false
+  if (dockResizeState) {
+    const { captureEl, pointerId } = dockResizeState
+    try {
+      if (captureEl && captureEl.hasPointerCapture && captureEl.hasPointerCapture(pointerId)) {
+        captureEl.releasePointerCapture(pointerId)
+      }
+    } catch (error) { /* 忽略已释放的指针捕获 */ }
+    window.removeEventListener('pointermove', onDockResizeMove)
+    window.removeEventListener('pointerup', finishDockResize)
+    window.removeEventListener('pointercancel', finishDockResize)
+    dockResizeState = null
+  }
+  dockResizing.value = false
+}
+function startDockResize(event) {
+  if (event.button !== 0 || event.isPrimary === false || dockCollapsed.value) return
+  event.preventDefault()
+  const screenWidth = Math.max(1, Number(window.screen && window.screen.availWidth)
+    || Number(window.innerWidth) || 1)
+  const startScreenX = Number(event.screenX)
+  dockResizeState = {
+    pointerId: event.pointerId,
+    startScreenX: Number.isFinite(startScreenX) ? startScreenX : 0,
+    startRatio: dockRatio.value,
+    screenWidth,
+    captureEl: event.currentTarget,
+    moved: false,
+  }
+  dockResizing.value = true
+  try {
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+  } catch (error) { /* 不支持 pointer capture 时仍可靠 window 监听 */ }
+  window.addEventListener('pointermove', onDockResizeMove)
+  window.addEventListener('pointerup', finishDockResize)
+  window.addEventListener('pointercancel', finishDockResize)
+}
+function resetDockRatio() {
+  if (applyDockRatio(DOCK_DEFAULT_RATIO)) sendDockRatio(true)
+}
+function onDockResizeKeydown(event) {
+  if (dockCollapsed.value) return
+  const step = event.shiftKey ? 0.05 : 0.02
+  let next = null
+  if (event.key === 'ArrowLeft') next = dockRatio.value - step
+  else if (event.key === 'ArrowRight') next = dockRatio.value + step
+  else if (event.key === 'Home') next = DOCK_DEFAULT_RATIO
+  else if (event.key === 'End') next = dockLimits.value.max
+  if (next == null) return
+  event.preventDefault()
+  if (applyDockRatio(next)) sendDockRatio(true)
+}
+
 // 只有「正在跑」才收成 56px 竖轨，把宽度全还给被测页面。启动中、暂停、失败、跑完都
 // 展开——停住却只剩一条轨，用户根本不知道脚本卡在哪、为什么停。
 const dockCollapsed = ref(false)
@@ -1146,6 +1455,19 @@ let dockTick = 0
 // 见过活跃态才启用结束自动关闭：直接打开一条早就跑完的记录不该把窗口关掉。
 let dockAutoCloseArmed = false
 
+// 每个 run 只允许「首次拼接」把窗口提到前台一次，记在 sessionStorage 里：调试栏
+// 刷新（包括 healBlankDock 的自动重载）不会再从用户手里抢一次焦点。
+function claimDockRaise(id) {
+  const key = 'ac-dock-raised-' + String(id || '').slice(0, 8)
+  try {
+    if (sessionStorage.getItem(key)) return false
+    sessionStorage.setItem(key, '1')
+    return true
+  } catch (error) {
+    return true
+  }
+}
+
 function dockPayload() {
   return { run: runId.value, workspace: workspace.value, caseId: route.query.case }
 }
@@ -1154,10 +1476,13 @@ function dockPayload() {
 // 外壳。后端起不来（没有 Edge、非 Windows）时退回弹窗，功能还是能用，只是不好看。
 async function openDock() {
   if (!runId.value) return
+  syncDockRatioFromStorage()
   const url = dockUrl(router, dockPayload())
   // 主动点「拼接」是想看调试栏，不是想再收成一条；自动带出的那个窗口才默认收起。
   dockCollapsed.value = false
   dockOpening.value = true
+  // 用户主动点「拼接」：这次允许把两块窗口提到前台（同一个 run 只记一次）。
+  claimDockRaise(runId.value)
   try {
     const { data } = await api.openDockPanel(runId.value, url)
     if (data && data.found) {
@@ -1185,25 +1510,29 @@ async function openDock() {
 // 找不到就退让重试 12 秒，之后交给轮询里的守护继续等——它一出现就会被摆进来。
 function pumpDock(tries, forceRaise = false) {
   dockOpening.value = tries === 0
-  api.debugDock(runId.value, dockRatio, dockCollapsed.value, forceRaise).then(({ data }) => {
+  api.debugDock(runId.value, dockRatio.value, dockCollapsed.value, forceRaise).then(({ data }) => {
     dockOpening.value = false
+    // 首次/重试摆位可以校准实际比例，但用户已经手动拖过之后就不能拿旧响应盖回去。
+    applyDockResponse(data, !dockUserAdjusted && !dockResizing.value)
     if (data && data.supported === false) {
       ElMessage.info('当前系统不支持窗口摆位，拼接用不了；可以在副屏上手动排一下')
       dockArmed = false
       return
     }
     if (data && data.found && data.panel) return
-    if (tries < 24) setTimeout(() => pumpDock(tries + 1), 500)
+    // 首次拼接的 forceRaise 要一直带到真正摆好为止：浏览器是 suite setup 里才
+    // 拉起来的，第一次调时它常常还没出现；摆好之后守护轮询就不再带 raise 了。
+    if (tries < 24) setTimeout(() => pumpDock(tries + 1, forceRaise), 500)
   }).catch(() => {
     dockOpening.value = false
     // 开窗那几秒后端会撞上「窗口还没出来 / 还没登记」，一次失败就放弃的话，
     // 窗口留在边缘位置不再被摆回来。和「没找到」一样继续退让重试。
-    if (tries < 24) setTimeout(() => pumpDock(tries + 1), 500)
+    if (tries < 24) setTimeout(() => pumpDock(tries + 1, forceRaise), 500)
   })
 }
 
 // 轮询 300ms 一次，摆位 1.5 秒一次就够：被 Maximize 撑大后最多 1.5 秒按回去，
-// 又不至于每秒都去碰 SetWindowPos。
+// 又不至于每秒都去碰 SetWindowPos。守护只静默摆位（不带 raise），不抢前台。
 // 只有「正在跑」才收起——那时用户要看被测页面。任何停下来的状态（暂停、失败、断点、
 // 跑完）都自动展开：停住却只剩一条竖轨，用户根本不知道脚本卡在哪、为什么停。
 watch(() => state.value.status, (status) => {
@@ -1215,10 +1544,13 @@ function guardDock() {
   // 只有调试栏窗口能决定收不收：主窗口的 dockCollapsed 是按开窗那一刻算的，
   // 之后没人更新它，拿它去守护就等于每 1.5 秒把窗口按回收起状态——而调试栏页面
   // 自己已经展开了，结果是窗口只露出最左一条、看着整片白（重新开始后就是这一出）。
-  if (!dockArmed || !runId.value || !isDockWindow.value) return
+  if (!dockArmed || !runId.value || !isDockWindow.value || dockResizing.value) return
   if (++dockTick % 5) return
   // 必须带上当前收起状态：不然守护每 1.5 秒把窗口按回展开，用户刚收起来又自己弹开。
-  api.debugDock(runId.value, dockRatio, dockCollapsed.value).catch(() => {})
+  api.debugDock(runId.value, dockRatio.value, dockCollapsed.value)
+    // 守护只同步实际可拖范围，不拿轮询响应覆盖用户刚拖到的比例。
+    .then(({ data }) => applyDockResponse(data, false))
+    .catch(() => {})
 }
 
 // 后端按 `AutoCase 调试栏 <run 前 8 位>` 找这个窗口，标题必须定死；用应用默认标题
@@ -1256,7 +1588,8 @@ async function setDockCollapsed(next) {
   if (dockCollapsed.value === next) return
   dockCollapsed.value = next
   try {
-    await api.debugDock(runId.value, dockRatio, next)
+    const { data } = await api.debugDock(runId.value, dockRatio.value, next)
+    applyDockResponse(data, false)
   } catch (error) {
     // 失败不回滚：回滚会让「页面按收起排版、窗口其实已经展开」——整页只剩一条竖轨，
     // 看起来就是白屏。摆位是幂等的，下一轮 guardDock 会带着同一个意图重发，自己会好。
@@ -1271,6 +1604,7 @@ function toggleDock() {
 // 主界面要关旧窗、开一个新窗；正在调试栏窗口里点的，窗口不换，把标题和后端登记
 // 换绑到新 run 上再重新摆位。两种情况都要保证停住时有工具栏可点。
 async function reattachDock(oldId, newId) {
+  syncDockRatioFromStorage()
   if (isDockWindow.value) {
     // 标题要在路由换完之后再改：syncDockTitle 读的是 runId 这个 computed。
     syncDockTitle()
@@ -1278,7 +1612,9 @@ async function reattachDock(oldId, newId) {
       await api.rebindDockPanel(newId, oldId).catch(() => {})
     }
     dockCollapsed.value = state.value.status === 'running'
-    pumpDock(0)
+    // 「重新开始」是用户主动点的：新 run 的第一次拼接允许提到前台一次。
+    claimDockRaise(newId)
+    pumpDock(0, true)
     return
   }
   if (oldId && oldId !== newId) {
@@ -1298,6 +1634,7 @@ async function reattachDock(oldId, newId) {
     if (data && data.found) {
       dockArmed = true
       dockCollapsed.value = state.value.status === 'running'
+      claimDockRaise(newId)
       pumpDock(0, true)
       return
     }
@@ -1307,6 +1644,7 @@ async function reattachDock(oldId, newId) {
       win.focus()
       dockArmed = true
       dockCollapsed.value = state.value.status === 'running'
+      claimDockRaise(newId)
       pumpDock(0, true)
     }
   } catch (error) {
@@ -1362,8 +1700,12 @@ const canStop = computed(() => !finished.value && state.value.status !== 'starti
 // 模型用「录制时选的那个」：后端从生成记录里取，取不到再回落设置里的默认模型。
 const analysis = computed(() => state.value.analysis || null)
 const analyzing = ref(false)
-// 面板默认展开：点了按钮就是想看结论，再让用户点一次「展开」没道理。
-const analysisOpen = ref(true)
+// 诊断内容默认收在当前窗口的浮层里，页面打开时先让代码区完整显示。
+const analysisOpen = ref(false)
+const aiDialogEl = ref(null)
+let aiOverlayTrigger = null
+const shotViewer = ref({ open: false, urls: [], index: 0 })
+let shotViewerTrigger = null
 // 依据和代码改法默认收起来：面板上只留「报错什么意思 / 为什么 / 怎么改」三行。
 // 想看证据（比如想确认那 518ms 是不是等待没生效）再点开。
 const aiDetailOpen = ref(false)
@@ -1390,6 +1732,10 @@ const locCall = computed(() => {
   const item = loc.value
   if (!item || item.in_case || !item.case_line) return ''
   return `用例第 ${item.case_line} 行调用`
+})
+const canJumpToFailureLine = computed(() => {
+  const item = loc.value
+  return !!(item && (item.line || item.kw_start))
 })
 // AI 文本里最值得一眼看到的词：界面和脚本里的关键字、变量、定位、提示原文。
 // 只做「转义后再包一层 span」，不解析 Markdown/HTML，模型输出的标签不会生效。
@@ -1489,9 +1835,137 @@ const toastFactsHtml = computed(() => prettyAiText(toastFacts.value))
 const diagnosisTag = computed(() => (analysis.value?.tag || '').trim())
 const diagnosisKind = computed(() => (analysis.value?.tag_kind || '').trim())
 const diagnosisTagClass = computed(() => (diagnosisKind.value ? `is-${diagnosisKind.value}` : ''))
+const rawErrorText = computed(() => String(state.value.error || '').trim() || '这一步执行失败')
+const diagTagText = computed(() => diagnosisTag.value || String(analysis.value?.category || '').trim())
+const diagSummary = computed(() => {
+  const item = analysis.value
+  if (item) {
+    if (item.status === 'running') return String(item.progress || '').replace(/\s+/g, ' ').trim() || 'AI 分析中…'
+    if (item.status === 'failed') return String(item.error || '').replace(/\s+/g, ' ').trim() || 'AI 分析失败'
+    const text = errorMeaning.value || causeText.value
+    if (text) return text.replace(/\s+/g, ' ').trim()
+  }
+  return rawErrorText.value.replace(/\s+/g, ' ').trim()
+})
 // 后端在跑分析时按钮也要转：POST 立刻返回（202），只靠 analyzing 会一秒就停，
 // 看起来像点了个寂寞。
 const analysisRunning = computed(() => analysis.value?.status === 'running')
+const analysisLive = computed(() => analyzing.value || analysisRunning.value)
+const localAnalysisStartedAt = ref(0)
+const analysisClockNow = ref(Date.now())
+let analysisClockTimer = null
+
+function analysisStartedMs(value) {
+  const raw = String(value || '').trim()
+  if (!raw) return 0
+  const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T')
+  const ms = Date.parse(/[zZ]|[+-]\d\d:\d\d$/.test(normalized) ? normalized : normalized + 'Z')
+  return Number.isFinite(ms) ? ms : 0
+}
+
+const analysisLiveStartMs = computed(() => analysisStartedMs(analysis.value?.started_at) || localAnalysisStartedAt.value)
+const analysisLiveElapsedText = computed(() => {
+  if (!analysisLive.value) return ''
+  const start = analysisLiveStartMs.value
+  if (!start) return ''
+  const seconds = Math.max(0, Math.floor((analysisClockNow.value - start) / 1000))
+  if (seconds < 60) return `${seconds}s`
+  return `${Math.floor(seconds / 60)}分${String(seconds % 60).padStart(2, '0')}秒`
+})
+const analysisLiveProgress = computed(() => {
+  const text = String(analysis.value?.progress || '').trim()
+  if (text) return text
+  if (analyzing.value && !analysis.value) return '正在提交失败现场，准备分析…'
+  return '模型正在阅读报错、脚本上下文和失败截图；需要时会直接查询当前页面…'
+})
+const analysisPageLookupActive = computed(() => {
+  const text = String(analysis.value?.progress || '').trim()
+  return text.startsWith('正在') && /(页面|元素|定位|候选)/.test(text)
+})
+const analysisPageLookupDone = computed(() => {
+  const text = String(analysis.value?.progress || '').trim()
+  return text.startsWith('已拿到页面查询结果') || !!((analysis.value?.tool_calls || []).length)
+})
+
+function syncAnalysisClock(active) {
+  if (active) {
+    analysisClockNow.value = Date.now()
+    if (!analysisClockTimer) {
+      analysisClockTimer = setInterval(() => { analysisClockNow.value = Date.now() }, 1000)
+    }
+    return
+  }
+  if (analysisClockTimer) {
+    clearInterval(analysisClockTimer)
+    analysisClockTimer = null
+  }
+}
+watch(analysisLive, active => syncAnalysisClock(active), { immediate: true })
+
+const analysisActionText = computed(() => {
+  if (analyzing.value || analysisRunning.value) return '分析中…'
+  if (analysis.value?.status === 'done') return '查看分析'
+  if (analysis.value?.status === 'failed') return '重试分析'
+  return 'AI 分析'
+})
+
+function showAnalysisOverlay() {
+  if (!analysisOpen.value) {
+    const active = document.activeElement
+    aiOverlayTrigger = active && typeof active.focus === 'function' ? active : null
+  }
+  analysisOpen.value = true
+  nextTick(() => aiDialogEl.value?.focus?.())
+}
+
+function closeAnalysisOverlay() {
+  if (!analysisOpen.value) return
+  analysisOpen.value = false
+  const trigger = aiOverlayTrigger
+  aiOverlayTrigger = null
+  nextTick(() => {
+    if (trigger && document.contains(trigger)) trigger.focus?.()
+  })
+}
+
+function aiDialogFocusables() {
+  const root = aiDialogEl.value
+  if (!root) return []
+  return [...root.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+    .filter(el => el.getClientRects().length > 0)
+}
+
+function onAiDialogKeydown(event) {
+  if (event.key === 'Escape') {
+    if (shotViewer.value.open) return
+    event.stopPropagation()
+    closeAnalysisOverlay()
+    return
+  }
+  if (event.key !== 'Tab') return
+  const items = aiDialogFocusables()
+  if (!items.length) {
+    event.preventDefault()
+    return
+  }
+  const first = items[0]
+  const last = items[items.length - 1]
+  const active = document.activeElement
+  if (event.shiftKey) {
+    if (active === first || active === aiDialogEl.value) {
+      event.preventDefault()
+      last.focus()
+    }
+  } else if (active === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function openOrRunAnalysis() {
+  showAnalysisOverlay()
+  if (!analysis.value || analysis.value.status === 'failed') analyzeFailure()
+}
 // 依据 / 代码改法只在「真有东西」时才给入口：模型经常两样都不给。
 const codeFixes = computed(() => (analysis.value?.fixes || [])
   .filter(fix => fix.before || fix.after || fix.where))
@@ -1503,7 +1977,6 @@ const deepLabel = computed(() => {
   if (codeFixes.value.length) parts.push('脚本改法')
   return parts.join(' · ') || '详情'
 })
-const FIX_NUM = ['①', '②', '③']
 // 分析时用的那张失败截图。后端只回相对运行目录的路径，这里拼成产物地址
 // （和运行记录页同一个读图接口，<img> 能直接用）。
 // 老的分析结果没有 shot 字段，退回 state.shot——不然重分析之前面板上什么都不显示。
@@ -1516,7 +1989,7 @@ const shotBroken = ref(false)
 watch(shotUrl, () => { shotBroken.value = false })
 const shotTip = computed(() => (analysis.value?.vision === false
   ? '失败时的画面。当前模型没有开启图片输入，这次结论只依据文字'
-  : '失败时的画面，AI 分析参考的就是这一张；点开看原图'))
+  : '失败时的画面，AI 分析参考的就是这一张；点击在当前窗口查看大图'))
 // 后端只给失败瞬间这一张（老记录可能还带步骤图），这里拼成可点的缩略图。
 const aiShots = computed(() => {
   const list = analysis.value?.shots
@@ -1526,9 +1999,27 @@ const aiShots = computed(() => {
     ...item,
     url: api.testRunArtifactUrl(runId.value, item.path),
     tip: `${item.label || '截图'}${item.step_name ? ` · ${item.step_name}` : ''}`
-      + (blind ? '（当前模型没有开启图片输入，这次结论只依据文字）' : '；AI 分析参考的就是这张画面，点开看原图'),
+      + (blind ? '（当前模型没有开启图片输入，这次结论只依据文字）' : '；AI 分析参考的就是这张画面，点击在当前窗口查看大图'),
   }))
 })
+function openShotViewer(index = 0) {
+  const urls = aiShots.value.length
+    ? aiShots.value.map(item => item.url)
+    : (shotUrl.value && !shotBroken.value ? [shotUrl.value] : [])
+  if (!urls.length) return
+  const safeIndex = Math.max(0, Math.min(Number(index) || 0, urls.length - 1))
+  shotViewerTrigger = document.activeElement
+  shotViewer.value = { open: true, urls, index: safeIndex }
+}
+
+function closeShotViewer() {
+  shotViewer.value = { open: false, urls: [], index: 0 }
+  const trigger = shotViewerTrigger
+  shotViewerTrigger = null
+  nextTick(() => {
+    if (trigger && document.contains(trigger)) trigger.focus?.()
+  })
+}
 const toolCallsTip = computed(() => (analysis.value?.tool_calls || [])
   .map((item) => (item.tool === 'find_elements' ? '查页面元素'
     : item.tool === 'get_candidates' ? '生成并验证候选定位'
@@ -1730,8 +2221,10 @@ async function askRestartAfterSave(message, title = '保存成功') {
 
 async function analyzeFailure() {
   if (analyzing.value || analysisRunning.value || !runId.value) return
+  localAnalysisStartedAt.value = Date.now()
+  analysisClockNow.value = localAnalysisStartedAt.value
   analyzing.value = true
-  analysisOpen.value = true
+  showAnalysisOverlay()
   aiDetailOpen.value = false
   try {
     const { data } = await api.analyzeDebugRun(runId.value)
@@ -2557,6 +3050,17 @@ function isCurrent(item) {
     && ['running', 'paused', 'failed', 'breakpoint'].includes(state.value.status)
 }
 
+function stepAria(item) {
+  const status = item.status === 'ok' ? '已完成'
+    : item.status === 'failed' ? '失败'
+      : isCurrent(item) ? '当前步骤' : '待执行'
+  const parts = [`第 ${item.no} 步`, status]
+  if (item.lineno) parts.push(`第 ${item.lineno} 行`)
+  if (item.name) parts.push(item.name)
+  if (breaks.value.has(item.no)) parts.push('已设断点')
+  return parts.join('，') + '；点击切换断点'
+}
+
 // 一步几毫秒时写成 88ms，超过一秒写成 1.2s。整列数字窄，不换单位会撑开。
 function msText(ms) {
   if (ms == null) return ''
@@ -3068,6 +3572,28 @@ function scrollToFrame() {
   })
 }
 
+function jumpToFailureLine() {
+  const item = loc.value
+  const lineNo = Number(item?.line || item?.kw_start || 0)
+  if (!lineNo) return
+  const useFrame = item?.in_case === false
+    || !!(item?.file && state.value.file && item.file !== state.value.file)
+  closeAnalysisOverlay()
+  nextTick(() => {
+    if (useFrame) {
+      const box = kwEl.value
+      const line = box?.querySelector(`[data-kw-line="${lineNo}"]`)
+      if (line && box) {
+        smoothScroll(line, box)
+        return
+      }
+    }
+    const box = codeEl.value
+    const line = box?.querySelector(`[data-line="${lineNo}"]`)
+    if (line && box) smoothScroll(line, box)
+  })
+}
+
 watch(() => state.value.current, scrollToCurrent)
 // 关键字切了要重画下半栏（内容整体换了），同一关键字内只是行号变化时滚动跟随。
 // 跨文件时文件名也得算进 key：同名关键字在两个资源里各有一份，行号可能一样。
@@ -3087,6 +3613,7 @@ onMounted(async () => {
   }
   syncDockTitle()
   document.addEventListener('click', onPickDocClick, true)
+  window.addEventListener('storage', onDockRatioStorage)
   const data = await refresh()
   if (data) await loadCode()
   await loadTasks()
@@ -3098,13 +3625,18 @@ onMounted(async () => {
     dockArmed = true
     // 刷新时如果脚本正在跑，先按运行态收起；其余状态默认展开。
     dockCollapsed.value = state.value.status === 'running'
-    pumpDock(0)
+    // 只有点「调试执行」后第一次打开调试栏才把两块窗口提到前台一次；之后刷新 /
+    // 自动重载都只静默摆位（claimDockRaise 返回 false），不再抢焦点。
+    pumpDock(0, claimDockRaise(runId.value))
   }
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', onPickDocClick, true)
+  window.removeEventListener('storage', onDockRatioStorage)
+  stopDockResize()
   stopPoll()
+  syncAnalysisClock(false)
   stopTaskPoll()
   // 调试栏只是一个展示窗口：关掉它不该把还在跑的调试一起掐死，主界面那边还要继续
   // 单步。真正结束调试的入口是主窗口的「退出」，或者调试栏上的「退出拼接」（它会先
@@ -3256,22 +3788,139 @@ onBeforeUnmount(() => {
 }
 .rd-ai-spark { margin-right: 4px; font-size: 11px; }
 
-/* AI 分析结果：横幅下面一块独立区域，内容长了自己滚，不挤代码区。 */
-.rd-ai {
+/* 失败摘要条：只占一行，完整报错和 AI 分析在当前窗口浮层里看。 */
+.rd-fail-strip {
   flex: none;
-  max-height: 46vh;
-  overflow: auto;
-  padding: 10px 16px 14px;
-  background: var(--bg-card);
-  border-bottom: 1px solid var(--line-soft);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 10px 6px 12px;
+  background: var(--danger-soft);
+  border-bottom: 1px solid var(--danger-line);
 }
-.rd-ai-head { display: flex; align-items: center; gap: 8px; }
-.rd-ai-title { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.rd-fail-strip-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rd-fail-strip-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.rd-fail-strip-title { flex: none; font-size: 12.5px; font-weight: 700; color: var(--danger); white-space: nowrap; }
+.rd-fail-strip-text {
+  flex: 1; min-width: 0; font-size: 12px; color: var(--ink-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rd-fail-strip-acts { flex: none; display: flex; align-items: center; gap: 4px; }
+.rd-fail-strip-acts .rd-mini.is-warn {
+  border-color: var(--warn); color: var(--warn); background: var(--warn-soft);
+}
+.rd-fail-strip-acts .rd-mini.primary { min-width: 64px; }
+
+/* 失败诊断头：浮层里的红色标题区和现场提示。 */
+.rd-diag-head {
+  padding: 10px 14px;
+  background: var(--danger-soft);
+  border-bottom: 1px solid var(--danger-line);
+}
+.rd-diag-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.rd-diag-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--danger); flex: none; }
+.rd-diag-title { font-size: 13px; font-weight: 700; color: var(--danger); white-space: nowrap; }
+.rd-diag-acts { margin-left: auto; flex: none; display: flex; align-items: center; gap: 4px; }
+/* 描边小按钮：全局修好 plain 之后底色已经是浅主色，这里把底色收到全透明，
+   避免在红色横幅上又叠一层蓝调色块（沿用原来失败横幅的处理）。 */
+.rd-diag-acts :deep(.el-button--primary.is-plain) {
+  background: transparent;
+  border-color: rgba(10, 132, 255, .5);
+  color: var(--accent-ink);
+}
+.rd-diag-acts :deep(.el-button--primary.is-plain:not(.is-disabled):hover) {
+  background: var(--accent-soft);
+  border-color: rgba(10, 132, 255, .7);
+  color: var(--accent-ink);
+}
+.rd-diag-hint { margin-top: 5px; padding-left: 14px; font-size: 12px; color: var(--ink-2); line-height: 1.6; }
+.rd-diag-body { flex: 1; min-height: 0; overflow: auto; padding: 10px 14px 14px; }
+
+/* AI 诊断浮层：固定在当前调试窗口内，任务书弹窗 z-index 更高，图片查看器再高一层。 */
+.rd-ai-mask {
+  position: fixed; inset: 0; z-index: 1850;
+  display: flex; align-items: center; justify-content: center;
+  padding: 12px;
+  background: rgba(15, 23, 42, .46);
+  backdrop-filter: blur(2px);
+}
+.rd-ai-dialog {
+  width: min(960px, calc(100vw - 24px));
+  height: min(900px, calc(100vh - 24px));
+  max-height: calc(100vh - 24px);
+  display: flex; flex-direction: column;
+  transition: height .24s cubic-bezier(.2, .8, .2, 1);
+  overflow: hidden;
+  outline: none;
+  border: 1px solid var(--line-soft);
+  border-top: 3px solid var(--danger);
+  border-radius: 12px;
+  background: var(--bg-card);
+  box-shadow: 0 24px 72px rgba(15, 23, 42, .34);
+}
+.rd-ai-dialog.is-live { height: min(500px, calc(100vh - 24px)); }
+.rd-ai-dialog:focus-visible { outline: none; }
+.rd-ai-dialog-head { flex: none; }
+.rd-ai-dialog .rd-diag-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rd-ai-dialog .rd-diag-body { flex: 1; min-height: 0; overflow: auto; }
+.rd-ai-dialog-foot {
+  flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
+  padding: 10px 14px; border-top: 1px solid var(--line-soft);
+  background: var(--bg-card);
+}
+.rd-ai-modal-enter-active, .rd-ai-modal-leave-active {
+  transition: background-color .18s ease, backdrop-filter .18s ease;
+}
+.rd-ai-modal-leave-active { transition-duration: .14s; }
+.rd-ai-modal-enter-from, .rd-ai-modal-leave-to {
+  background-color: rgba(15, 23, 42, 0);
+  backdrop-filter: blur(0);
+}
+.rd-ai-modal-enter-active .rd-ai-dialog {
+  transition: transform .22s cubic-bezier(.2, .8, .2, 1), opacity .18s ease;
+  transform-origin: 50% 18%;
+}
+.rd-ai-modal-leave-active .rd-ai-dialog {
+  transition: transform .14s ease, opacity .12s ease;
+  transform-origin: 50% 18%;
+}
+.rd-ai-modal-enter-from .rd-ai-dialog { opacity: 0; transform: translateY(10px) scale(.965); }
+.rd-ai-modal-leave-to .rd-ai-dialog { opacity: 0; transform: translateY(5px) scale(.985); }
+.rd-ai-live-foot-note { margin-right: auto; font-size: 11px; color: var(--muted); }
+@media (max-width: 560px) {
+  .rd-fail-strip { gap: 4px; padding-left: 8px; padding-right: 6px; }
+  .rd-fail-strip-tag { display: none; }
+  .rd-fail-strip-acts .rd-mini { padding: 0 7px; }
+  .rd-ai-mask { padding: 8px; }
+  .rd-ai-dialog {
+    width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
+    max-height: calc(100vh - 16px);
+  }
+  .rd-ai-dialog.is-live { height: min(500px, calc(100vh - 16px)); }
+}
+
+.rd-ai-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rd-ai-title { font-size: 12px; font-weight: 700; color: var(--accent-ink); margin-right: 2px; white-space: nowrap; }
 .rd-ai-state { font-size: 12px; color: var(--muted); }
 .rd-ai-state.bad { color: var(--danger); }
 .rd-ai-tag {
-  font-size: 11.5px; padding: 1px 6px; border-radius: 4px;
-  background: var(--danger-soft); color: var(--danger);
+  font-size: 11px; line-height: 1.3; padding: 2px 8px; border-radius: 5px;
+  background: var(--danger-soft); color: var(--danger); white-space: nowrap;
 }
 .rd-ai-tag.muted { background: transparent; color: var(--muted); border: 1px solid var(--line-soft); }
 /* 诊断标签按大类着色：定位/脚本用红，元素/断言/前置/数据用橙，等待/环境用蓝，其它用灰。 */
@@ -3285,7 +3934,7 @@ onBeforeUnmount(() => {
 .rd-ai-tag.is-env { background: var(--accent-soft); color: var(--accent-ink); }
 .rd-ai-tag.is-other { background: var(--bg-sunken); color: var(--muted); }
 .rd-ai-meta {
-  margin-left: auto; font-size: 11.5px; color: var(--muted);
+  margin-left: auto; font-size: 11px; color: var(--muted); white-space: nowrap;
   font-family: var(--mono, ui-monospace, monospace);
 }
 /* 失败截图缩略图：24px 见方，只证明「分析时看的是这张」，要看细节点开原图。
@@ -3293,20 +3942,122 @@ onBeforeUnmount(() => {
 /* 截图缩略图（现在只有失败瞬间这一张，老记录可能带多张）。仍只占头行一排。 */
 .rd-ai-shots { flex: none; display: flex; align-items: center; gap: 4px; }
 .rd-ai-shot {
-  flex: none; width: 24px; height: 24px; border-radius: 4px; overflow: hidden;
+  flex: none; width: 24px; height: 24px; padding: 0; border-radius: 4px; overflow: hidden;
   border: 1px solid var(--line-soft); background: var(--bg-sunken);
-  display: block; line-height: 0;
+  display: block; line-height: 0; cursor: zoom-in; appearance: none;
 }
-.rd-ai-shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.rd-ai-shot img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .15s ease; }
 .rd-ai-shot:hover { border-color: var(--accent-ink); }
+.rd-ai-shot:hover img { transform: scale(1.06); }
+.rd-ai-shot:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .rd-ai-shot-note { flex: none; font-size: 11px; color: var(--muted); white-space: nowrap; }
 .rd-ai-pending { margin-top: 8px; font-size: 12.5px; color: var(--muted); line-height: 1.7; }
 .rd-ai-pending.bad { color: var(--danger); }
-.rd-ai-body { margin-top: 8px; max-width: 780px; }
-/* 报错 / 位置 / 原因 / 改法 共用一条 28px 标签列，正文都从 36px 开始，读起来是一列。 */
-.rd-ai-line { display: flex; gap: 8px; margin: 0 0 5px; }
-.rd-ai-k { flex: none; width: 28px; font-size: 11.5px; color: var(--muted); line-height: 1.75; }
+.rd-ai-body { margin-top: 8px; }
+.rd-ai-live-inline {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; font-weight: 600; color: var(--accent-ink); white-space: nowrap;
+}
+.rd-ai-live-inline i, .rd-ai-live-dot {
+  display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
+  animation: rd-ai-breathe 1.4s ease-in-out infinite;
+}
+.rd-ai-process {
+  margin-top: 8px; padding: 12px;
+  border: 1px solid var(--line-soft); border-radius: 10px;
+  background: var(--bg-sunken);
+}
+.rd-ai-process-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.rd-ai-process-state { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12.5px; color: var(--ink); }
+.rd-ai-process-state b { font-weight: 600; }
+.rd-ai-live-time {
+  flex: none; margin-left: auto; color: var(--muted);
+  font-family: var(--mono, ui-monospace, Consolas, monospace);
+  font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.rd-ai-process-track {
+  position: relative; height: 3px; margin: 10px 0 12px; overflow: hidden;
+  border-radius: 999px; background: var(--line-soft);
+}
+.rd-ai-process-track span {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 34%; border-radius: inherit;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: rd-ai-scan 1.8s ease-in-out infinite;
+}
+.rd-ai-process-steps {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+  margin: 0; padding: 0; list-style: none;
+  font-size: 11px; color: var(--faint);
+}
+.rd-ai-process-steps li { display: inline-flex; align-items: center; gap: 5px; }
+.rd-ai-process-steps li + li::before {
+  content: ''; width: 14px; height: 1px; margin: 0 4px; background: var(--line-ctl);
+}
+.rd-ai-step-mark {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 14px; height: 14px; border: 1px solid var(--line-ctl); border-radius: 50%;
+  font-size: 9px; line-height: 1; color: transparent;
+}
+.rd-ai-process-steps li.is-done { color: var(--ink-2); }
+.rd-ai-process-steps li.is-done .rd-ai-step-mark { border-color: var(--ok); background: var(--ok); color: #fff; }
+.rd-ai-process-steps li.is-active { color: var(--accent-ink); font-weight: 600; }
+.rd-ai-process-steps li.is-active .rd-ai-step-mark {
+  border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.rd-ai-activity {
+  display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; padding: 9px 10px;
+  border: 1px solid var(--line-faint); border-radius: 8px; background: var(--bg-card);
+}
+.rd-ai-activity-mark { flex: none; color: var(--accent); font-size: 13px; line-height: 1.55; }
+.rd-ai-activity-title { margin-bottom: 2px; font-size: 10.5px; color: var(--muted); }
+.rd-ai-activity-text { font-size: 12.5px; line-height: 1.55; color: var(--ink); word-break: break-word; }
+.rd-ai-skeleton { display: flex; flex-direction: column; gap: 9px; margin-top: 12px; }
+.rd-ai-skeleton-row { display: flex; align-items: flex-start; gap: 10px; }
+.rd-ai-skeleton-k { flex: none; width: 30px; font-size: 11px; line-height: 1.6; color: var(--faint); }
+.rd-ai-skeleton-lines { flex: 1; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.rd-ai-skeleton-lines i {
+  display: block; height: 9px; border-radius: 5px;
+  background: linear-gradient(90deg, var(--bg-card) 25%, var(--line-soft) 50%, var(--bg-card) 75%);
+  background-size: 200% 100%; animation: rd-ai-shimmer 1.7s linear infinite;
+}
+.rd-ai-skeleton-lines i.is-full { width: 100%; }
+.rd-ai-skeleton-lines i.is-wide { width: 78%; }
+.rd-ai-skeleton-lines i.is-mid { width: 56%; }
+.rd-ai-result-in { animation: rd-ai-result-in .24s cubic-bezier(.2, .8, .2, 1) both; }
+@keyframes rd-ai-breathe {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .45; transform: scale(.8); }
+}
+@keyframes rd-ai-scan {
+  0% { left: -36%; }
+  100% { left: 102%; }
+}
+@keyframes rd-ai-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+@keyframes rd-ai-result-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+/* 报错 / 位置 / 原因 / 改法 共用一条 30px 标签列，正文都从 38px 开始，读起来是一列。
+   行与行之间用细线分隔，内容再多也是一行一件事。 */
+.rd-ai-line { display: flex; gap: 8px; margin: 0; padding: 8px 0; border-top: 1px solid var(--line-faint); }
+.rd-ai-body > .rd-ai-line:first-child { border-top: none; padding-top: 4px; }
+.rd-ai-k { flex: none; width: 30px; font-size: 11.5px; color: var(--muted); line-height: 1.75; }
 .rd-ai-mean { font-size: 12.5px; color: var(--ink-2); line-height: 1.7; }
+/* 报错行：上面原始报错（等宽红调），下面 AI 的一句话翻译；两者放同一行，不再分两块重复看。 */
+.rd-ai-errwrap { flex: 1; min-width: 0; }
+.rd-ai-errbox { display: flex; align-items: flex-start; gap: 8px; }
+.rd-ai-errtext {
+  flex: 1; min-width: 0; font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px; line-height: 1.65; color: var(--danger);
+  background: var(--danger-soft); border-radius: 5px; padding: 3px 8px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.rd-ai-errcopy { flex: none; }
+.rd-ai-errmean { margin-top: 5px; font-size: 13px; color: var(--ink); }
 /* 原因是这一段的主体：正常字重、行高放宽。一百多字加粗会压成一坨。 */
 .rd-ai-reason { font-size: 13px; color: var(--ink); line-height: 1.8; }
 /* AI 文本里的关键字/变量/定位/提示原文：只加粗提亮，不换颜色和底色——一段话里
@@ -3334,8 +4085,17 @@ onBeforeUnmount(() => {
   font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; color: var(--ink-2);
 }
 .rd-ai-fixes { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.rd-ai-fix-row { display: flex; gap: 6px; font-size: 12.5px; line-height: 1.7; color: var(--ink-2); }
-.rd-ai-num { flex: none; font-size: 11.5px; line-height: 1.85; color: var(--accent-ink); }
+/* 每条改法一个小块：编号圆点 + 标题/说明；命令和 patch 卡片收在块里，不再散在文字中间。 */
+.rd-ai-fix-row {
+  display: flex; gap: 8px; font-size: 12.5px; line-height: 1.7; color: var(--ink-2);
+  padding: 9px 10px; border: 1px solid var(--line-soft); border-radius: 8px;
+  background: var(--bg-hover);
+}
+.rd-ai-num {
+  flex: none; width: 18px; height: 18px; margin-top: 2px; border-radius: 50%;
+  background: var(--accent-soft); color: var(--accent-ink);
+  font-size: 11px; font-weight: 700; line-height: 18px; text-align: center;
+}
 .rd-ai-fix-text { min-width: 0; flex: 1; }
 .rd-ai-fix-head { line-height: 1.7; }
 .rd-ai-fix-label { font-weight: 600; color: var(--ink); }
@@ -3354,7 +4114,7 @@ onBeforeUnmount(() => {
 .rd-ai-command-k { flex: none; font-size: 11px; line-height: 1.8; color: var(--muted); }
 .rd-ai-command-text {
   flex: 1; min-width: 0; font-family: var(--mono, ui-monospace, Consolas, monospace);
-  font-size: 11.5px; line-height: 1.8; color: var(--ink); white-space: pre-wrap; word-break: break-all;
+  font-size: 11.5px; line-height: 1.8; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .rd-ai-command-copy { flex: none; }
 /* 结构化改法卡片：文件/行号 + 红绿 diff + 执行按钮。纯方向建议不渲染这块。 */
@@ -3415,14 +4175,14 @@ onBeforeUnmount(() => {
 .rd-ai-diff-sign { flex: none; width: 10px; user-select: none; }
 .rd-ai-diff-src { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-all; }
 .rd-ai-more {
-  margin: 8px 0 0 36px; padding: 0; border: 0; background: transparent;
+  margin: 8px 0 0 38px; padding: 0; border: 0; background: transparent;
   color: var(--accent-ink); font-size: 11.5px; line-height: 1.6;
   display: inline-flex; align-items: center; gap: 3px;
 }
 .rd-ai-more:hover { text-decoration: underline; }
 .rd-ai-caret { display: inline-block; transition: transform .15s; }
 .rd-ai-caret.is-open { transform: rotate(90deg); }
-.rd-ai-deep { margin: 8px 0 0 36px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+.rd-ai-deep { margin: 8px 0 0 38px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
 .rd-ai-block { margin-top: 10px; }
 .rd-ai-label { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
 .rd-ai-list { margin: 0; padding-left: 16px; }
@@ -3497,6 +4257,12 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .rd-side-toggle:hover { border-color: var(--accent); color: var(--accent); }
+.rd-side-caret {
+  width: 6px; height: 6px; flex: none;
+  border-top: 1.5px solid currentColor; border-right: 1.5px solid currentColor;
+  transform: rotate(45deg); transition: transform .15s ease;
+}
+.rd-side-caret.is-open { transform: rotate(225deg); }
 
 .rd-ico-play { width: 0; height: 0; border-left: 7px solid var(--ink-2); border-top: 4.5px solid transparent; border-bottom: 4.5px solid transparent; margin-left: 2px; }
 .rd-ico-pause { display: flex; gap: 3px; }
@@ -3517,33 +4283,48 @@ onBeforeUnmount(() => {
 .rd-list { flex: 1; margin: 0; padding: 4px 0 12px; list-style: none; overflow: auto; }
 
 .rd-step {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  width: 34px;
-  height: 20px;
+  gap: 0;
+  width: 32px;
+  height: 24px;
   margin: 0 auto 1px;
   padding: 0;
-  font-size: 11px;
-  color: var(--ink-2);
+  font-size: 11.5px;
+  color: var(--muted);
   border-left: 2px solid transparent;
-  border-radius: 4px;
+  border-radius: 6px;
   cursor: pointer;
+  transition: background .12s ease, color .12s ease;
 }
 .rd-step:hover { background: var(--bg-sunken); }
-.rd-step.current { background: var(--accent-soft); border-left-color: var(--accent); color: var(--ink); }
+.rd-step.current { background: var(--accent-soft); border-left-color: var(--accent); color: var(--accent-ink); font-weight: 700; }
 .rd-step.ok .rd-dot { color: var(--ok); }
 .rd-step.failed { color: var(--danger); }
 .rd-step.failed .rd-dot { color: var(--danger); }
 .rd-step.is-empty { color: var(--muted); cursor: default; }
 .rd-step.is-empty:hover { background: transparent; }
-/* 断点那个红点要盖过「当前步 ▶」，否则停在断点上时看不出是断点让他停的。 */
-.rd-step.has-break .rd-dot { color: var(--danger); }
-.rd-step.has-break .rd-no { color: var(--danger); }
+.rd-step.has-break::after {
+  content: ""; position: absolute; top: 3px; right: 3px;
+  width: 5px; height: 5px; border-radius: 50%;
+  background: var(--danger); box-shadow: 0 0 0 1.5px var(--bg-card);
+}
+.rd-step:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 .rd-dot { width: 10px; flex: none; text-align: center; font-size: 10px; line-height: 1; }
 .rd-no { flex: none; min-width: 8px; text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* 收起态只留步骤数字：通过=绿数字，当前=浅蓝底，失败=浅红底，断点=右上角小红点。 */
+.rd-side:not(.is-wide) .rd-no { color: inherit; }
+.rd-side:not(.is-wide) .rd-step.ok { color: var(--ok); }
+.rd-side:not(.is-wide) .rd-step.current {
+  background: var(--accent-soft); border-left-color: var(--accent); color: var(--accent-ink);
+}
+.rd-side:not(.is-wide) .rd-step.failed {
+  background: var(--danger-soft); border-left-color: var(--danger); color: var(--danger);
+}
+
 /* 关键字名与耗时只在展开态显示；收起态不占宽度（display:none 而不是视觉隐藏）。 */
 .rd-name {
   display: none;
@@ -3631,6 +4412,12 @@ onBeforeUnmount(() => {
   color: #fff;
 }
 .rd-mini.primary:hover:not(:disabled) { background: var(--accent-hover, var(--accent)); color: #fff; }
+.rd-btn-spin {
+  display: inline-block; width: 10px; height: 10px; margin-right: 4px; vertical-align: -1px;
+  border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%;
+  animation: rd-ai-spin .75s linear infinite;
+}
+@keyframes rd-ai-spin { to { transform: rotate(360deg); } }
 
 .rd-code-body { flex: 1; overflow: auto; padding: 6px 0 40px; background: var(--bg-page); }
 
@@ -3949,6 +4736,72 @@ onBeforeUnmount(() => {
 .rd-shell { display: contents; }
 
 .rd-page.is-tool { top: 0; }
+.rd-page.is-resizing-dock { user-select: none; }
+
+/* 拼接缝拖动热区：两个窗口之间没有原生分割条，把右栏最左侧 9px 做成可拖区域。
+   平时只画一条细线，悬停 / 拖动时亮成主题色；百分比气泡只在拖动时出现。 */
+.rd-dock-resize {
+  position: fixed;
+  z-index: 80;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.rd-dock-resize::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  background: var(--line-soft);
+  transition: width .12s ease, background .12s ease, box-shadow .12s ease;
+}
+.rd-dock-resize-grip {
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  width: 4px;
+  height: 36px;
+  border-radius: 999px;
+  background: var(--line-ctl);
+  opacity: .78;
+  transform: translateY(-50%);
+  transition: background .12s ease, opacity .12s ease, transform .12s ease;
+}
+.rd-dock-resize:hover::before,
+.rd-dock-resize:focus-visible::before,
+.rd-dock-resize.is-dragging::before {
+  width: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.rd-dock-resize:hover .rd-dock-resize-grip,
+.rd-dock-resize:focus-visible .rd-dock-resize-grip,
+.rd-dock-resize.is-dragging .rd-dock-resize-grip {
+  background: var(--accent);
+  opacity: 1;
+  transform: translateY(-50%) scaleY(1.12);
+}
+.rd-dock-resize-tip {
+  position: absolute;
+  top: 52px;
+  left: 12px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 4px 12px rgba(16, 24, 40, .18);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+}
 
 /* 拼接时右栏只有 556~730 宽（屏宽的 38%）。左侧步骤列固定 40px 序号轨（见上），
    这里只收顶部标题栏；步骤列/行号槽不再随断点变宽，避免媒体查询把窄轨又撑开。 */
@@ -4063,6 +4916,24 @@ onBeforeUnmount(() => {
 .rd-sh-dialog.is-rolled_back, .rd-sh-dialog.is-cancelled { border-top-color: var(--muted); }
 .rd-sh-dialog.is-applied_unverified { border-top-color: var(--warn); }
 .rd-sh-dialog.is-failed { border-top-color: var(--danger); }
+.rd-sh-modal-enter-active, .rd-sh-modal-leave-active { transition: background-color .18s ease; }
+.rd-sh-modal-leave-active { transition-duration: .14s; }
+.rd-sh-modal-enter-from, .rd-sh-modal-leave-to { background-color: rgba(16, 24, 40, 0); }
+.rd-sh-modal-enter-active .rd-sh-dialog {
+  transition: transform .24s cubic-bezier(.2, .8, .2, 1), opacity .2s ease;
+  transform-origin: 50% 68%;
+}
+.rd-sh-modal-leave-active .rd-sh-dialog {
+  transition: transform .14s ease, opacity .12s ease;
+  transform-origin: 50% 68%;
+}
+.rd-sh-modal-enter-from .rd-sh-dialog { opacity: 0; transform: translateY(18px) scale(.97); }
+.rd-sh-modal-leave-to .rd-sh-dialog { opacity: 0; transform: translateY(8px) scale(.985); }
+.rd-sh-modal-enter-active .rd-sh-body { animation: rd-sh-content-in .2s .05s ease both; }
+@keyframes rd-sh-content-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
 
 .rd-sh-head {
   flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -4387,5 +5258,15 @@ button.rd-sh-chip:hover { filter: brightness(.96); text-decoration: underline; }
   font-family: var(--mono, ui-monospace, Consolas, monospace);
   font-size: 11.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
   max-height: 120px; overflow: auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rd-ai-modal-enter-active, .rd-ai-modal-leave-active,
+  .rd-sh-modal-enter-active, .rd-sh-modal-leave-active { transition-duration: .01ms !important; }
+  .rd-ai-dialog,
+  .rd-ai-modal-enter-active .rd-ai-dialog, .rd-ai-modal-leave-active .rd-ai-dialog,
+  .rd-sh-modal-enter-active .rd-sh-dialog, .rd-sh-modal-leave-active .rd-sh-dialog { transition-duration: .01ms !important; }
+  .rd-ai-live-inline i, .rd-ai-live-dot, .rd-ai-process-track span,
+  .rd-ai-skeleton-lines i, .rd-ai-result-in, .rd-btn-spin,
+  .rd-sh-modal-enter-active .rd-sh-body { animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
 }
 </style>

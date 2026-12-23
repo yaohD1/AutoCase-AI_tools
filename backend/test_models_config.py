@@ -211,6 +211,19 @@ class ModelsConfigTest(unittest.TestCase):
         self.assertIn('glob', runtime['provider'])  # 本地导入后也在
         self.assertEqual(BASE['mcp'], runtime['mcp'])
 
+    def test_debug_runtime_adds_only_debug_mcp(self):
+        normal = json.loads(mc.runtime_config().read_text(encoding='utf-8'))
+        self.assertNotIn('autocase-debug-page', normal['mcp'])
+        debug_path = mc.runtime_config(include_debug_mcp=True)
+        self.assertEqual(self.root / mc.DEBUG_RUNTIME_FILE, debug_path)
+        runtime = json.loads(debug_path.read_text(encoding='utf-8'))
+        self.assertIn('x', runtime['mcp'])
+        entry = runtime['mcp']['autocase-debug-page']
+        self.assertEqual('local', entry['type'])
+        self.assertTrue(entry['enabled'])
+        self.assertTrue(any('debug_page_mcp.py' in item for item in entry['command']))
+        self.assertIn('--bridge-dir', entry['command'])
+
     def test_runtime_falls_back_when_base_missing(self):
         (self.root / 'opencode.json').unlink()
         path = mc.runtime_config()

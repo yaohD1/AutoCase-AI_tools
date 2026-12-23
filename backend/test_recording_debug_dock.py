@@ -18,7 +18,10 @@ def _fake(**kwargs):
                     work_area=lambda hwnd: (0, 0, 1920, 1040),
                     visible_rect=lambda hwnd: (0, 0, 800, 600),
                     window_rect=lambda hwnd: (0, 0, 800, 600),
-                    prepare=lambda hwnd: True,
+                    scale=lambda hwnd=0: 1.0,
+                    prepare=lambda hwnd, activate=True: True,
+                    is_minimized=lambda hwnd: False,
+                    is_foreground=lambda hwnd: False,
                     move_visible=lambda hwnd, left, top, w, h: True,
                     show_maximized=lambda hwnd: True,
                     activate=lambda hwnd: True,
@@ -60,16 +63,33 @@ class DockTest(unittest.TestCase):
         self.assertEqual([], moved)
         self.assertEqual([], raised)
 
-    def test_initial_dock_raises_browser_then_panel(self):
-        # 初次摆位后，被测浏览器拿焦点，调试栏再提到它上面但不抢焦点。
+    def test_forced_first_dock_raises_browser_then_panel(self):
+        # 用户主动唤起（点调试执行 / 点拼接）的那一次：被测浏览器拿焦点，
+        # 调试栏再提到它上面但不抢焦点。
         raised = []
         with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
              _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
                    find_by_title=lambda text, min_width=0, min_height=0: [22],
                    activate=lambda hwnd: raised.append(('activate', hwnd)) or True,
                    bring_to_top=lambda hwnd: raised.append(('top', hwnd)) or True):
-            debug_dock.dock('r1')
+            debug_dock.dock('r1', force_raise=True)
         self.assertEqual([('activate', 11), ('top', 22)], raised)
+
+    def test_guard_reposition_never_steals_foreground(self):
+        # 守护轮询（没带 force_raise）：脚本 Maximize 撑大、状态切换、用户拖窗口
+        # 都只静默摆位。一旦这里 activate，用户切到别的应用后 1.5 秒内就会被
+        # 被测浏览器窜回前台。
+        raised = []
+        moved = []
+        with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
+             _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
+                   find_by_title=lambda text, min_width=0, min_height=0: [22],
+                   move_visible=lambda *a, **k: moved.append(a) or True,
+                   activate=lambda hwnd: raised.append(('activate', hwnd)) or True,
+                   bring_to_top=lambda hwnd: raised.append(('top', hwnd)) or True):
+            debug_dock.dock('r1')
+        self.assertTrue(moved)
+        self.assertEqual([], raised)
 
     def test_force_raise_works_even_when_windows_are_already_placed(self):
         # 用户主动点「拼接」时即使坐标没变，也要把两块窗口重新提到前面。
@@ -86,17 +106,59 @@ class DockTest(unittest.TestCase):
 
     def test_maximized_browser_is_restored_before_moving(self):
         # 最大化窗口直接 SetWindowPos 改尺寸不生效，拼接会看起来「什么都没发生」。
+        # 守护轮询的还原必须带 activate=False（SW_SHOWNOACTIVATE）：SW_RESTORE
+        # 会把窗口激活，等于替脚本把前台抢回来。
         calls = []
         with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
              _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
-                   prepare=lambda hwnd: calls.append(('prepare', hwnd)) or True,
+                   prepare=lambda hwnd, activate=True: calls.append(('prepare', hwnd, activate)) or True,
                    move_visible=lambda hwnd, left, top, w, h: calls.append(('move', hwnd)) or True):
             debug_dock.dock('r1')
-        self.assertEqual(('prepare', 11), calls[0])
+        self.assertEqual(('prepare', 11, False), calls[0])
         self.assertEqual(('move', 11), calls[1])
 
+    def test_forced_raise_restores_with_activation(self):
+        calls = []
+        with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
+             _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
+                   prepare=lambda hwnd, activate=True: calls.append(('prepare', hwnd, activate)) or True,
+                   move_visible=lambda hwnd, left, top, w, h: calls.append(('move', hwnd)) or True):
+            debug_dock.dock('r1', force_raise=True)
+        self.assertEqual(('prepare', 11, True), calls[0])
+
+    def test_minimized_browser_is_left_alone_by_guard(self):
+        # 用户把被测浏览器最小化了：守护别去 prepare（SW_RESTORE/SW_SHOWNOACTIVATE
+        # 都会把它从任务栏弹回来），等用户自己还原。
+        calls = []
+        with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
+             _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
+                   find_by_title=lambda text, min_width=0, min_height=0: [22],
+                   is_minimized=lambda hwnd: hwnd == 11,
+                   prepare=lambda hwnd, activate=True: calls.append(('prepare', hwnd)) or True,
+                   move_visible=lambda *a, **k: calls.append(('move', a[0])) or True,
+                   activate=lambda hwnd: calls.append(('activate', hwnd)) or True,
+                   bring_to_top=lambda hwnd: calls.append(('top', hwnd)) or True):
+            data = debug_dock.dock('r1')
+        self.assertTrue(data['found'])
+        self.assertTrue(data.get('minimized'))
+        self.assertEqual([], calls)
+
+    def test_force_raise_still_restores_minimized_browser(self):
+        calls = []
+        with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
+             _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
+                   is_minimized=lambda hwnd: hwnd == 11,
+                   prepare=lambda hwnd, activate=True: calls.append(('prepare', hwnd, activate)) or True,
+                   move_visible=lambda hwnd, left, top, w, h: calls.append(('move', hwnd)) or True,
+                   activate=lambda hwnd: calls.append(('activate', hwnd)) or True,
+                   bring_to_top=lambda hwnd: calls.append(('top', hwnd)) or True):
+            debug_dock.dock('r1', force_raise=True)
+        self.assertEqual(('prepare', 11, True), calls[0])
+        self.assertEqual(('move', 11), calls[1])
+        self.assertIn(('activate', 11), calls)
+
     def test_panel_keeps_a_usable_width_on_small_screens(self):
-        # 1366 宽：0.62 给浏览器只有 846，调试页的步骤树放不下，接缝要往左让。
+        # 1000 宽：0.62 只给右栏 380，低于 520 的下限，接缝要往左让。
         moved = []
         with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
              _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
@@ -104,16 +166,27 @@ class DockTest(unittest.TestCase):
                    work_area=lambda hwnd: (0, 0, 1000, 800),
                    move_visible=lambda hwnd, left, top, w, h: moved.append((hwnd, w)) or True):
             debug_dock.dock('r1')
-        self.assertEqual((11, 580), moved[0])
-        self.assertEqual((22, 420), moved[1])
+        self.assertEqual((11, 480), moved[0])
+        self.assertEqual((22, 520), moved[1])
 
-    def test_ratio_is_clamped(self):
+    def test_ratio_is_clamped_and_reports_drag_limits(self):
         moved = []
         with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
              _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
                    move_visible=lambda hwnd, left, top, w, h: moved.append(w) or True):
-            debug_dock.dock('r1', 0.95)
-        self.assertEqual(1498, moved[0])  # 0.78 * 1920 = 1497.6，向上取整
+            data = debug_dock.dock('r1', 0.95)
+        # 上限 0.85 还要给右栏留 520：1920 - 520 = 1400。
+        self.assertEqual(1400, moved[0])
+        self.assertEqual(0.729, data['max_ratio'])
+        self.assertEqual(0.35, data['min_ratio'])
+
+    def test_ratio_lower_bound_keeps_browser_usable(self):
+        moved = []
+        with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
+             _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
+                   move_visible=lambda hwnd, left, top, w, h: moved.append(w) or True):
+            debug_dock.dock('r1', 0.05)
+        self.assertEqual(672, moved[0])  # 0.35 * 1920
 
     def test_missing_browser_reports_which_side_is_missing(self):
         with _fake():
@@ -149,13 +222,14 @@ class DockTest(unittest.TestCase):
         with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
              _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
                    find_by_title=lambda text, min_width=0, min_height=0: [22],
+                   work_area=lambda hwnd: (0, 0, 3840, 2080),
                    scale=lambda hwnd=0: 2.0,
                    move_visible=lambda hwnd, left, top, w, h: moved.append((hwnd, left, w, h)) or True):
             data = debug_dock.dock('r1', collapsed=True)
         self.assertTrue(data['collapsed'])
-        # 工作区 1920，44 CSS * 2 = 88 物理：浏览器 1832，竖轨从左边界起只露 88
-        self.assertEqual((11, 0, 1832, 1040), moved[0])
-        self.assertEqual((22, 1832, 730, 1040), moved[1])
+        # 工作区 3840、200% 缩放：44 CSS * 2 = 88 物理，浏览器 3752，竖轨从左边界起只露 88
+        self.assertEqual((11, 0, 3752, 2080), moved[0])
+        self.assertEqual((22, 3752, 1459, 2080), moved[1])
 
     def test_expanded_after_collapsed_moves_the_panel_back(self):
         moved = []
@@ -168,13 +242,29 @@ class DockTest(unittest.TestCase):
         self.assertEqual((22, 1190, 730), moved[1])
 
     def test_undock_puts_the_browser_back_to_maximized(self):
+        # 浏览器本来就在前台：直接最大化（激活也无所谓，用户正看着它）。
         asked = []
         with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
              _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
+                   is_foreground=lambda hwnd: True,
                    show_maximized=lambda hwnd: asked.append(hwnd) or True):
             data = debug_dock.undock('r1')
         self.assertTrue(data['found'])
         self.assertEqual([11], asked)
+
+    def test_undock_in_background_fills_work_area_without_activating(self):
+        # 自动收尾时浏览器在后台：SW_MAXIMIZE 会激活窗口、把前台抢回来（实测），
+        # 改成静默铺满工作区。
+        calls = []
+        with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
+             _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
+                   is_foreground=lambda hwnd: False,
+                   show_maximized=lambda hwnd: calls.append(('max', hwnd)) or True,
+                   prepare=lambda hwnd, activate=True: calls.append(('prepare', hwnd, activate)) or True,
+                   move_visible=lambda hwnd, left, top, w, h: calls.append(('move', hwnd, left, top, w, h)) or True):
+            data = debug_dock.undock('r1')
+        self.assertTrue(data['found'])
+        self.assertEqual([('prepare', 11, False), ('move', 11, 0, 0, 1920, 1040)], calls)
 
     def test_undock_without_browser_is_quiet(self):
         with _fake():

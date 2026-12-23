@@ -273,6 +273,31 @@ PAGE_TOOL_PROMPT = (
     '- 仍然只输出 JSON，不要输出 JSON 以外的文字。\n'
 )
 
+# 原生 MCP 工具协议：由 OpenCode 把 MCP schema 直接交给模型，工具调用走 function call，
+# 不再让模型输出 {"tool": ...} JSON。只有 TextWorker 的 MCP 已连接时才追加。
+NATIVE_PAGE_TOOL_PROMPT = (
+    '\n'
+    '【本轮可用：只读页面查询工具（原生 function call）】\n'
+    '调试浏览器正停在失败现场，系统已经把 find_elements / get_candidates / check_locator 三个只读工具\n'
+    '直接挂到本轮对话上（平台可能显示为 autocase-debug-page_find_elements 等完整名称，直接调用即可）。\n'
+    '工具只读（不能点击、输入、跳转）。\n'
+    '只要失败与元素定位 / 元素状态有关（找不到元素、定位失效、元素不可见、被遮挡、不可点、点了没反应），\n'
+    '你必须先直接调用工具查真实页面，不能直接给最终结论，也不能说「没有页面查询工具」。\n'
+    '典型第一步：调用 find_elements，text 填元素上的文字片段，limit 用 12。\n'
+    '拿到工具返回后再继续判断，通常 1~3 次工具调用就够；每次调用都结合材料和返回结果，不要重复同一个调用。\n'
+    '要给出定位类 patch（改 XPath/CSS/定位变量）之前，必须先用工具确认新定位在当前页面\n'
+    'count=1、visible_count=1、covered 不为 true，并且命中的就是目标元素；没验证过的定位不要写进 patch。\n'
+    '优先语义稳定的定位（rf_id / rf_xpath / rf_text_leaf / rf_testid / rf_aria / rf_name 等）；\n'
+    '不要用带随机数字的 id 或长 css 结构路径；get_candidates 里 unique=true 且 volatile=false 的优先。\n'
+    '用工具确认了新定位后，fixes 里要给出 patch：改定位定义行或出错行，before 从材料原文逐字抄，\n'
+    'after 保留原缩进、把旧定位换成验证过的 locator 原文（带 xpath= 前缀）；不要只写「重新录制定位」。\n'
+    '如果工具查不到目标元素，或页面根本不在预期页面（例如还停在登录页），说明不是改定位能解决的，\n'
+    '按真实原因回答，不要硬造定位；失败明显与页面无关（缺库、前置吞错等）时不必调用工具。\n'
+    '工具调用由平台自动完成并回传结果；最终答复仍然只输出完整分析 JSON\n'
+    '（error_meaning / cause / fixes / category / verdict / evidence / confidence），不要输出工具调用 JSON，\n'
+    '也不要在最终 JSON 外写解释。工具调用和最终答复合计最多 7 次。\n'
+)
+
 # 工具循环预算：7 次模型调用（含最终答复）；总时长兜底，避免卡死在多轮查询上。
 # 慢模型（如 gpt-6-luna）一轮就要 2 分钟上下，所以单轮超时比普通分析放宽，截止时间按实际耗时自适应。
 TOOL_MAX_CALLS = 7
@@ -535,19 +560,27 @@ def _needs_page_lookup(packet):
         'not clickable', 'not visible', 'not interactable', 'element not'))
 
 
+def _is_vision_error(exc):
+    """模型不支持图片输入时的错误；只对这种错误降级成纯文本，别掩盖别的失败。"""
+    raw = str(exc or '').lower()
+    return ('image input' in raw or '图片输入' in raw or '不支持图像' in raw or
+            '没有开启图片' in raw or
+            ('image' in raw and ('not support' in raw or '不支持' in raw)))
+
+
 def _ask(packet, model, images, tools=None, on_progress=None):
     """问模型。返回 (结论, 是否真的把截图发出去了)。
 
     第二个值必须回传：模型不支持图片时这里会**悄悄**退回纯文本再问一次，
     前端如果不知道，就会把一条只看过文字的结论当成「看过画面的结论」。
 
-    tools 可用时进入工具循环：模型可以先调用只读页面工具（find_elements /
-    get_candidates / check_locator），工具结果追加到 tool_transcript 后继续问，
-    直到它给出最终分析 JSON。tools 缺席（现场已关）时保持原来的一次调用。
+    tools 可用时优先走 OpenCode 原生 MCP function call；如果 MCP 没连上、模型没有
+    真正调用工具或桥接不可用，则退回原来的自定义 JSON 工具循环（tools 缺席时
+    保持一次纯文本调用）。两条路径最终都返回同一个分析 JSON。
     """
     from flask import current_app
 
-    from app.services.oc_text import TextWorker, parse_json
+    from app.services.oc_text import TextWorker, ToolTransportUnavailable, parse_json
 
     worker = TextWorker.shared(current_app.config)
 
@@ -555,12 +588,11 @@ def _ask(packet, model, images, tools=None, on_progress=None):
         nonlocal worker
         vision = bool(images)
         use_tools = bool(tools is not None and getattr(tools, 'available', False))
-        system = SYSTEM_PROMPT + PAGE_TOOL_PROMPT if use_tools else SYSTEM_PROMPT
         text = json.dumps(packet, ensure_ascii=False)
 
         if not use_tools:
             try:
-                reply = worker.ask(model, system, text, images=images or None,
+                reply = worker.ask(model, SYSTEM_PROMPT, text, images=images or None,
                                    timeout=ASK_TIMEOUT)
             except Exception as exc:
                 # 截图只是锦上添花：模型不支持图片时，退回纯文本再问一次，
@@ -569,119 +601,210 @@ def _ask(packet, model, images, tools=None, on_progress=None):
                     raise
                 if _stalled(exc):
                     worker = _fresh_worker(worker, current_app.config)
-                reply = worker.ask(model, system, text, timeout=ASK_TIMEOUT)
+                reply = worker.ask(model, SYSTEM_PROMPT, text, timeout=ASK_TIMEOUT)
                 vision = False
             return parse_json(reply), vision
 
-        from app.services.recording import debug_page_tools
+        def _legacy_loop():
+            """旧协议：模型输出 {"tool": ...} JSON，由后端执行 PageTools。"""
+            nonlocal worker, vision
+            from app.services.recording import debug_page_tools
 
-        def _call(payload_text, with_images):
-            if with_images and images:
-                return worker.ask(model, system, payload_text, images=images, timeout=TOOL_ASK_TIMEOUT)
-            return worker.ask(model, system, payload_text, timeout=TOOL_ASK_TIMEOUT)
+            system = SYSTEM_PROMPT + PAGE_TOOL_PROMPT
 
-        def _call_retry(payload_text, with_images):
-            """4router 的推理模型偶尔先推 reasoning-delta、没先发 reasoning-start，opencode 会报
-            「reasoning part ... not found」；这种流式毛刺原样重发一次通常就正常了。"""
-            try:
-                return _call(payload_text, with_images)
-            except Exception as exc:
-                if 'reasoning part' not in str(exc):
-                    raise
-                return _call(payload_text, with_images)
+            def _call(payload_text, with_images):
+                if with_images and images:
+                    return worker.ask(model, system, payload_text, images=images,
+                                      timeout=TOOL_ASK_TIMEOUT)
+                return worker.ask(model, system, payload_text, timeout=TOOL_ASK_TIMEOUT)
 
-        history = []
-        deadline = time.monotonic() + TOOL_DEADLINE_SECONDS
-        force_final = False
-        nudged = False
-        for turn in range(TOOL_MAX_CALLS):
-            if turn == TOOL_MAX_CALLS - 1 or time.monotonic() > deadline:
-                force_final = True
+            def _call_retry(payload_text, with_images):
+                """4router 的推理模型偶尔先推 reasoning-delta、没先发 reasoning-start，
+                opencode 会报「reasoning part ... not found」；这种流式毛刺原样重发一次通常就正常了。"""
+                try:
+                    return _call(payload_text, with_images)
+                except Exception as exc:
+                    if 'reasoning part' not in str(exc):
+                        raise
+                    return _call(payload_text, with_images)
+
+            history = []
+            deadline = time.monotonic() + TOOL_DEADLINE_SECONDS
+            force_final = False
+            nudged = False
+            for turn in range(TOOL_MAX_CALLS):
+                if turn == TOOL_MAX_CALLS - 1 or time.monotonic() > deadline:
+                    force_final = True
+                payload = dict(packet)
+                if history:
+                    payload['tool_transcript'] = history
+                if force_final:
+                    payload['tool_budget'] = '页面查询机会已用完：不要再调用工具，请直接输出最终分析 JSON。'
+                elif turn == 0 and not nudged and _needs_page_lookup(packet):
+                    payload['tool_required'] = ('本轮 page_tools 可用：失败与元素定位 / 元素状态有关，'
+                                                '必须先调用只读页面查询工具（只输出 {"tool": ...} 的 JSON），'
+                                                '不能直接输出最终分析。')
+                payload_text = json.dumps(payload, ensure_ascii=False)
+
+                turn_started = time.monotonic()
+                if vision and images:
+                    try:
+                        raw = _call_retry(payload_text, True)
+                    except Exception as exc:
+                        # 只有第一轮（还没有工具历史）才把「不收图」当成模型能力问题降级；
+                        # 后续轮次出错直接抛出，不能把已经看过图的结论标成没看图。
+                        if history:
+                            raise
+                        if _stalled(exc):
+                            # 带图这一轮超时了：重启 serve 丢掉挂死的上游请求，再退回纯文本，
+                            # 并重新计时，别让一次超时把后面的工具查询预算全吃掉。
+                            worker = _fresh_worker(worker, current_app.config)
+                            deadline = time.monotonic() + TOOL_DEADLINE_SECONDS
+                        vision = False
+                        raw = _call_retry(payload_text, False)
+                else:
+                    raw = _call_retry(payload_text, False)
+
+                # 慢模型一轮可能要一两分钟：按这一轮实际耗时把截止时间往后推，
+                # 别让一次慢回复就把后面的工具查询预算吃光（快模型下仍是 TOOL_DEADLINE_SECONDS 兜底）。
+                spent = time.monotonic() - turn_started
+                deadline = max(deadline, time.monotonic() + min(spent, TOOL_ASK_TIMEOUT) * 2)
+
+                try:
+                    parsed = parse_json(raw)
+                except Exception as exc:  # noqa: BLE001
+                    if not history:
+                        raise
+                    history.append({'role': 'assistant', 'content': raw[:4000]})
+                    history.append({'role': 'user', 'content':
+                                    '上一条不是有效 JSON（%s）。请只输出一个 JSON 对象：调用工具，或给出最终分析。'
+                                    % str(exc)[:120]})
+                    continue
+
+                if not isinstance(parsed, dict):
+                    if not history:
+                        return parsed, vision
+                    history.append({'role': 'assistant', 'content': raw[:4000]})
+                    history.append({'role': 'user', 'content': '请输出一个 JSON 对象：调用工具，或给出最终分析。'})
+                    continue
+
+                name = str(parsed.get('tool') or '').strip()
+                looks_like_tool = bool(name) and 'fixes' not in parsed and 'error_meaning' not in parsed
+                if looks_like_tool:
+                    if force_final:
+                        raise AnalyzeError('AI 在页面查询机会用完后仍未给出最终结论')
+                    args = parsed.get('args') if isinstance(parsed.get('args'), dict) else {}
+                    if name in debug_page_tools.TOOL_NAMES:
+                        if on_progress:
+                            on_progress(TOOL_PROGRESS.get(name, '正在查询当前页面…'))
+                        try:
+                            result = tools.run(name, args)
+                        except Exception as exc:  # noqa: BLE001 - 工具失败交给模型，不能打断分析
+                            result = {'ok': False, 'error': '工具执行失败：%s' % str(exc)[:160]}
+                        if on_progress:
+                            on_progress('已拿到页面查询结果，模型正在继续分析…')
+                    else:
+                        result = {'ok': False, 'error': '未知工具：%s（可用：%s）'
+                                  % (name, '、'.join(debug_page_tools.TOOL_NAMES))}
+                    history.append({'role': 'assistant', 'content': raw[:4000]})
+                    history.append({'role': 'user', 'content': {'tool_result': result}})
+                    continue
+                # 模型没查页面就想直接下结论：本轮工具明明可用、失败又和定位有关，催它先查一次（只催一次）。
+                if not nudged and turn == 0 and not force_final and _needs_page_lookup(packet):
+                    nudged = True
+                    history.append({'role': 'assistant', 'content': raw[:4000]})
+                    history.append({'role': 'user', 'content': {
+                        'hint': '你还没有调用过页面查询工具。本轮 page_tools 可用，请先调用工具查真实页面：'
+                                '只输出 {"tool": "find_elements", "args": {"text": "<元素上的文字片段>"}} 这样的 JSON，'
+                                '拿到 tool_result 后再给最终分析。'}})
+                    continue
+                return parsed, vision
+            raise AnalyzeError('AI 多次查询页面后仍未给出最终结论')
+
+        def _native_mcp():
+            """原生 function call：OpenCode 在一次请求里完成工具循环。"""
+            nonlocal worker, vision
+            from app.services import debug_mcp_bridge
+
+            system = SYSTEM_PROMPT + NATIVE_PAGE_TOOL_PROMPT
             payload = dict(packet)
-            if history:
-                payload['tool_transcript'] = history
-            if force_final:
-                payload['tool_budget'] = '页面查询机会已用完：不要再调用工具，请直接输出最终分析 JSON。'
-            elif turn == 0 and not nudged and _needs_page_lookup(packet):
-                payload['tool_required'] = ('本轮 page_tools 可用：失败与元素定位 / 元素状态有关，'
-                                            '必须先调用只读页面查询工具（只输出 {"tool": ...} 的 JSON），'
-                                            '不能直接输出最终分析。')
+            if _needs_page_lookup(packet):
+                payload['tool_required'] = (
+                    '本轮页面查询工具已通过原生 function call 提供：失败与元素定位 / 元素状态有关，'
+                    '必须先直接调用 find_elements / get_candidates / check_locator 查真实页面，'
+                    '不能直接输出最终分析。')
             payload_text = json.dumps(payload, ensure_ascii=False)
 
-            turn_started = time.monotonic()
-            if vision and images:
-                try:
-                    raw = _call_retry(payload_text, True)
-                except Exception as exc:
-                    # 只有第一轮（还没有工具历史）才把「不收图」当成模型能力问题降级；
-                    # 后续轮次出错直接抛出，不能把已经看过图的结论标成没看图。
-                    if history:
-                        raise
-                    if _stalled(exc):
-                        # 带图这一轮超时了：重启 serve 丢掉挂死的上游请求，再退回纯文本，
-                        # 并重新计时，别让一次超时把后面的工具查询预算全吃掉。
-                        worker = _fresh_worker(worker, current_app.config)
-                        deadline = time.monotonic() + TOOL_DEADLINE_SECONDS
-                    vision = False
-                    raw = _call_retry(payload_text, False)
-            else:
-                raw = _call_retry(payload_text, False)
+            def _progress(name, phase):
+                if not on_progress:
+                    return
+                if phase == 'completed':
+                    on_progress('已拿到页面查询结果，模型正在继续分析…')
+                else:
+                    on_progress(TOOL_PROGRESS.get(name, '正在查询当前页面…'))
 
-            # 慢模型一轮可能要一两分钟：按这一轮实际耗时把截止时间往后推，
-            # 别让一次慢回复就把后面的工具查询预算吃光（快模型下仍是 TOOL_DEADLINE_SECONDS 兜底）。
-            spent = time.monotonic() - turn_started
-            deadline = max(deadline, time.monotonic() + min(spent, TOOL_ASK_TIMEOUT) * 2)
+            def _call(with_images):
+                import uuid
+                context = {
+                    'session_id': uuid.uuid4().hex,
+                    'run_id': getattr(tools, 'run_id', '') or '',
+                    'debug_dir': str(getattr(tools, 'debug_dir', '') or ''),
+                    'ttl': TOOL_ASK_TIMEOUT + 120,
+                }
+                return worker.ask_with_tools(
+                    model, system, payload_text,
+                    tool_ids=debug_mcp_bridge.TOOL_IDS,
+                    context=context,
+                    images=images if with_images and images else None,
+                    timeout=TOOL_ASK_TIMEOUT,
+                    on_tool_progress=_progress,
+                )
+
+            def _call_retry(with_images):
+                try:
+                    return _call(with_images)
+                except Exception as exc:
+                    if 'reasoning part' not in str(exc):
+                        raise
+                    return _call(with_images)
 
             try:
-                parsed = parse_json(raw)
-            except Exception as exc:  # noqa: BLE001
-                if not history:
-                    raise
-                history.append({'role': 'assistant', 'content': raw[:4000]})
-                history.append({'role': 'user', 'content':
-                                '上一条不是有效 JSON（%s）。请只输出一个 JSON 对象：调用工具，或给出最终分析。'
-                                % str(exc)[:120]})
-                continue
+                try:
+                    raw, trace = _call_retry(bool(images))
+                except ToolTransportUnavailable:
+                    return None
+                except Exception as exc:
+                    if not images or not (_is_vision_error(exc) or _stalled(exc)):
+                        raise
+                    if _stalled(exc):
+                        # 带图请求超时和纯文本一样，先重启 serve 丢掉挂死的连接，
+                        # 再退回纯文本，避免一次慢图请求卡死整次分析。
+                        worker = _fresh_worker(worker, current_app.config)
+                    vision = False
+                    raw, trace = _call_retry(False)
+            except ToolTransportUnavailable:
+                return None
 
-            if not isinstance(parsed, dict):
-                if not history:
-                    return parsed, vision
-                history.append({'role': 'assistant', 'content': raw[:4000]})
-                history.append({'role': 'user', 'content': '请输出一个 JSON 对象：调用工具，或给出最终分析。'})
-                continue
+            record = getattr(tools, 'record_native_trace', None)
+            if callable(record):
+                record(trace)
+            # 定位类失败模型却没调用任何工具：退回旧协议，由旧循环再催一次。
+            if not trace and _needs_page_lookup(packet):
+                return None
+            return parse_json(raw), vision
 
-            name = str(parsed.get('tool') or '').strip()
-            looks_like_tool = bool(name) and 'fixes' not in parsed and 'error_meaning' not in parsed
-            if looks_like_tool:
-                if force_final:
-                    raise AnalyzeError('AI 在页面查询机会用完后仍未给出最终结论')
-                args = parsed.get('args') if isinstance(parsed.get('args'), dict) else {}
-                if name in debug_page_tools.TOOL_NAMES:
-                    if on_progress:
-                        on_progress(TOOL_PROGRESS.get(name, '正在查询当前页面…'))
-                    try:
-                        result = tools.run(name, args)
-                    except Exception as exc:  # noqa: BLE001 - 工具失败交给模型，不能打断分析
-                        result = {'ok': False, 'error': '工具执行失败：%s' % str(exc)[:160]}
-                    if on_progress:
-                        on_progress('已拿到页面查询结果，模型正在继续分析…')
-                else:
-                    result = {'ok': False, 'error': '未知工具：%s（可用：%s）'
-                              % (name, '、'.join(debug_page_tools.TOOL_NAMES))}
-                history.append({'role': 'assistant', 'content': raw[:4000]})
-                history.append({'role': 'user', 'content': {'tool_result': result}})
-                continue
-            # 模型没查页面就想直接下结论：本轮工具明明可用、失败又和定位有关，催它先查一次（只催一次）。
-            if not nudged and turn == 0 and not force_final and _needs_page_lookup(packet):
-                nudged = True
-                history.append({'role': 'assistant', 'content': raw[:4000]})
-                history.append({'role': 'user', 'content': {
-                    'hint': '你还没有调用过页面查询工具。本轮 page_tools 可用，请先调用工具查真实页面：'
-                            '只输出 {"tool": "find_elements", "args": {"text": "<元素上的文字片段>"}} 这样的 JSON，'
-                            '拿到 tool_result 后再给最终分析。'}})
-                continue
-            return parsed, vision
-        raise AnalyzeError('AI 多次查询页面后仍未给出最终结论')
+        native_ready = bool(getattr(tools, 'mcp_enabled', False))
+        if native_ready:
+            check = getattr(worker, 'debug_mcp_ready', None)
+            try:
+                native_ready = bool(check()) if callable(check) else False
+            except Exception:  # noqa: BLE001 - 探测失败就走旧协议
+                native_ready = False
+        if native_ready:
+            result = _native_mcp()
+            if result is not None:
+                return result
+        return _legacy_loop()
 
     try:
         return _run()
@@ -691,6 +814,7 @@ def _ask(packet, model, images, tools=None, on_progress=None):
         if _stalled(exc):
             _fresh_worker(worker, current_app.config)
         raise
+
 
 # ---------------------------------------------------------------- 现场
 

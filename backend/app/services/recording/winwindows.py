@@ -486,6 +486,34 @@ def find_by_title(text, min_width=120, min_height=32):
     return found
 
 
+def is_minimized(hwnd):
+    """窗口是否被用户最小化。
+
+    守护摆位靠它决定「别碰」：最小化的窗口一旦走 `prepare()` 被还原，就等于
+    替用户把窗口弹回前台。
+    """
+    if not _IS_WIN or not hwnd:
+        return False
+    try:
+        return bool(_user32.IsIconic(hwnd))
+    except Exception:
+        return False
+
+
+def is_foreground(hwnd):
+    """窗口是不是当前前台窗口。
+
+    自动收尾时靠它决定能不能走会激活窗口的 `SW_MAXIMIZE`：浏览器在后台时
+    只能静默铺满，不能把前台从用户手里抢回来。
+    """
+    if not _IS_WIN or not hwnd:
+        return False
+    try:
+        return _user32.GetForegroundWindow() == hwnd
+    except Exception:
+        return False
+
+
 def is_usable(hwnd):
     """窗口还在、且不是最大化/最小化。
 
@@ -497,13 +525,18 @@ def is_usable(hwnd):
         and not _user32.IsZoomed(hwnd) and not _user32.IsIconic(hwnd)
 
 
-def prepare(hwnd, timeout=0.6):
+def prepare(hwnd, timeout=0.6, activate=True):
     """把窗口恢复到「可以摆位置」的状态：最大化/最小化先还原。
 
     并排和「重新并排」都会走到这儿。用户很常见的动作是先把某个窗口最大化看完，
     再回头点「并排」——以前 `is_usable` 直接把最大化判成不可用，整条原生路径被
     跳过，只剩 CDP 兜底；而无壳面板是另一个进程的窗口，CDP 根本够不着它，
     结果就是「只有被测窗口动了一下，面板原地不动」，前端还弹「已重新并排」。
+
+    `activate=False` 给守护轮询用：`SW_RESTORE` 会顺带激活窗口、把前台从用户
+    手里抢走（脚本 `Maximize Browser Window` 撑满后每一拍都会来一次）。
+    `SW_SHOWNOACTIVATE` 同样能把最大化/最小化还原成普通窗口（实测 IsZoomed
+    1→0），但不激活、不动前台。
     """
     if not _IS_WIN or not hwnd:
         return False
@@ -511,7 +544,7 @@ def prepare(hwnd, timeout=0.6):
         return False
     if _user32.IsIconic(hwnd) or _user32.IsZoomed(hwnd):
         try:
-            _user32.ShowWindow(hwnd, SW_RESTORE)
+            _user32.ShowWindow(hwnd, SW_RESTORE if activate else SW_SHOWNOACTIVATE)
         except Exception:
             return False
         # 还原是异步的，等它真的变回普通窗口再往下走。

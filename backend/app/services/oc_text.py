@@ -39,6 +39,10 @@ class TextError(RuntimeError):
     """模型调用失败。消息直接面向用户，调用方转成 500 的 error 字段即可。"""
 
 
+class ToolTransportUnavailable(TextError):
+    """MCP 页面工具桥接不可用；调用方可以退回原来的自定义 JSON 工具循环。"""
+
+
 def parse_json(text):
     """从模型回复里取出 JSON。
 
@@ -147,11 +151,126 @@ def _image_part(path):
                 pass
 
 
+def _iter_tool_parts(messages):
+    """从 OpenCode ``GET /session/{id}/message`` 的返回里逐个取 tool part。"""
+    if isinstance(messages, dict):
+        messages = messages.get('messages') or messages.get('data') or []
+    if not isinstance(messages, list):
+        return
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        parts = message.get('parts')
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if isinstance(part, dict) and part.get('type') == 'tool':
+                yield part
+
+
+def _tool_part_short(part, prefix):
+    name = str(part.get('tool') or '').strip()
+    return name[len(prefix):] if prefix and name.startswith(prefix) else name
+
+
+def _tool_part_status(part):
+    state = part.get('state') if isinstance(part.get('state'), dict) else {}
+    return str(state.get('status') or '').strip().lower()
+
+
+def _tool_part_trace(part, prefix):
+    """把一个已完成的 tool part 变成 analysis.json 里的调用摘要。"""
+    state = part.get('state') if isinstance(part.get('state'), dict) else {}
+    status = _tool_part_status(part)
+    if status not in ('completed', 'error', 'failed'):
+        return None
+    name = _tool_part_short(part, prefix)
+    if not name:
+        return None
+    args = state.get('input') if isinstance(state.get('input'), dict) else {}
+    ok = status not in ('error', 'failed') and not state.get('error')
+    output = state.get('output')
+    if isinstance(output, str):
+        try:
+            parsed = json.loads(output)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and 'ok' in parsed:
+            ok = bool(parsed.get('ok'))
+    return {'tool': name, 'args': args, 'ok': bool(ok)}
+
+
+def _tool_part_call_id(part):
+    return str(part.get('callID') or part.get('id') or '').strip()
+
+
+def _notify_tool_parts(messages, prefix, started, done, callback):
+    """边轮询边把工具开始/完成进度报给上层，只报一次。"""
+    if not callback:
+        return
+    for part in _iter_tool_parts(messages):
+        call_id = _tool_part_call_id(part)
+        name = _tool_part_short(part, prefix)
+        status = _tool_part_status(part)
+        if status in ('pending', 'running') and call_id not in started:
+            started.add(call_id)
+            try:
+                callback(name, 'started')
+            except Exception:  # noqa: BLE001 - 进度回调失败不能打断模型调用
+                pass
+        record = _tool_part_trace(part, prefix)
+        if record and call_id not in done:
+            done.add(call_id)
+            try:
+                callback(name, 'completed')
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _trace_from_messages(messages, prefix):
+    out = []
+    seen = set()
+    for part in _iter_tool_parts(messages):
+        record = _tool_part_trace(part, prefix)
+        if not record:
+            continue
+        key = _tool_part_call_id(part) or str(len(out))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(record)
+    return out
+
+
+def _tool_map_for_mcp(mcp_status, tool_ids):
+    """给原生 MCP 请求构造 tools 白名单。
+
+    OpenCode 的 ``tools`` 映射里，未出现的 MCP 工具默认是开启的，所以必须把其他
+    MCP server 用 ``<server>* = false`` 显式关掉；调试 MCP 自己则用通配开启，并
+    额外列出三个精确工具名，避免模型看到别的页面/浏览器工具。
+    """
+    from app.services import debug_mcp_bridge
+
+    tools = dict(ASK_NO_TOOLS)
+    # ASK_NO_TOOLS 默认把调试 MCP 关掉；本函数是唯一需要临时打开它的地方。
+    tools.pop(debug_mcp_bridge.DISABLE_PATTERN, None)
+    tools[debug_mcp_bridge.DISABLE_PATTERN] = True
+    for server in (mcp_status or {}):
+        if str(server) != debug_mcp_bridge.SERVER_NAME:
+            tools[str(server) + '*'] = False
+    for tool_id in tool_ids or ():
+        tools[str(tool_id)] = True
+    return tools
+
+
 class TextWorker(object):
     """一个常驻 serve，串行处理文本/图片请求。
 
     串行而不是并发：生成用例本来就是一个用户动作一次，并发只会让同一台机器上
     多个 serve 抢 CPU，反而都变慢。
+
+    ``TextWorker`` 的 serve 会加载调试页面 MCP，但普通文本请求的 ``tools`` 映射
+    默认把它关掉；只有 ``ask_with_tools`` 会在一次请求期间临时打开。
     """
 
     _shared = None
@@ -183,6 +302,9 @@ class TextWorker(object):
         self._last_used = 0.0
         # 有挂起会话时不允许按空闲时间回收：回收了会话就废了。
         self._hold_until = 0.0
+        # 调试页面 MCP 是否已连上；一次 serve 生命周期内缓存，避免每次请求都探。
+        self._debug_mcp_ready = None
+        self._mcp_status = None
 
     # ---- 进程 ----
 
@@ -204,12 +326,19 @@ class TextWorker(object):
 
     def _start(self):
         with self._lock:
-            config_path = self._runner._config_path()
+            # 只有 TextWorker 的 serve 需要挂调试页面 MCP；其他 OpenCode 生成链路仍
+            # 使用不含该 MCP 的普通 runtime 配置。
+            config_path = self._runner._config_path(include_debug_mcp=True)
             port = self._runner._free_port()
             base_url = 'http://%s:%d' % (self._runner._serve_host(), port)
             workdir = tempfile.mkdtemp(prefix='autocase-text-')
             process = self._runner._start_serve(Path(workdir), config_path, port)
             self._process, self._base_url, self._workdir = process, base_url, workdir
+            # 新建 serve 也算一次使用；否则 monotonic 计时从 0 开始，紧接着的
+            # _ensure_serve() 会把刚启动的进程误判成空闲超时并立刻重启。
+            self._last_used = time.monotonic()
+            self._debug_mcp_ready = None
+            self._mcp_status = None
         try:
             self._runner._wait_serve_healthy(base_url, process, 60)
         except Exception as exc:  # noqa: BLE001
@@ -221,6 +350,8 @@ class TextWorker(object):
         with self._lock:
             process, workdir = self._process, self._workdir
             self._process, self._base_url, self._workdir = None, None, None
+            self._debug_mcp_ready = None
+            self._mcp_status = None
         try:
             OpenCodeRunner._terminate_process(process)
         except Exception:  # noqa: BLE001
@@ -235,6 +366,67 @@ class TextWorker(object):
 
     def close(self):
         self._reap()
+
+    # ---- 调试页面 MCP ----
+
+    def debug_mcp_ready(self):
+        """确认 OpenCode 的调试 MCP server 已 connected；结果按 serve 缓存。"""
+        from app.services import debug_mcp_bridge
+
+        with self._lock:
+            if self._debug_mcp_ready is not None:
+                return self._debug_mcp_ready
+        base_url = self._ensure_serve()
+        deadline = time.monotonic() + 4.0
+        last = {}
+        while time.monotonic() < deadline:
+            try:
+                response = requests.get('%s/mcp' % base_url, timeout=3)
+                if response.status_code == 200:
+                    data = response.json() or {}
+                    if isinstance(data, dict):
+                        last = data
+                        entry = data.get(debug_mcp_bridge.SERVER_NAME)
+                        status = ''
+                        if isinstance(entry, dict):
+                            status = str(entry.get('status') or '').strip().lower()
+                        if status == 'connected':
+                            with self._lock:
+                                self._debug_mcp_ready = True
+                                self._mcp_status = data
+                            return True
+                        if status in ('failed', 'disabled', 'needs_auth',
+                                      'needs_client_registration'):
+                            with self._lock:
+                                self._debug_mcp_ready = False
+                                self._mcp_status = data
+                            return False
+            except (requests.RequestException, ValueError):
+                pass
+            time.sleep(0.1)
+        with self._lock:
+            self._debug_mcp_ready = False
+            self._mcp_status = last
+        return False
+
+    @staticmethod
+    def _fetch_session_messages(base_url, session_id):
+        try:
+            reply = requests.get('%s/session/%s/message' % (base_url, session_id),
+                                 timeout=5)
+        except requests.RequestException:
+            return []
+        if reply.status_code != 200:
+            return []
+        try:
+            data = reply.json() or []
+        except ValueError:
+            return []
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return data.get('messages') or data.get('data') or []
+        return []
 
     # ---- 调用 ----
 
@@ -258,6 +450,94 @@ class TextWorker(object):
                 return self._post(base_url, session_id, ref, system, parts, timeout)
             finally:
                 self.close_session(base_url, session_id)
+
+    def ask_with_tools(self, model, system, text, tool_ids, context, images=None,
+                       timeout=ASK_TIMEOUT, on_tool_progress=None):
+        """一次 OpenCode 原生 MCP 工具请求，返回 ``(最终文本, 工具调用摘要)``。
+
+        OpenCode 会在同一个 ``/session/{id}/message`` 请求内部自动完成
+        model -> MCP tool -> tool result -> model 循环；这里只负责打开工具白名单、
+        写入本次调试上下文、轮询进度和收尾清理。
+        """
+        from app.services import debug_mcp_bridge
+
+        if not self.debug_mcp_ready():
+            raise ToolTransportUnavailable('调试页面 MCP 尚未连接')
+        context = dict(context or {})
+        session_key = str(context.get('session_id') or '').strip()
+        if not session_key or not context.get('debug_dir'):
+            raise ToolTransportUnavailable('调试页面上下文不完整')
+        ref = self._ref(model)
+        parts = self._parts(text, images)
+        tool_map = _tool_map_for_mcp(self._mcp_status or {}, tool_ids)
+        with self._call_lock:
+            base_url = self._ensure_serve()
+            try:
+                return self._ask_with_tools_session(
+                    base_url, ref, system, parts, tool_map, timeout,
+                    context, session_key, on_tool_progress, debug_mcp_bridge)
+            except TextError:
+                if self._alive():
+                    raise
+                base_url = self._start()
+                # serve 重启后 MCP 连接和工具白名单都要重新确认；不能沿用旧
+                # 进程的 _mcp_status，否则新会话可能根本没有页面工具。
+                if not self.debug_mcp_ready():
+                    raise ToolTransportUnavailable('调试页面 MCP 重启后尚未连接')
+                tool_map = _tool_map_for_mcp(self._mcp_status or {}, tool_ids)
+                return self._ask_with_tools_session(
+                    base_url, ref, system, parts, tool_map, timeout,
+                    context, session_key, on_tool_progress, debug_mcp_bridge)
+
+    def _ask_with_tools_session(self, base_url, ref, system, parts, tool_map,
+                                timeout, context, session_key, on_tool_progress,
+                                bridge):
+        session_id = None
+        watcher = None
+        stop = threading.Event()
+        try:
+            base_url, session_id = self.open_session(base_url, title='AutoCase debug analysis')
+            try:
+                bridge.write_context(
+                    session_key,
+                    context.get('run_id') or '',
+                    context.get('debug_dir') or '',
+                    ttl=context.get('ttl') or bridge.DEFAULT_TTL,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise ToolTransportUnavailable('页面工具桥接不可用：%s' % str(exc)[:160])
+
+            started = set()
+            done = set()
+
+            def _poll():
+                while not stop.wait(0.35):
+                    messages = self._fetch_session_messages(base_url, session_id)
+                    _notify_tool_parts(messages, bridge.TOOL_PREFIX, started, done,
+                                       on_tool_progress)
+
+            watcher = threading.Thread(target=_poll, name='autocase-mcp-progress', daemon=True)
+            watcher.start()
+            try:
+                _payload, raw = self._post_payload(
+                    base_url, session_id, ref, system, parts, timeout, tools=tool_map)
+            finally:
+                stop.set()
+                if watcher is not None:
+                    watcher.join(timeout=1.0)
+
+            messages = self._fetch_session_messages(base_url, session_id)
+            _notify_tool_parts(messages, bridge.TOOL_PREFIX, started, done,
+                               on_tool_progress)
+            trace = _trace_from_messages(messages, bridge.TOOL_PREFIX)
+            if not trace:
+                # 正常流程里 GET 一定能拿到；极端情况下至少把当前返回 payload 里的
+                # tool part 兜底收一下，避免前端显示成「没查页面」。
+                trace = _trace_from_messages([_payload], bridge.TOOL_PREFIX)
+            return raw, trace
+        finally:
+            bridge.clear_context(session_key)
+            self.close_session(base_url, session_id)
 
     # ---- 挂起会话：拆模块和生成落在同一个会话里 ----
 
@@ -315,14 +595,19 @@ class TextWorker(object):
             parts.append(_image_part(path))
         return parts
 
-    def _post(self, base_url, session_id, ref, system, parts, timeout):
+    def _post_payload(self, base_url, session_id, ref, system, parts, timeout,
+                      tools=None):
         body = {
             'parts': parts,
             'system': system,
-            'tools': dict(ASK_NO_TOOLS),
-            'format': {'type': 'text'},
+            'tools': dict(tools if tools is not None else ASK_NO_TOOLS),
             'model': {'providerID': ref['providerID'], 'modelID': ref['id']},
         }
+        # OpenCode 1.18.31 的 GET /session/{id}/message 在 assistant 消息带
+        # format={"type":"text"} 时会 400（Expected OutputFormatText）；原生工具调用需要
+        # 轮询这份消息列表拿 tool trace，所以工具请求不带 format，默认仍是纯文本输出。
+        if tools is None:
+            body['format'] = {'type': 'text'}
         started = time.monotonic()
         try:
             reply = requests.post('%s/session/%s/message' % (base_url, session_id),
@@ -343,6 +628,11 @@ class TextWorker(object):
                        if part.get('type') == 'text').strip()
         if not text:
             raise TextError('模型没有返回内容（耗时 %.1fs）' % (time.monotonic() - started))
+        return payload, text
+
+    def _post(self, base_url, session_id, ref, system, parts, timeout):
+        _payload, text = self._post_payload(
+            base_url, session_id, ref, system, parts, timeout)
         return text
 
     def ask_json(self, model, system, text, images=None, timeout=ASK_TIMEOUT):
