@@ -2055,7 +2055,9 @@ class RfDebugListener:
         self._record_stage_trace(stage, attrs, elapsed_ms)
         if attrs.get('status') == 'PASS':
             # PASS 也要落盘：外层过了，但 issues 里可能有被 ignore 掉的真实失败。
-            self._save(stage_trace=self.state.get('stage_trace') or [])
+            # 同时清掉当前 stage：后置跑完后状态文件里不能再挂着 suite_teardown，
+            # 否则「继续执行脚本」跑完收尾时界面还会误以为停在后置阶段。
+            self._save(stage=None, stage_trace=self.state.get('stage_trace') or [])
             return
         self.suite_stage = stage
         self.suite_error = self.last_error or attrs.get('message') or '这一步执行失败'
@@ -2098,13 +2100,21 @@ class RfDebugListener:
             return
         # 这里原来无条件写 done。套件前置挂在登录上时用例体一步都没跑，步骤表全是
         # pending，界面就显示「已通过」——用户以为跑通了，实际一行都没执行。
-        # 失败必须留得下来：前置/后置的失败优先，其次是没有落点的用例级失败。
+        # 失败必须留得下来：前置/后置的失败优先，其次是用例体里已经标红的步骤失败。
         if self.suite_error:
             self._save(status='failed', error=self.suite_error, current=self.index,
-                       stage=self.suite_stage)
+                       stage=self.suite_stage, browser='closed')
             return
-        if self.result == 'FAIL' and not self.step_failed:
-            self._save(status='failed', error=self.result_message or '用例执行失败',
-                       current=self.index)
+        if self.result == 'FAIL':
+            error = self.result_message
+            if not error:
+                for item in reversed(self.state.get('steps') or []):
+                    if item.get('status') == 'failed' and item.get('error'):
+                        error = item.get('error')
+                        break
+            # 失败后用户点「继续执行脚本」跑完后置清理，用例本身仍然是失败的；
+            # 不能因为 step_failed 已标红就写成 done，否则界面会显示「已通过」。
+            self._save(status='failed', error=error or '用例执行失败',
+                       current=self.index, stage=self.suite_stage, browser='closed')
             return
-        self._save(status='done', current=self.index)
+        self._save(status='done', current=self.index, stage=None, browser='closed')

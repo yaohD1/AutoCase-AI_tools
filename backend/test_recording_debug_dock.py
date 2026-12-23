@@ -188,6 +188,18 @@ class DockTest(unittest.TestCase):
             debug_dock.dock('r1', 0.05)
         self.assertEqual(672, moved[0])  # 0.35 * 1920
 
+    def test_panel_minimum_scales_with_dpi(self):
+        # 1920 物理像素、200% 缩放：520 CSS 面板 = 1040 物理，浏览器最多 880。
+        moved = []
+        with mock.patch.object(debug_dock.runner, 'debug_pid', return_value=99), \
+             _fake(find_windows=lambda pid, min_width=0, min_height=0: [11],
+                   find_by_title=lambda text, min_width=0, min_height=0: [22],
+                   scale=lambda hwnd=0: 2.0,
+                   move_visible=lambda hwnd, left, top, w, h: moved.append((hwnd, w)) or True):
+            debug_dock.dock('r1', 0.85)
+        self.assertEqual((11, 880), moved[0])
+        self.assertEqual((22, 1040), moved[1])
+
     def test_missing_browser_reports_which_side_is_missing(self):
         with _fake():
             data = debug_dock.dock('r1')

@@ -10,8 +10,9 @@
       <b>{{ state.current || 0 }}</b><i>/{{ state.total || 0 }}</i>
     </span>
     <button type="button" class="rd-rail-btn" :disabled="!canPlay"
-            :title="state.status === 'running' ? '暂停' : '继续'" @click="togglePlay">
-      <span v-if="state.status === 'running'" class="rd-ico-pause"><i></i><i></i></span>
+            :title="playTitle" @click="togglePlay">
+      <span v-if="state.status === 'running' && !runningStage" class="rd-ico-pause"><i></i><i></i></span>
+      <span v-else-if="runningStage" class="rd-btn-spin" aria-hidden="true"></span>
       <span v-else class="rd-ico-play"></span>
     </button>
     <button type="button" class="rd-rail-btn" title="走一步" :disabled="!canStep" @click="stepOnce">
@@ -36,8 +37,8 @@
          :aria-valuemin="dockMinPercent" :aria-valuemax="dockMaxPercent"
          :aria-valuenow="dockRatioPercent"
          title="拖动调整左右宽度，双击恢复 62%"
-         @pointerdown="startDockResize" @dblclick="resetDockRatio"
-         @keydown="onDockResizeKeydown">
+         @pointerdown="startDockResize" @click="onDockResizeClick"
+         @dblclick="onDockResizeDblclick" @keydown="onDockResizeKeydown">
       <span class="rd-dock-resize-grip" aria-hidden="true"></span>
       <span v-if="dockResizing" class="rd-dock-resize-tip" aria-hidden="true">{{ dockRatioPercent }}%</span>
     </div>
@@ -136,6 +137,8 @@
         <span class="rd-fail-strip-text">{{ diagSummary }}</span>
       </button>
       <div class="rd-fail-strip-acts">
+        <button v-if="canContinueFailed" type="button" class="rd-mini is-continue"
+                title="继续执行脚本" @click="togglePlay">继续执行脚本</button>
         <button type="button" class="rd-mini" :class="{ 'is-warn': pickOn }"
                 :disabled="!canPick" :title="pickHint" @click="togglePick">
           {{ pickOn ? '结束拾取' : '拾取' }}
@@ -723,9 +726,9 @@
                   :aria-expanded="sideExpanded"
                   @click="toggleSide"><span class="rd-side-caret" :class="{ 'is-open': sideExpanded }"></span></button>
           <button type="button" class="rd-btn" :disabled="!canPlay"
-                  :title="state.status === 'running' ? '暂停' : '继续'"
-                  @click="togglePlay">
-            <span v-if="state.status === 'running'" class="rd-ico-pause"><i></i><i></i></span>
+                  :title="playTitle" @click="togglePlay">
+            <span v-if="state.status === 'running' && !runningStage" class="rd-ico-pause"><i></i><i></i></span>
+            <span v-else-if="runningStage" class="rd-btn-spin" aria-hidden="true"></span>
             <span v-else class="rd-ico-play"></span>
           </button>
           <button type="button" class="rd-btn" title="下一步" :disabled="!canStep" @click="stepOnce">
@@ -824,7 +827,7 @@
                     @keydown.meta.s.prevent="saveAndRun"
                     @keydown.esc.prevent="cancelEdit"></textarea>
         </div>
-        <div v-else ref="codeEl" class="rd-code-body" @scroll.passive="onUserScroll">
+        <div v-else ref="codeEl" class="rd-code-body rd-syntax" @scroll.passive="onUserScroll">
           <div v-for="line in codeViewLines" :key="line.no"
                :class="['rd-line', lineClass(line)]" :data-line="line.no">
             <!-- 行号列兼作断点槽：只对「能执行的行」可点，悬停/已断点显红点；
@@ -836,7 +839,7 @@
                     : `在第 ${stepByLine[line.no].no} 步下断点`"
                   @click.stop="toggleBreak(stepByLine[line.no].no)">{{ line.no }}</span>
             <span v-else class="rd-ln">{{ line.no }}</span>
-            <span class="rd-src">{{ line.text }}</span>
+            <span class="rd-src" v-html="line.html"></span>
           </div>
           <div v-if="codeError" class="rd-code-error">{{ codeError }}</div>
         </div>
@@ -958,7 +961,7 @@
               <div v-else-if="pickView.phase === 'snap'" class="rd-kw-tip">已取到元素，稍等片刻…</div>
             </div>
           </div>
-          <div v-else ref="kwEl" class="rd-kw-body" @scroll.passive="onUserScroll">
+          <div v-else ref="kwEl" class="rd-kw-body rd-syntax" @scroll.passive="onUserScroll">
             <!-- 停住时即使没有 frame 也不能整块收起来：这块一消失，用户就不知道
                  自己停在哪了。宁可留一行说明，也不要让版面跳动。 -->
             <div v-if="!frame" class="rd-kw-tip">{{ kwEmptyText }}</div>
@@ -968,7 +971,7 @@
                  :class="['rd-line', { current: frame && frame.lineno === line.no }]"
                  :data-kw-line="line.no">
               <span class="rd-ln">{{ line.no }}</span>
-              <span class="rd-src">{{ line.text }}</span>
+              <span class="rd-src" v-html="line.html"></span>
             </div>
           </div>
         </section>
@@ -984,6 +987,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, ElImageViewer } from 'element-plus'
 import api from '../api'
 import { dockUrl, openDockWindow } from '../utils/debugDock'
+import { highlightLine } from '../utils/highlight'
 
 const route = useRoute()
 const router = useRouter()
@@ -1278,6 +1282,7 @@ function clampDockRatio(value) {
 const dockRatio = ref(readStoredDockRatio())
 const dockResizing = ref(false)
 let dockUserAdjusted = false
+let dockScreenWidth = 0
 const dockRatioPercent = computed(() => Math.round(dockRatio.value * 100))
 const dockMinPercent = computed(() => Math.round(dockLimits.value.min * 100))
 const dockMaxPercent = computed(() => Math.round(dockLimits.value.max * 100))
@@ -1288,12 +1293,26 @@ function syncDockRatioFromStorage() {
 }
 function applyDockResponse(data, syncRatio = true) {
   if (!data) return
+  // 后端给的是物理像素；除以当前窗口的 DPR 就是拖动要用的 CSS 宽度，
+  // 比 screen.availWidth 在多屏 / 缩放场景下更准。
+  const areaWidth = Array.isArray(data.area) ? Number(data.area[2]) : 0
+  const dpr = Number(window.devicePixelRatio) || 1
+  if (areaWidth > 0 && dpr > 0) dockScreenWidth = areaWidth / dpr
   const min = Number(data.min_ratio)
   const max = Number(data.max_ratio)
   if (Number.isFinite(min) && Number.isFinite(max) && min > 0 && max >= min) {
     dockLimits.value = { min, max }
   }
-  if (!syncRatio || dockResizing.value) return
+  if (dockResizing.value) {
+    // 后端算出当前屏幕的实际可拖范围后，拖动中的百分比也立即跟着收口。
+    const clamped = clampDockRatio(dockRatio.value)
+    if (Math.abs(clamped - dockRatio.value) > 0.001) {
+      dockRatio.value = clamped
+      persistDockRatio(clamped)
+    }
+    return
+  }
+  if (!syncRatio) return
   const actual = Number(data.ratio)
   if (!Number.isFinite(actual)) return
   const next = clampDockRatio(actual)
@@ -1323,6 +1342,7 @@ let dockResizeTimer = null
 let dockResizeInFlight = false
 let dockResizeQueued = false
 let dockResizeLastSent = 0
+let lastDockDragMoved = false
 function sendDockRatio(force = false) {
   if (!runId.value || !isDockWindow.value) return
   if (dockResizeInFlight) {
@@ -1372,6 +1392,7 @@ function finishDockResize(event) {
   if (!dockResizeState) return
   if (event && event.pointerId !== dockResizeState.pointerId) return
   const { captureEl, pointerId, moved } = dockResizeState
+  lastDockDragMoved = moved
   try {
     if (captureEl && captureEl.hasPointerCapture && captureEl.hasPointerCapture(pointerId)) {
       captureEl.releasePointerCapture(pointerId)
@@ -1410,8 +1431,8 @@ function stopDockResize() {
 function startDockResize(event) {
   if (event.button !== 0 || event.isPrimary === false || dockCollapsed.value) return
   event.preventDefault()
-  const screenWidth = Math.max(1, Number(window.screen && window.screen.availWidth)
-    || Number(window.innerWidth) || 1)
+  const screenWidth = Math.max(1, dockScreenWidth
+    || Number(window.screen && window.screen.availWidth) || Number(window.innerWidth) || 1)
   const startScreenX = Number(event.screenX)
   dockResizeState = {
     pointerId: event.pointerId,
@@ -1431,6 +1452,13 @@ function startDockResize(event) {
 }
 function resetDockRatio() {
   if (applyDockRatio(DOCK_DEFAULT_RATIO)) sendDockRatio(true)
+}
+function onDockResizeClick(event) {
+  // 某些浏览器在 pointerdown preventDefault 后不再派发 dblclick，click.detail 仍可靠。
+  if (event.detail === 2 && !lastDockDragMoved) resetDockRatio()
+}
+function onDockResizeDblclick() {
+  if (!lastDockDragMoved) resetDockRatio()
 }
 function onDockResizeKeydown(event) {
   if (dockCollapsed.value) return
@@ -1669,12 +1697,18 @@ function closeDock() {
 // 自动关掉的范围：正常跑完 / 手动停止 / 超时 / 进程异常退出；失败(failed)和暂停/断点
 // 都保留窗口——那几种情况下用户还要看现场、点继续或 AI 分析。
 const AUTO_CLOSE_STATUSES = ['done', 'stopped', 'timeout', 'error']
+// 失败但浏览器还开着要保留现场；失败后继续跑完收尾、浏览器已关闭时，
+// 这次调试也已经结束，调试栏应该和被测窗口一起收掉。
+function isRunEnded() {
+  const status = state.value.status
+  return AUTO_CLOSE_STATUSES.includes(status)
+    || (status === 'failed' && state.value.browser === 'closed')
+}
 
 function maybeCloseFinishedDock() {
-  const status = state.value.status
   const dockOn = isDockWindow.value || dockArmed || !!dockWin.value
   if (!dockOn) return
-  if (!AUTO_CLOSE_STATUSES.includes(status)) {
+  if (!isRunEnded()) {
     // paused / breakpoint / failed / running / starting 都算还在用，标记为“结束要关”。
     dockAutoCloseArmed = true
     return
@@ -1689,10 +1723,15 @@ function maybeCloseFinishedDock() {
   dockWin.value = null
 }
 
-const finished = computed(() => AUTO_CLOSE_STATUSES.includes(state.value.status))
-const canPlay = computed(() => ['running', 'paused', 'failed', 'breakpoint'].includes(state.value.status))
-const canStep = computed(() => ['paused', 'failed', 'breakpoint'].includes(state.value.status))
-const canStop = computed(() => !finished.value && state.value.status !== 'starting')
+// 后置执行期间没有单步闸门，暂停命令不会生效；单独标出来，界面改成「后置执行中」并禁用暂停键。
+const runningStage = computed(() => state.value.status === 'running' && !!state.value.stage)
+const stageRunText = computed(() => {
+  const stage = state.value.stage || ''
+  if (stage.endsWith('teardown')) return '后置执行中'
+  if (stage.endsWith('setup')) return '前置执行中'
+  return ''
+})
+const finished = computed(isRunEnded)
 
 // ---------- AI 分析 ----------
 // 失败横幅右边那个按钮：把这一行的现场（错误、脚本原文、失败截图）交给模型，
@@ -2285,6 +2324,21 @@ const healVerifyStarted = computed(() => fixTasks.value.some(t =>
   (t.attempts || []).some(a => a.run)
   || (t.status === 'running' && t.progress && t.progress.stage === 'verify')
   || ['passed', 'applied_unverified', 'fixed_with_followup'].includes(t.status)))
+const canContinueFailed = computed(() => state.value.status === 'failed'
+  && state.value.browser !== 'closed' && !healVerifyStarted.value)
+const canPlay = computed(() => {
+  if (state.value.status === 'running') return !runningStage.value
+  if (state.value.status === 'failed') return canContinueFailed.value
+  return ['paused', 'breakpoint'].includes(state.value.status)
+})
+const canStep = computed(() => ['paused', 'breakpoint'].includes(state.value.status)
+  || (state.value.status === 'failed' && canContinueFailed.value))
+const canStop = computed(() => !finished.value && state.value.status !== 'starting')
+const playTitle = computed(() => {
+  if (state.value.status === 'failed') return canContinueFailed.value ? '继续执行脚本' : '调试已结束'
+  if (state.value.status === 'running') return runningStage.value ? (stageRunText.value || '执行中') : '暂停'
+  return '继续'
+})
 
 function isTaskTerminal(status) { return TASK_TERMINAL.includes(status) }
 function taskStatusText(status) { return TASK_STATUS_TEXT[status] || status || '' }
@@ -2865,15 +2919,17 @@ const failHint = computed(() => {
   }
   const stage = state.value.stage || ''
   if (stage.endsWith('setup')) {
-    return '前置挂了，用例主体一步都没执行，收尾也还没跑，所以窗口还在。'
-      + '可以切过去看页面是什么样；点「继续」会执行收尾并结束，点「停止」直接收工。'
+    return '前置失败，用例主体没有执行；点「继续执行脚本」会运行收尾并结束，点「停止」直接收工。'
   }
-  return '用例停在这里，收尾步骤（Close Browser）没有执行，所以窗口还在。'
-    + '可以切到浏览器查元素和页面状态；想接着看后面的步骤就点「继续」，想收工就点「停止」。'
+  if (stage.endsWith('teardown')) {
+    return '后置执行失败，现场已保留；点「继续执行脚本」继续收尾并结束，点「停止」直接收工。'
+  }
+  return '失败现场已保留；点「继续执行脚本」运行后置清理，点「停止」直接收工。'
 })
 const statusText = computed(() => {
   const status = state.value.status
   if (status === 'failed') return STAGE_TEXT[state.value.stage] || `第 ${state.value.current || '?'} 步失败`
+  if (status === 'running' && stageRunText.value) return stageRunText.value
   if (status === 'breakpoint') return `断点 · 第 ${state.value.current || '?'} 步`
   // 「已暂停」在单步和手动暂停下是同一个词，但用户的理解完全不同：
   // 步骤还没开始（pending）说明是单步闸门停的，标出来省得以为脚本抽风。
@@ -3000,12 +3056,46 @@ function dedentDisplay(lines, base) {
     text: line.text ? line.text.slice(Math.min(cut, leadingWidth(line.text))) : line.text,
   }))
 }
+// 语言名后端按后缀给（robotframework / typescript / ...），读不到时按后缀兜底。
+function langFromPath(path) {
+  const lower = String(path || '').toLowerCase()
+  if (lower.endsWith('.robot') || lower.endsWith('.resource')) return 'robotframework'
+  if (lower.endsWith('.py')) return 'python'
+  if (lower.endsWith('.ts')) return 'typescript'
+  if (lower.endsWith('.js')) return 'javascript'
+  if (lower.endsWith('.json')) return 'json'
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'yaml'
+  if (lower.endsWith('.md')) return 'markdown'
+  return 'plaintext'
+}
+
+const codeLang = computed(() => source.value?.language || langFromPath(state.value.file))
+// 只认当前步的行号：state 每 300ms 轮询一次，整个 steps 数组每次都是新对象，
+// 直接依赖 currentStep 会让整份代码每轮都重新高亮。
+const focusLineNo = computed(() => currentStep.value?.lineno || 0)
+const testName = computed(() => String(state.value.test || '').trim())
+
 const codeViewLines = computed(() => {
-  const step = currentStep.value
-  const focusLine = step ? codeLines.value.find(line => line.no === step.lineno) : null
-  return dedentDisplay(codeLines.value, focusLine ? leadingWidth(focusLine.text) : null)
+  const focusLine = codeLines.value.find(line => line.no === focusLineNo.value) || null
+  const lines = dedentDisplay(codeLines.value, focusLine ? leadingWidth(focusLine.text) : null)
+  const name = testName.value
+  return lines.map(line => ({
+    ...line,
+    isTitle: !!name && line.text.trim() === name,
+    html: highlightLine(line.text, codeLang.value),
+  }))
 })
-const frameViewLines = computed(() => dedentDisplay(frameLines.value))
+
+const frameLang = computed(() => {
+  const file = frameFile.value
+  if (!file) return 'plaintext'
+  if (file === state.value.file) return codeLang.value
+  return frameEntry.value?.language || langFromPath(file)
+})
+const frameViewLines = computed(() => dedentDisplay(frameLines.value).map(line => ({
+  ...line,
+  html: highlightLine(line.text, frameLang.value),
+})))
 
 function baseName(path) {
   return String(path || '').split(/[\\/]/).pop()
@@ -3024,6 +3114,7 @@ async function loadFrameCode(file) {
     const { data } = await api.getTestSource(workspace.value, file)
     mark({
       loading: false,
+      language: data.language || '',
       lines: toDisplayLines(data.content || ''),
       mtime: data.mtime,
       backups: data.backups || [],
@@ -3068,9 +3159,10 @@ function msText(ms) {
 }
 
 function lineClass(line) {
-  const step = stepByLine.value[line.no]
-  if (!step) return ''
   const classes = []
+  if (line.isTitle) classes.push('is-title')
+  const step = stepByLine.value[line.no]
+  if (!step) return classes.join(' ')
   if (step.status === 'ok') classes.push('done')
   if (step.status === 'failed') classes.push('bad')
   if (breaks.value.has(step.no)) classes.push('has-break')
@@ -3399,6 +3491,8 @@ async function restorePrev(target = '') {
 // ---------- 控制 ----------
 
 async function togglePlay() {
+  if (runningStage.value) return
+  if (state.value.status === 'failed' && !canContinueFailed.value) return
   const action = state.value.status === 'running' ? 'pause' : 'continue'
   try {
     const { data } = await api.controlDebugRun(runId.value, action)
@@ -3658,6 +3752,63 @@ onBeforeUnmount(() => {
   flex-direction: column;
   background: var(--bg-page);
   color: var(--ink);
+
+  /* 调试栏代码区配色：浅色 = A（VS Code Light+），深色 = B（GitHub Dark）。
+     跟随系统深浅由 useTheme 解析后写到 html[data-theme] 上，这里只认这个属性。 */
+  --rd-code-bg: #ffffff;
+  --rd-code-head-bg: #f7f9fc;
+  --rd-code-head-fg: #5c6a82;
+  --rd-code-head-line: #e3e8f0;
+  --rd-code-ln-bg: #f7f9fc;
+  --rd-code-ln-fg: #9aa4b2;
+  --rd-code-ln-line: #e7ebf3;
+  --rd-code-fg: #24292f;
+  --rd-code-cur-bg: #eaf2ff;
+  --rd-code-cur-bar: #2563eb;
+  --rd-code-cur-ln: #1d4ed8;
+  --rd-code-done-bar: #2da44e;
+  --rd-code-done-ln: #1a7f37;
+  --rd-code-bad-bar: #cf222e;
+  --rd-code-bad-bg: #fff1f0;
+  --rd-code-bad-ln: #cf222e;
+  --rd-code-break-bg: rgba(207, 34, 46, .045);
+  --rd-code-bp: #cf222e;
+  --rd-tok-comment: #6e7781;
+  --rd-tok-keyword: #0550ae;
+  --rd-tok-step: #0550ae;
+  --rd-tok-variable: #953800;
+  --rd-tok-string: #0a3069;
+  --rd-tok-number: #098658;
+  --rd-tok-meta: #8250df;
+  --rd-tok-title: #1f3a8a;
+}
+html[data-theme="dark"] .rd-page {
+  --rd-code-bg: #0d1117;
+  --rd-code-head-bg: #161b22;
+  --rd-code-head-fg: #8b949e;
+  --rd-code-head-line: #21262d;
+  --rd-code-ln-bg: #0b0f14;
+  --rd-code-ln-fg: #484f58;
+  --rd-code-ln-line: #21262d;
+  --rd-code-fg: #c9d1d9;
+  --rd-code-cur-bg: rgba(56, 139, 253, .17);
+  --rd-code-cur-bar: #58a6ff;
+  --rd-code-cur-ln: #79c0ff;
+  --rd-code-done-bar: #3fb950;
+  --rd-code-done-ln: #3fb950;
+  --rd-code-bad-bar: #f85149;
+  --rd-code-bad-bg: rgba(248, 81, 73, .15);
+  --rd-code-bad-ln: #f85149;
+  --rd-code-break-bg: rgba(248, 81, 73, .08);
+  --rd-code-bp: #f85149;
+  --rd-tok-comment: #8b949e;
+  --rd-tok-keyword: #ff7b72;
+  --rd-tok-step: #79c0ff;
+  --rd-tok-variable: #ffa657;
+  --rd-tok-string: #a5d6ff;
+  --rd-tok-number: #79c0ff;
+  --rd-tok-meta: #7ee787;
+  --rd-tok-title: #d2a8ff;
 }
 
 .rd-head {
@@ -3822,6 +3973,16 @@ onBeforeUnmount(() => {
 .rd-fail-strip-acts { flex: none; display: flex; align-items: center; gap: 4px; }
 .rd-fail-strip-acts .rd-mini.is-warn {
   border-color: var(--warn); color: var(--warn); background: var(--warn-soft);
+}
+.rd-fail-strip-acts .rd-mini.is-continue {
+  border-color: var(--accent);
+  background: var(--bg-card);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.rd-fail-strip-acts .rd-mini.is-continue:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 .rd-fail-strip-acts .rd-mini.primary { min-width: 64px; }
 
@@ -4379,10 +4540,10 @@ onBeforeUnmount(() => {
   flex: none;
   height: 32px;
   padding: 0 14px;
-  border-bottom: 1px solid var(--line-soft);
-  background: var(--bg-card);
+  border-bottom: 1px solid var(--rd-code-head-line);
+  background: var(--rd-code-head-bg);
   font-size: 12px;
-  color: var(--muted);
+  color: var(--rd-code-head-fg);
 }
 .rd-code-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-code-meta { margin-left: auto; flex: none; display: flex; align-items: center; gap: 10px; }
@@ -4417,9 +4578,10 @@ onBeforeUnmount(() => {
   border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%;
   animation: rd-ai-spin .75s linear infinite;
 }
+.rd-btn .rd-btn-spin, .rd-rail-btn .rd-btn-spin { margin-right: 0; }
 @keyframes rd-ai-spin { to { transform: rotate(360deg); } }
 
-.rd-code-body { flex: 1; overflow: auto; padding: 6px 0 40px; background: var(--bg-page); }
+.rd-code-body { flex: 1; overflow: auto; padding: 6px 0 40px; background: var(--rd-code-bg); }
 
 /* 编辑态：行号一列 + 文本域一列。字体和行高必须和只读态一致，
    否则「切到编辑」那一下整份代码会跳一格，看不出哪行是刚才失败的那行。 */
@@ -4498,9 +4660,10 @@ onBeforeUnmount(() => {
   flex: none;
   height: 30px;
   padding: 0 14px;
-  border-bottom: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--rd-code-head-line);
+  background: var(--rd-code-head-bg);
   font-size: 12px;
-  color: var(--muted);
+  color: var(--rd-code-head-fg);
 }
 .rd-kw-badge {
   flex: none;
@@ -4510,6 +4673,10 @@ onBeforeUnmount(() => {
   line-height: 1.5;
   color: var(--accent);
   background: var(--accent-soft);
+}
+html[data-theme="dark"] .rd-kw-badge {
+  background: rgba(88, 166, 255, .16);
+  color: #79c0ff;
 }
 /* 下半栏页签：关键字内 / 拾取定位。沿用徽标的块状视觉，未选中的退成描边灰。 */
 .rd-kw-tabs { flex: none; display: flex; align-items: center; gap: 4px; }
@@ -4661,11 +4828,14 @@ onBeforeUnmount(() => {
   color: var(--accent);
   background: var(--accent-soft);
 }
-.rd-kw-body { flex: 1; overflow: auto; padding: 4px 0 8px; background: var(--bg-page); }
-/* 关键字体里的「当前行」比顶层那行更亮一档：它是唯一的执行位置，
-   而上面那行只是「调用了这个关键字」，两者要能一眼分开。 */
-.rd-kw-body .rd-line.current { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
-.rd-kw-body .rd-line.current .rd-src { color: var(--ink); font-weight: 500; }
+html[data-theme="dark"] .rd-kw-badge {
+  background: rgba(88, 166, 255, .16);
+  color: #79c0ff;
+}
+.rd-kw-body { flex: 1; overflow: auto; padding: 4px 0 8px; background: var(--rd-code-bg); }
+/* 关键字里的「当前行」和上面共用同一套高亮底色；左边多一条 2px 内阴影，
+   和上面那行「调用了这个关键字」区分开。 */
+.rd-kw-body .rd-line.current { box-shadow: inset 2px 0 0 var(--rd-code-cur-bar); }
 
 .rd-line {
   display: flex;
@@ -4683,14 +4853,21 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.rd-line.done { border-left-color: rgba(29, 158, 117, .45); }
-.rd-line.bad { border-left-color: var(--danger); background: var(--danger-soft); }
-.rd-line.has-break { background: rgba(226, 75, 74, .045); }
-.rd-line.current { background: var(--accent-soft); border-left-color: var(--accent); }
+.rd-line.done { border-left-color: var(--rd-code-done-bar); }
+.rd-line.done .rd-ln { color: var(--rd-code-done-ln); }
+.rd-line.bad { border-left-color: var(--rd-code-bad-bar); background: var(--rd-code-bad-bg); }
+.rd-line.bad .rd-ln { color: var(--rd-code-bad-ln); }
+.rd-line.has-break { background: var(--rd-code-break-bg); }
+.rd-line.current { background: var(--rd-code-cur-bg); border-left-color: var(--rd-code-cur-bar); }
+.rd-line.current .rd-ln { color: var(--rd-code-cur-ln); font-weight: 700; }
 /* 失败的那一步同时是当前步时，左边必须是红色：蓝色会让人以为「还没跑完」，
    而这正是唯一需要盯住的一行。 */
-.rd-line.bad.current { border-left-color: var(--danger); }
-.rd-line.current .rd-src { color: var(--ink); }
+.rd-line.bad.current { border-left-color: var(--rd-code-bad-bar); }
+.rd-line.bad.current .rd-ln { color: var(--rd-code-bad-ln); }
+.rd-line.current .rd-src { color: var(--rd-code-fg); }
+/* 用例名行：Robot 的用例标题不是关键字调用，单独用标题色，别和步骤混在一起。 */
+.rd-line.is-title .rd-src,
+.rd-line.is-title .rd-src :deep(.hljs-keyword) { color: var(--rd-tok-title); font-weight: 600; }
 
 /* 行号列兼作断点槽：只对能执行的行可点（Settings、注释、空行不可点）。
    悬停/已断点在行号左侧显红点，不再单独占 14px 一列。 */
@@ -4719,15 +4896,45 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   background: transparent;
 }
-.rd-ln.is-bp:hover::before { background: rgba(226, 75, 74, .38); }
-.rd-ln.is-bp:hover { color: var(--danger); opacity: 1; }
-.rd-ln.is-bp.on::before { background: var(--danger); }
-.rd-ln.is-bp.on { color: var(--danger); opacity: 1; }
+.rd-ln.is-bp:hover::before { background: rgba(248, 81, 73, .45); }
+.rd-ln.is-bp:hover { color: var(--rd-code-bp); opacity: 1; }
+.rd-ln.is-bp.on::before { background: var(--rd-code-bp); }
+.rd-ln.is-bp.on { color: var(--rd-code-bp); opacity: 1; }
+/* 只读代码区的行号列：单独底色 + 一条极淡的分隔，和代码正文分开。
+   编辑态的行号在 .rd-edit-ln 里，不吃这套配色。 */
+.rd-line .rd-ln {
+  color: var(--rd-code-ln-fg);
+  opacity: 1;
+  background: var(--rd-code-ln-bg);
+  border-right: 1px solid var(--rd-code-ln-line);
+}
+.rd-line.current .rd-ln { background: var(--rd-code-cur-bg); }
+.rd-line.bad .rd-ln { background: var(--rd-code-bad-bg); }
 .rd-src {
   flex: 1;
   min-width: 0;
-  color: var(--ink-2);
+  color: var(--rd-code-fg);
 }
+
+/* ---------- 语法配色（接 highlight.js 的 token 类，随浅色 A / 深色 B 切换） ---------- */
+.rd-syntax :deep(.hljs-comment),
+.rd-syntax :deep(.hljs-quote) { color: var(--rd-tok-comment); font-style: italic; }
+.rd-syntax :deep(.hljs-robot-step) { color: var(--rd-tok-step); }
+.rd-syntax :deep(.hljs-keyword),
+.rd-syntax :deep(.hljs-selector-tag),
+.rd-syntax :deep(.hljs-literal) { color: var(--rd-tok-keyword); }
+.rd-syntax :deep(.hljs-string),
+.rd-syntax :deep(.hljs-regexp),
+.rd-syntax :deep(.hljs-symbol) { color: var(--rd-tok-string); }
+.rd-syntax :deep(.hljs-number) { color: var(--rd-tok-number); }
+.rd-syntax :deep(.hljs-variable),
+.rd-syntax :deep(.hljs-template-variable),
+.rd-syntax :deep(.hljs-attr) { color: var(--rd-tok-variable); }
+.rd-syntax :deep(.hljs-section),
+.rd-syntax :deep(.hljs-title) { color: var(--rd-tok-title); font-weight: 600; }
+.rd-syntax :deep(.hljs-meta) { color: var(--rd-tok-meta); }
+.rd-syntax :deep(.hljs-built_in),
+.rd-syntax :deep(.hljs-type) { color: var(--rd-tok-number); }
 
 .rd-code-error { padding: 16px; font-size: 12.5px; color: var(--muted); }
 

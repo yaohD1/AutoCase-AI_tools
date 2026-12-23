@@ -58,9 +58,11 @@ hljs.registerLanguage('robotframework', () => ({
     // 行内注释：RF 里要两个以上空格才起注释，`http://a#b` 这种不会被误伤
     { className: 'comment', begin: /[ \t]{2,}#.*$/ },
     { className: 'string', begin: /"[^"\n]*"|'[^'\n]*'/ },
-    // 只给带单位的超时值上色（10s / 500ms）。纯数字不染：
-    // 用例名里的「编号2930」和参数里的「6」都会被染成一片蓝，反而更乱。
-    { className: 'number', begin: /\b\d+(?:\.\d+)?[ \t]*(?:ms|s|sec|second|seconds)\b/ }
+    // 带单位的超时值（10s / 500ms）上色。
+    { className: 'number', begin: /\b\d+(?:\.\d+)?[ \t]*(?:ms|s|sec|second|seconds)\b/ },
+    // 独立的纯数字（前后不贴着字母/汉字）也上色：Sleep 5 里的 5 一眼能认出来，
+    // 而「编号1488」这种贴着汉字的不会被误染。
+    { className: 'number', begin: /(?<![\w\u4e00-\u9fff])\d+(?:\.\d+)?(?![\w\u4e00-\u9fff])/ }
   ]
 }))
 
@@ -75,6 +77,36 @@ export function highlightCode(content, language) {
   }
 }
 
+/* RunDebug 的调试栏是逐行渲染的，这里按行给高亮结果。
+   Robot Framework 的行首第一个单元格是关键字调用/定义名（Sleep / Click Element /
+   中文关键字），highlight.js 的通用规则认不出中文关键字，所以按行单独切出来上色，
+   其余部分（变量、注释、字符串、[Tags] 这类设置项）仍交给上面的 hljs 规则。 */
+const ROBOT_HEAD = /^([ \t]*)([$@&%]\{[^}\n]*\}[ \t]*=[ \t]{2,})?([^\s#*\[$@&%][^\n]*?)(?=[ \t]{2,}|\t|$)/
+
+function highlightRobotLine(text) {
+  const raw = String(text ?? '')
+  if (!raw.trim()) return ''
+  const head = raw.replace(/^[ \t]+/, '')
+  // 注释、段标题、[Tags] 这类整行结构，直接交给 hljs 自己的规则
+  if (head.startsWith('#') || head.startsWith('*') || head.startsWith('[')) {
+    return highlightCode(raw, 'robotframework')
+  }
+  const match = ROBOT_HEAD.exec(raw)
+  if (!match) return highlightCode(raw, 'robotframework')
+  const [, indent, assign, keyword] = match
+  const rest = raw.slice(match[0].length)
+  return escapeHtml(indent)
+    + (assign ? highlightCode(assign, 'robotframework') : '')
+    + `<span class="${/[\u3400-\u9fff]/.test(keyword) ? 'hljs-robot-step' : 'hljs-keyword'}">${escapeHtml(keyword)}</span>`
+    + highlightCode(rest, 'robotframework')
+}
+
+/** 高亮单行代码。非 Robot 语言沿用 highlightCode；Robot 额外给行首关键字上色。 */
+export function highlightLine(content, language) {
+  const name = hljs.getLanguage(language) ? language : 'plaintext'
+  if (name === 'robotframework') return highlightRobotLine(content)
+  return highlightCode(content, name)
+}
 function escapeHtml(text) {
   return String(text)
     .replace(/&/g, '&amp;')

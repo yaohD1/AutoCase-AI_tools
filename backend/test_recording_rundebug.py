@@ -697,6 +697,17 @@ class ListenerStageTest(unittest.TestCase):
         self.assertEqual(self.listener.stage, 'test_setup')
         self.assertEqual(self._state().get('stage'), 'test_setup')
 
+    def test_stage_pass_clears_active_stage(self):
+        """后置 PASS 后要清掉 stage，避免继续执行时界面一直挂着 suite_teardown。"""
+        self.listener.start_keyword('清理测试数据并关闭浏览器', {'type': 'Teardown'})
+        self.assertEqual(self._state().get('stage'), 'suite_teardown')
+        self.listener.end_keyword('清理测试数据并关闭浏览器',
+                                  {'type': 'Teardown', 'status': 'PASS'})
+        state = self._state()
+        self.assertIsNone(state.get('stage'))
+        self.assertEqual(state['stage_trace'][-1]['stage'], 'suite_teardown')
+        self.assertEqual(state['stage_trace'][-1]['status'], 'PASS')
+
     def test_suite_setup_failure_is_reported_and_held(self):
         """失败要写进 error + stage，并且停在原地——teardown 一跑浏览器就没了。"""
         self.listener.start_keyword('打开浏览器并登录网管2', {'type': 'Setup'})
@@ -1102,14 +1113,17 @@ class LiveRunTest(unittest.TestCase):
         # 失败之后的那一步不能被执行。
         self.assertEqual(state['steps'][5]['status'], 'pending')
 
-    def test_continue_after_failure_finishes(self):
+    def test_continue_after_failure_runs_teardown_and_stays_failed(self):
         self._wait(lambda s: s['status'] == 'paused')
         self.dbg.control('continue')
         self._wait(lambda s: s['status'] == 'failed')
         self.dbg.control('continue')
-        state = self._wait(lambda s: s['status'] in ('done', 'stopped'))
-        self.assertEqual(state['status'], 'done')
         self.assertIsNotNone(self.proc.wait(20))
+        state = self._wait(lambda s: s.get('browser') == 'closed' and s.get('finished_at'))
+        self.assertEqual(state['status'], 'failed')
+        self.assertIn('第三步故意失败', state['error'])
+        self.assertEqual(state['current'], 5)
+        self.assertEqual(state['steps'][4]['status'], 'failed')
 
     def test_breakpoint_stops_before_that_step(self):
         """自动执行到断点要停下，而且停在这一步**之前**——此时它还没执行。"""
