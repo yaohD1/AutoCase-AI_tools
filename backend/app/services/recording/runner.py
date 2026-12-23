@@ -901,11 +901,21 @@ def _rf_collect(out_dir, artifacts, workspace=None):
         return [], {}
 
     rows = []
-    # 按 suite 遍历而不是 iter('test')：只有这样才能拿到用例所属文件的 source，
-    # 报告里的用例名匹配失败时还有文件可以兜底。
-    for suite in root.iter('suite'):
+
+    def walk_suite(suite, inherited_teardown=''):
+        # 按 suite 遍历而不是 iter('test')：只有这样才能拿到用例所属文件的 source，
+        # 报告里的用例名匹配失败时还有文件可以兜底。
         source = suite.get('source') or ''
         rel_file = _rel(source, workspace) if (source and workspace) else _posix(source)
+        suite_status = suite.find('status')
+        suite_state = (suite_status.get('status') if suite_status is not None else '') or ''
+        suite_message = _clean(suite_status.text) if suite_status is not None else ''
+        # 套件后置失败：Robot 只把套件记 FAIL，用例自己仍是 PASS，控制台统计却把
+        # 整棵子树里的用例都算失败。这条判词要往子套件传，别让整轮跑成「全部通过」。
+        teardown_error = inherited_teardown
+        if (not teardown_error and suite_state == 'FAIL'
+                and 'suite teardown failed' in suite_message.lower()):
+            teardown_error = suite_message
         for test in suite.findall('test'):
             status = test.find('status')
             raw = (status.get('status') if status is not None else '') or ''
@@ -915,11 +925,18 @@ def _rf_collect(out_dir, artifacts, workspace=None):
             state = 'passed' if raw == 'PASS' else ('skipped' if raw == 'SKIP' else 'failed')
 
             messages = [(m.get('level'), _clean(m.text)) for m in test.iter('msg')]
-            error = ''
-            for level, text in messages:
-                if level == 'FAIL' and text:
-                    error = text[:1500]
-                    break
+            # RF 把完整判词写在 <status> 正文里：套件前置失败（用例里没有任何 FAIL 消息）、
+            # 用例自己失败后接的「Also teardown failed: …」都只在这里；正文为空才退回 FAIL 消息。
+            status_text = _clean(status.text) if status is not None else ''
+            error = status_text[:1500] if (state == 'failed' and status_text) else ''
+            if not error:
+                for level, text in messages:
+                    if level == 'FAIL' and text:
+                        error = text[:1500]
+                        break
+            if teardown_error and state == 'passed':
+                state = 'failed'
+                error = teardown_error[:1500]
 
             # 用例自己 Capture Page Screenshot 的产物：msg 里有 href="xxx.png"，按文件名归属。
             shots = []
@@ -960,6 +977,11 @@ def _rf_collect(out_dir, artifacts, workspace=None):
                 # 站点网络不通、浏览器/驱动不匹配都算环境出错，不是脚本写错了。
                 'env_error': is_env_error(error),
             })
+        for child in suite.findall('suite'):
+            walk_suite(child, teardown_error)
+
+    for top in root.findall('suite'):
+        walk_suite(top)
 
     return rows, _rf_env(root)
 

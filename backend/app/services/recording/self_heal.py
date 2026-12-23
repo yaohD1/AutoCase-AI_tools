@@ -49,11 +49,6 @@ _TASK_ID_RE = re.compile(r'^ft-[0-9a-f]{8}$')
 _ASSERT_RE = re.compile(r'\b(Should\w*|Wait Until\w*)\b')
 # 明确掩盖失败/跳过用例的语句：高风险，但只提示不拦截。
 _BYPASS_RE = re.compile(r'(?:^|\s)(Skip If|Skip|Run Keyword And Ignore Error)(?:\s|$)')
-# 固定等待/放宽超时：可能是合理时序修复，也可能是偷懒绕过；同样只提示，交给 AI 解释和用户决定。
-_WAIT_RE = re.compile(
-    r'(?:^|\s)(Sleep|Set Selenium Timeout|Set Selenium Implicit Wait|Set Browser Implicit Wait)(?:\s|$)'
-    r'|timeout\s*=')
-
 _ACTIVE = set()
 _LOCK = threading.Lock()
 
@@ -68,8 +63,7 @@ REVIEW_SYSTEM = (
     '"risk_notes": [{"text": "对应的规则风险 text（原样抄）", '
     '"explanation": "为什么会这样改，结合本次失败说明，不超过 100 字", '
     '"safer": "更稳妥的替代写法或注意事项，不超过 80 字，没有就空串"}]}。\n'
-    'verdict=flag 只在改动明显和本次失败无关、方向可疑，或有绕过失败嫌疑时使用；'
-    '不要因为出现 Sleep、放宽 timeout 或等待语句本身就判 flag，很多是合理的时序修复，要结合失败场景判断是否确有必要。\n'
+    'verdict=flag 只在改动明显和本次失败无关、方向可疑，或有绕过失败嫌疑时使用。\n'
     'rule_risks 里的每一项都必须给出一条 risk_notes 解释原因；没有 rule_risks 时 risk_notes 给空数组。'
     '正常修定位/流程、和任务书一致就判 approve，issues 给空数组。不要复述 diff，不要输出 JSON 以外的内容。'
 )
@@ -89,7 +83,7 @@ REVISE_SYSTEM = (
     '规则：\n'
     '- edits 的行号、before 永远相对「基线文件原文」：每次尝试都会从基线重新开始，不是在上一次的结果上改；\n'
     '- 只能改 writable_files 里的文件；\n'
-    '- 不要删断言、不要加 Sleep/Skip、不要用 Run Keyword And Ignore Error 吞错、不要放宽超时来让用例通过；\n'
+    '- 不要删断言、不要加 Skip、不要用 Run Keyword And Ignore Error 吞错；\n'
     '- 依据 last_failure 的真实原因改：是定位失效就改定位，是等待/时序就改等待方式，是前置失败就改前置；\n'
     '- 没把握就 give_up，不要瞎编。'
 )
@@ -111,8 +105,7 @@ FOLLOWUP_SYSTEM = (
     '规则：\n'
     '- 只能改 writable_files 里的文件；\n'
     '- 这是新问题的新任务书，不要重复上一轮已经生效的安装/复制/修改；\n'
-    '- 不要删除断言、不要加 Skip 或用 Run Keyword And Ignore Error 吞错；如确实需要 Sleep 或放宽超时，'
-    '请确保是合理的时序修复，并在 advice 或 verify 里说明；\n'
+    '- 不要删除断言、不要加 Skip 或用 Run Keyword And Ignore Error 吞错；\n'
     '- 没把握就 give_up，不要瞎编。'
 )
 
@@ -321,30 +314,38 @@ def _unified_diff(old_text, new_text, rel):
 def _scan_diff(diffs):
     """风险扫描（只提示，不再阻断执行）。
 
-    删除断言/等待、Skip、Run Keyword And Ignore Error 记 danger；
-    Sleep / 放宽 timeout / 设置隐式等待记 warn——它们可能是合理的时序修复，
-    也可能是在绕过失败。具体原因交给 reviewer AI 解释，再由用户决定是否保留。
+    只扫删除断言/等待、Skip、Run Keyword And Ignore Error 这类可能掩盖失败的语句；
+    新增 Sleep、放宽 timeout / 隐式等待不算风险：不扫描、不提示，也不交给 AI 解释。
     """
     flags = []
     for item in diffs or []:
+        removed = []
+        added = []
         for raw in (item.get('unified') or '').split('\n'):
             if raw.startswith('+++') or raw.startswith('---') or raw.startswith('@@'):
                 continue
             if raw.startswith('-'):
-                text = raw[1:].strip()
-                if _ASSERT_RE.search(text):
-                    flags.append({'level': 'danger', 'kind': 'removed_assert',
-                                  'text': '删除了断言/等待：%s' % text[:80], 'code': raw[:200]})
+                removed.append(raw)
             elif raw.startswith('+'):
-                text = raw[1:].strip()
-                if not text:
-                    continue
-                if _BYPASS_RE.search(text):
-                    flags.append({'level': 'danger', 'kind': 'bypass',
-                                  'text': '新增了可能绕过失败的语句：%s' % text[:80], 'code': raw[:200]})
-                elif _WAIT_RE.search(text):
-                    flags.append({'level': 'warn', 'kind': 'wait',
-                                  'text': '新增了固定等待/放宽超时：%s' % text[:80], 'code': raw[:200]})
+                added.append(raw)
+        added_texts = [raw[1:].strip() for raw in added]
+        for raw in removed:
+            text = raw[1:].strip()
+            match = _ASSERT_RE.search(text)
+            if not match:
+                continue
+            # 同一行只是改了参数（例如放宽 timeout）不算删除断言：新增行里还留着同一个关键字
+            if any(match.group(0) in added_text for added_text in added_texts):
+                continue
+            flags.append({'level': 'danger', 'kind': 'removed_assert',
+                          'text': '删除了断言/等待：%s' % text[:80], 'code': raw[:200]})
+        for raw in added:
+            text = raw[1:].strip()
+            if not text:
+                continue
+            if _BYPASS_RE.search(text):
+                flags.append({'level': 'danger', 'kind': 'bypass',
+                              'text': '新增了可能绕过失败的语句：%s' % text[:80], 'code': raw[:200]})
     seen = set()
     out = []
     for item in flags:

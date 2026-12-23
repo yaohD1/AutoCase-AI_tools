@@ -147,7 +147,7 @@ class TaskBriefTest(SelfHealBase):
             'file': 'res/common.resource',
             'edits': [{'kind': 'replace', 'line': 3,
                        'before': '    Element Should Be Visible    ${x}',
-                       'after': '    Sleep    1s'}],
+                       'after': '    Skip    暂时跳过'}],
         }
         self._write_json(self.debug_dir / 'analysis.json', self.analysis)
         task = self._create()
@@ -155,8 +155,34 @@ class TaskBriefTest(SelfHealBase):
         texts = [r['text'] for r in risks]
         self.assertTrue(any('公共/资源文件' in t for t in texts), texts)
         self.assertTrue(any('删除了断言/等待' in t for t in texts), texts)
-        self.assertTrue(any('新增了固定等待/放宽超时' in t for t in texts), texts)
+        self.assertTrue(any('新增了可能绕过失败的语句' in t for t in texts), texts)
         self.assertTrue(all(r['level'] in ('warn', 'danger') for r in risks))
+
+    def test_sleep_and_timeout_are_not_flagged_or_steered(self):
+        """Sleep / 放宽 timeout 不做限制：不算风险、不进提示词、也不被劝退。"""
+        self.analysis['fixes'][0]['patch'] = {
+            'file': self.case_rel,
+            'edits': [
+                {'kind': 'insert', 'line': 3, 'after': '    Sleep    2s'},
+                {'kind': 'replace', 'line': 4,
+                 'before': "    Element Should Be Visible    //div[@id='x']",
+                 'after': "    Element Should Be Visible    //div[@id='x']    timeout=10s"},
+            ],
+        }
+        self._write_json(self.debug_dir / 'analysis.json', self.analysis)
+        task = self._create()
+        self.assertEqual(task['brief']['risks'], [])
+        add_wait = {'unified': '+    Sleep    2s\n'
+                               '+    Wait Until Keyword Succeeds    30s    1s    Click Element    ${x}\n'
+                               '+    Set Selenium Timeout    30s'}
+        self.assertEqual(self_heal._scan_diff([add_wait]), [])
+        # 同一行只是把 timeout 放宽（10s -> 30s）：不算删除断言/等待
+        relax = {'unified': '-    Wait Until Keyword Succeeds    10s    1s    Click Element    ${x}\n'
+                            '+    Wait Until Keyword Succeeds    30s    1s    Click Element    ${x}'}
+        self.assertEqual(self_heal._scan_diff([relax]), [])
+        for system in (self_heal.REVIEW_SYSTEM, self_heal.REVISE_SYSTEM, self_heal.FOLLOWUP_SYSTEM):
+            self.assertNotIn('Sleep', system)
+            self.assertNotIn('放宽', system)
 
     def test_patch_outside_writable_files_is_rejected(self):
         self.analysis['writable_files'] = ['cases/other.robot']
@@ -393,7 +419,7 @@ class HealLoopTest(SelfHealBase):
         self.assertIn('xpath=', self.case_file.read_text(encoding='utf-8'))
 
     def test_rule_risks_become_explained_warnings_not_block(self):
-        """Sleep/放宽超时等风险语句不拦截；结果里红字行 + AI 解释给用户看。"""
+        """规则命中的风险只提示不拦截；结果里红字行 + AI 解释给用户看；Sleep 不再算风险。"""
         self.analysis['fixes'][0]['patch'] = {
             'file': self.case_rel,
             'edits': [
@@ -411,7 +437,6 @@ class HealLoopTest(SelfHealBase):
             asks.append(system)
             return {'verdict': 'approve', 'issues': [], 'risk_notes': [
                 {'text': '删除了断言/等待', 'explanation': '原断言在旧页面不适用，改为等待新页面渲染'},
-                {'text': '新增了固定等待/放宽超时', 'explanation': '页面异步加载，固定等待 2s 让它稳定', 'safer': '改用 Wait Until Element Is Visible'},
             ]}
 
         result = self._run(task['id'], run_case=lambda *a, **k: _passed(), ask=ask)
@@ -419,11 +444,12 @@ class HealLoopTest(SelfHealBase):
         self.assertEqual(result['attempts'][0]['outcome'], 'passed')
         self.assertIn('Sleep    2s', self.case_file.read_text(encoding='utf-8'))
         risks = result['result']['risks']
-        self.assertEqual(len(risks), 2)
-        self.assertEqual([r['level'] for r in risks], ['danger', 'warn'])
-        self.assertIn('Sleep    2s', risks[1]['code'])
-        self.assertIn('页面异步加载', risks[1]['explanation'])
-        self.assertEqual(risks[1]['safer'], '改用 Wait Until Element Is Visible')
+        self.assertEqual(len(risks), 1)
+        self.assertEqual(risks[0]['level'], 'danger')
+        self.assertEqual(risks[0]['kind'], 'removed_assert')
+        self.assertIn('Element Should Be Visible', risks[0]['code'])
+        self.assertIn('原断言在旧页面不适用', risks[0]['explanation'])
+        self.assertFalse(any('Sleep' in (r.get('text') or '') for r in risks))
         self.assertEqual(asks, [self_heal.REVIEW_SYSTEM])
         self.assertEqual(result['result']['review']['risks'], risks)
 
@@ -447,7 +473,7 @@ class HealLoopTest(SelfHealBase):
         self.assertEqual(result['status'], 'passed')
         self.assertEqual(result['attempts'][0]['outcome'], 'passed')
         self.assertEqual(result['attempts'][0]['review']['verdict'], 'skipped')
-        self.assertEqual(len(result['result']['risks']), 2)
+        self.assertEqual(len(result['result']['risks']), 1)
         self.assertIn('AI 审查不可用', result['result']['risks'][0]['explanation'])
 
     def test_continue_creates_followup_draft_from_residual_failure(self):

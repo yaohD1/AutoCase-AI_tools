@@ -126,6 +126,73 @@ RF_XML = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+RF_SUITE_SETUP_FAIL_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<robot generator="Robot 3.1.2 (Python 3.9.13 on win32)">
+<suite id="s1" name="Stage" source="D:\\ws\\stage.robot">
+<kw name="Fail" library="BuiltIn" type="setup"><msg level="FAIL">login boom</msg>
+<status status="FAIL" starttime="20261223 11:01:30.633" endtime="20261223 11:01:30.633"></status></kw>
+<test id="s1-t1" name="Demo">
+<status status="FAIL" starttime="20261223 11:01:30.633" endtime="20261223 11:01:30.633" critical="yes">Parent suite setup failed:
+login boom</status>
+</test>
+<status status="FAIL" starttime="20261223 11:01:30.616" endtime="20261223 11:01:30.633">Suite setup failed:
+login boom</status>
+</suite>
+</robot>
+"""
+
+RF_SUITE_TEARDOWN_FAIL_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<robot generator="Robot 3.1.2 (Python 3.9.13 on win32)">
+<suite id="s1" name="Sd" source="D:\\ws\\sd.robot">
+<test id="s1-t1" name="Demo">
+<kw name="Log" library="BuiltIn"><msg level="INFO">hello</msg>
+<status status="PASS" starttime="20261223 11:01:45.574" endtime="20261223 11:01:45.574"></status></kw>
+<status status="PASS" starttime="20261223 11:01:45.574" endtime="20261223 11:01:45.574" critical="yes"></status>
+</test>
+<kw name="Close Browser" library="SeleniumLibrary" type="teardown"><msg level="FAIL">close boom</msg>
+<status status="FAIL" starttime="20261223 11:01:45.574" endtime="20261223 11:01:45.575">close boom</status></kw>
+<status status="FAIL" starttime="20261223 11:01:45.558" endtime="20261223 11:01:45.575">Suite teardown failed:
+close boom</status>
+</suite>
+</robot>
+"""
+
+RF_TEST_TEARDOWN_FAIL_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<robot generator="Robot 3.1.2 (Python 3.9.13 on win32)">
+<suite id="s1" name="Bt" source="D:\\ws\\bt.robot">
+<test id="s1-t1" name="Demo">
+<kw name="Fail" library="BuiltIn"><msg level="FAIL">body boom</msg>
+<status status="FAIL" starttime="20261223 11:01:50.036" endtime="20261223 11:01:50.036"></status></kw>
+<kw name="Fail" library="BuiltIn" type="teardown"><msg level="FAIL">teardown boom</msg>
+<status status="FAIL" starttime="20261223 11:01:50.036" endtime="20261223 11:01:50.036">teardown boom</status></kw>
+<status status="FAIL" starttime="20261223 11:01:50.035" endtime="20261223 11:01:50.036" critical="yes">body boom
+
+Also teardown failed:
+teardown boom</status>
+</test>
+<status status="FAIL" starttime="20261223 11:01:50.020" endtime="20261223 11:01:50.036"></status>
+</suite>
+</robot>
+"""
+
+RF_PARENT_TEARDOWN_FAIL_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<robot generator="Robot 3.1.2 (Python 3.9.13 on win32)">
+<suite id="s1" name="Root">
+<suite id="s1-s1" name="Sub" source="D:\\ws\\sub\\t.robot">
+<test id="s1-s1-t1" name="Sub Test">
+<kw name="Log" library="BuiltIn"><msg level="INFO">sub</msg>
+<status status="PASS" starttime="20261223 11:01:50.036" endtime="20261223 11:01:50.036"></status></kw>
+<status status="PASS" starttime="20261223 11:01:50.036" endtime="20261223 11:01:50.036" critical="yes"></status>
+</test>
+<status status="PASS" starttime="20261223 11:01:50.036" endtime="20261223 11:01:50.036"></status>
+</suite>
+<status status="FAIL" starttime="20261223 11:01:50.020" endtime="20261223 11:01:50.040">Suite teardown failed:
+root teardown boom</status>
+</suite>
+</robot>
+"""
+
+
 class RobotCollectTest(unittest.TestCase):
     def _collect(self):
         artifacts = Path(_TMP, 'art-rf')
@@ -176,6 +243,43 @@ class RobotCollectTest(unittest.TestCase):
 
     def test_missing_output_returns_empty(self):
         self.assertEqual(runner._rf_collect(Path(_TMP, 'nope'), Path(_TMP, 'art')), ([], {}))
+
+    def _collect_xml(self, xml, name):
+        artifacts = Path(_TMP, 'art-rf-stage', name)
+        out = artifacts / 'rf-0'
+        out.mkdir(parents=True, exist_ok=True)
+        (out / 'output.xml').write_text(xml, encoding='utf-8')
+        return runner._rf_collect(out, artifacts, 'D:\\ws')[0]
+
+    def test_suite_setup_failure_keeps_message(self):
+        """套件前置挂了：用例里没有 FAIL 消息，判词只在 <status> 正文里，不能报成没头没脑的失败。"""
+        rows = self._collect_xml(RF_SUITE_SETUP_FAIL_XML, 'setup')
+        self.assertEqual(rows[0]['status'], 'failed')
+        self.assertIn('Parent suite setup failed', rows[0]['error'])
+        self.assertIn('login boom', rows[0]['error'])
+
+    def test_suite_teardown_failure_fails_tests(self):
+        """套件后置挂了：RF 把用例自己标 PASS、只把套件标 FAIL，平台不能报成通过。"""
+        rows = self._collect_xml(RF_SUITE_TEARDOWN_FAIL_XML, 'teardown')
+        self.assertEqual(rows[0]['status'], 'failed')
+        self.assertIn('Suite teardown failed', rows[0]['error'])
+        self.assertIn('close boom', rows[0]['error'])
+
+    def test_test_teardown_failure_kept_with_body_error(self):
+        """用例自己失败后又「Also teardown failed」：两段都要留着，前端按这个标记折叠。"""
+        rows = self._collect_xml(RF_TEST_TEARDOWN_FAIL_XML, 'test-teardown')
+        self.assertEqual(rows[0]['status'], 'failed')
+        self.assertIn('body boom', rows[0]['error'])
+        self.assertIn('\nAlso teardown failed', rows[0]['error'])
+        self.assertIn('teardown boom', rows[0]['error'])
+
+    def test_parent_suite_teardown_failure_reaches_child_tests(self):
+        """父套件（如目录 __init__.robot）后置挂了：子套件里自己 PASS 的用例也要算失败。"""
+        rows = self._collect_xml(RF_PARENT_TEARDOWN_FAIL_XML, 'parent-teardown')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['title'], 'Sub Test')
+        self.assertEqual(rows[0]['status'], 'failed')
+        self.assertIn('root teardown boom', rows[0]['error'])
 
 
 class JsonBlobTest(unittest.TestCase):

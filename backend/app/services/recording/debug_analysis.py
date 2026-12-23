@@ -215,7 +215,7 @@ SYSTEM_PROMPT = (
     '        不要只改调用行；variable_defs 里 kind="python" 的（如 公共数据.py）同样可以改，\n'
     '        写回时 file 用 variable_defs 的 file、before 用该行原文、after 保留缩进与引号风格；\n'
     '      · 没有真实页面依据（没有页面查询工具，或没用工具验证过）时不要编造 XPath/CSS 写进 patch；\n'
-    '        材料不足（只能建议重新拾取/重新录制/加等待）就不给 patch。\n'
+    '        材料不足（只能建议重新拾取/重新录制）就不给 patch。\n'
     '    action 是环境/文件动作，和 patch 互斥（同一条 fix 只给其中一个），只在能确定时给出：\n'
     '      · {kind: "copy_file", from: "libs/MyTestLibrary2", to: "venv/Lib/site-packages/MyTestLibrary2"}：\n'
     '        把工作区内已有的库文件/目录复制到工作区内目标位置。from/to 都是工作区相对路径；\n'
