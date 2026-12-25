@@ -363,7 +363,9 @@ def start(app, run_id, model=None):
         'tag': '',
         'tag_kind': '',
         'probe': _probe_summary(_read_probe(folder)),
-        'line': state.get('frame', {}).get('lineno'),
+        # frame 可能是 null：顶层步骤本身就是库关键字（Run Keyword If ... Fail、
+        # Should Be Equal 这类断言）时 listener 给不出 frame，不能直接 .get。
+        'line': (state.get('frame') or {}).get('lineno'),
         # 第 2 段「错在哪一行」不交给模型：文件、行号、那行代码都是确定信息，
         # 让模型复述一遍只会多一个出错的机会。
         'location': _location(state),
@@ -976,6 +978,13 @@ def _packet(folder, state, images=None):
     source = _read_script(workspace, source_file)
     lines = source.splitlines() if source else []
     facts = debug_context.file_facts(lines) if lines else {}
+    # 顶层步骤本身是库关键字（Run Keyword If ... Fail、Should Be Equal 这类断言）时，
+    # listener 没有可挂正文的 frame，state.frame 是 null。照 _location 的兜底回到步骤表
+    # 里记的那一行，模型才能看到出错的那句断言；只有读的确实是用例文件才这么做，
+    # 不能拿用例文件的行号去切资源文件。
+    if not lineno and source_file == file:
+        step = _step_of(state)
+        lineno = _int(step.get('lineno')) if step else 0
     line_text = (lines[lineno - 1].strip()
                  if lines and lineno and 0 < lineno <= len(lines) else '')
 

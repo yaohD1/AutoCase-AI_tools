@@ -437,6 +437,16 @@ def pick_debug_run(run_id):
         return jsonify({'error': str(exc)}), 400
 
 
+@testrun_bp.route('/automation/testrun/debug/<run_id>/preview', methods=['POST'])
+def preview_debug_locator(run_id):
+    """悬停定位候选时，让调试现场在被测页面上用红框圈出命中的元素（只画框，不改页面）。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(runner.debug_preview(run_id, body.get('locator') or ''))
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), 400
+
+
 @testrun_bp.route('/automation/testrun/debug/<run_id>/breaks', methods=['POST'])
 def set_debug_breaks(run_id):
     """整体替换断点集合。前端每次增删都把完整列表发上来，不做增量——

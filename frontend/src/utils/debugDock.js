@@ -14,13 +14,22 @@ const MIN_W = 420
 const NAME = 'autocase-debug-dock'
 
 export function dockUrl(router, payload) {
-  return new URL(dockHref(router, payload), window.location.origin).href
+  // 调试栏窗口是后端用 --app 另起的 Edge，临时 profile 不共享主窗口的 localStorage。
+  // 主题和配色必须跟 URL 一起带过去（index.html 的内联脚本会优先读这两个参数并写回
+  // 本窗口），否则调试栏会掉回默认的浅色，和主窗口的深浅模式对不上。
+  const root = document.documentElement
+  const theme = root.dataset.theme === 'dark' ? 'dark' : 'light'
+  const palette = root.dataset.palette || ''
+  return new URL(dockHref(router, { ...payload, theme, palette }), window.location.origin).href
 }
 
-export function dockHref(router, { run, workspace, caseId }) {
+export function dockHref(router, { run, workspace, caseId, theme, palette }) {
+  const query = { run, workspace, case: caseId, dock: '1' }
+  if (theme === 'dark' || theme === 'light') query.theme = theme
+  if (palette === 'indigo' || palette === 'sage' || palette === 'glacier') query.palette = palette
   return router.resolve({
     name: 'RunDebug',
-    query: { run, workspace, case: caseId, dock: '1' },
+    query,
   }).href
 }
 

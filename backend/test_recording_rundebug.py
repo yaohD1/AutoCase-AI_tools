@@ -734,6 +734,30 @@ class ListenerStageTest(unittest.TestCase):
         self.assertEqual(final['stage'], 'suite_setup')
         self.assertIn('登录', final['error'])
 
+    def test_step_failure_keeps_full_error_text(self):
+        """报错原文要完整写进 state：只留 400 字会把「其他元素挡住了点击」那半句切掉。"""
+        self.listener.start_test('非管理员登录&登出', {})
+        self._control('run', 2)
+        self.listener.start_keyword('角色配置权限-所有', {'type': 'Keyword'})
+        message = ('ElementClickInterceptedException: Message: element click intercepted: '
+                   'Element <button class="' + 'x' * 380 + '">...</button> is not clickable at '
+                   'point (1143, 342). Other element would receive the click: '
+                   '<div class="v-overlay__content" tabindex="-1">...</div>')
+        self.assertGreater(len(message), 400)
+        self.listener.log_message({'level': 'FAIL', 'message': message})
+        worker = threading.Thread(
+            target=self.listener.end_keyword,
+            args=('角色配置权限-所有', {'type': 'Keyword', 'status': 'FAIL'}))
+        worker.start()
+        self.addCleanup(lambda: worker.is_alive() and self._control('run', 99, stop=True))
+        state = self._wait(lambda item: item.get('status') == 'failed')
+        self.assertEqual(state.get('error'), message)
+        self.assertIn('Other element would receive the click', state['error'])
+        self.assertEqual(state['steps'][0]['error'], message)
+        self._control('run', 99)
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+
     def test_setup_trace_keeps_swallowed_child_failures(self):
         """前置外层 PASS，也要留下被 Run Keyword And Ignore Error 吞掉的真实失败。"""
         self.listener.keywords = {
@@ -1435,6 +1459,41 @@ class DebugAnalysisTest(unittest.TestCase):
         self.assertEqual(loc['line'], 3)
         self.assertTrue(loc['in_case'])
         self.assertIsNone(loc['case_line'], '同一个文件不用再报一次调用处')
+
+    def test_packet_falls_back_to_case_step_when_frame_missing(self):
+        """断言类失败没有 frame（Run Keyword If ... Fail / Should Be Equal）：
+        listener 给不出 frame，state.frame 是 null，要回到步骤行，模型才看得到那句断言。"""
+        packet = debug_analysis._packet(self.debug_dir, self._state(frame=None))
+        self.assertEqual(packet['line']['no'], 3)
+        self.assertEqual(packet['line']['text'], '进入页面')
+        self.assertIn('>>>    3', packet['context'])
+        self.assertNotIn('keyword', packet)
+
+    def test_packet_does_not_fall_back_to_case_line_for_keyword_file(self):
+        """frame 指向资源文件但缺行号时，不能拿用例文件的行号去切资源文件。"""
+        (self.dir / 'pages').mkdir()
+        (self.dir / 'pages' / 'kw.resource').write_text(
+            '*** Keywords ***\n进入页面\n    Click Element    ${按钮}\n', encoding='utf-8')
+        state = self._state(frame={'path': ['进入页面'], 'lineno': None,
+                                   'kw': '进入页面', 'kw_start': 1, 'kw_end': 3,
+                                   'file': 'pages/kw.resource'})
+        packet = debug_analysis._packet(self.debug_dir, state)
+        self.assertNotIn('line', packet)
+
+    def test_start_survives_assertion_failure_without_frame(self):
+        """断言类失败 state.frame 是 null：点「AI 分析」不能因为取行号崩掉。"""
+        from unittest import mock
+
+        self.addCleanup(debug_analysis._ACTIVE.discard, 'r-assert')
+        self._state(frame=None)
+        fake = mock.Mock()
+        with mock.patch.object(debug_analysis, '_model', return_value='p/m'), \
+                mock.patch.object(debug_analysis.threading, 'Thread', return_value=fake):
+            data = debug_analysis.start(None, 'r-assert')
+        self.assertEqual(data['status'], 'running')
+        self.assertEqual(data['location']['line'], 3)
+        self.assertEqual(data['location']['text'], '进入页面')
+        fake.start.assert_called_once()
 
     def test_location_without_line_keeps_keyword_range(self):
         """只知道关键字定义范围时给范围，不编一个假行号。"""
@@ -2913,6 +2972,41 @@ class PickProtocolTest(unittest.TestCase):
         self.assertEqual(state['pick']['phase'], 'cancelled')
         self.assertFalse(state['pick']['on'])
 
+    # ---------- 悬停预览定位：control.json 的 preview 字段 ----------
+
+    def test_preview_writes_control_without_bumping_rev(self):
+        dbg = self._dbg()
+        before = self._control(dbg)['rev']
+        out = dbg.preview("xpath=//button[@id='ok']")
+        ctrl = self._control(dbg)
+        self.assertEqual(ctrl['preview'], {'seq': out['seq'], 'locator': "xpath=//button[@id='ok']"})
+        self.assertEqual(ctrl['rev'], before, '悬停预览不是放行命令，不能动 rev')
+        # 空串 = 收框：seq 还得往前走，listener 才会去把红框摘掉。
+        cleared = dbg.preview('')
+        ctrl = self._control(dbg)
+        self.assertEqual(ctrl['preview']['locator'], '')
+        self.assertGreater(cleared['seq'], out['seq'])
+        self.assertEqual(ctrl['rev'], before)
+
+    def test_preview_seq_increases_so_same_locator_can_replay(self):
+        dbg = self._dbg()
+        first = dbg.preview("css=#save")
+        second = dbg.preview("css=#save")
+        self.assertGreater(second['seq'], first['seq'],
+                           '同一条定位再悬停一次也要能被 listener 重新执行')
+
+    def test_continue_and_pick_start_drop_preview(self):
+        dbg = self._dbg()
+        dbg.preview("xpath=//button[@id='ok']")
+        dbg.control('step')
+        self.assertEqual(self._control(dbg)['preview']['locator'], '')
+        dbg.preview("xpath=//button[@id='ok']")
+        dbg.pick('start')
+        self.assertEqual(self._control(dbg)['preview']['locator'], '')
+        # 没在预览时 _drop_preview 不该白涨 seq。
+        seq = self._control(dbg)['preview']['seq']
+        dbg.control('pause')
+        self.assertEqual(self._control(dbg)['preview']['seq'], seq)
 
     def test_ai_query_round_trip_through_files(self):
         dbg = self._dbg()
@@ -3134,6 +3228,99 @@ class ListenerPickTest(unittest.TestCase):
         data = self._ai_result()
         self.assertFalse(data['ok'])
         self.assertIn('不支持', data['error'])
+
+
+class ListenerPreviewTest(unittest.TestCase):
+    """listener 侧悬停预览：按 seq 去重、按定位策略调 JS、空定位/放行收框。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-preview-listen-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        (self.dir / 'state.json').write_text(json.dumps({
+            'status': 'paused', 'index': 0, 'total': 1, 'steps': [],
+            'error': None}, ensure_ascii=False), encoding='utf-8')
+        os.environ['AUTOCASE_DEBUG_DIR'] = str(self.dir)
+        self.addCleanup(os.environ.pop, 'AUTOCASE_DEBUG_DIR', None)
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_preview', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.module = module
+        self.listener = module.RfDebugListener()
+
+    def _ctrl(self, **preview):
+        return {'mode': 'pause', 'rev': 1, 'stop': False, 'breaks': [],
+                'pick': {'id': 0, 'on': False, 'step': None}, 'preview': preview}
+
+    def _driver(self, script):
+        calls = []
+
+        def execute_script(source, *args):
+            calls.append((source, args))
+            return script(source, args)
+        driver = type('Driver', (), {})()
+        driver.execute_script = execute_script
+        driver.calls = calls
+        return driver
+
+    def test_preview_runs_script_once_per_seq(self):
+        driver = self._driver(lambda source, args: {'ok': True})
+        self.listener._driver = lambda: driver
+        ctrl = self._ctrl(seq=1, locator="xpath=//button[@id='ok']")
+        self.listener._preview_tick(ctrl)
+        self.assertEqual(len(driver.calls), 1)
+        self.assertEqual(driver.calls[0][1], ('xpath', "//button[@id='ok']"))
+        self.assertTrue(self.listener._preview_on)
+        # 同一个 seq 不再重复画（闸门每 60ms 就转一圈）。
+        self.listener._preview_tick(ctrl)
+        self.assertEqual(len(driver.calls), 1)
+        # seq 变了（换了一条候选）：再画一次。
+        self.listener._preview_tick(self._ctrl(seq=2, locator='css=#search-btn'))
+        self.assertEqual(len(driver.calls), 2)
+        self.assertEqual(driver.calls[1][1], ('css', '#search-btn'))
+
+    def test_preview_handles_inline_nth_xpath(self):
+        driver = self._driver(lambda source, args: {'ok': True})
+        self.listener._driver = lambda: driver
+        self.listener._preview_tick(self._ctrl(seq=1, locator='xpath=(//button)[3]'))
+        self.assertEqual(driver.calls[0][1], ('xpath', '(//button)[3]'))
+
+    def test_empty_locator_clears_the_box(self):
+        driver = self._driver(lambda source, args: {'ok': True})
+        self.listener._driver = lambda: driver
+        self.listener._preview_tick(self._ctrl(seq=1, locator="css=#save"))
+        self.listener._preview_tick(self._ctrl(seq=2, locator=''))
+        self.assertIn('removeChild', driver.calls[-1][0])
+        self.assertFalse(self.listener._preview_on)
+        # 已经收过了：再收到空定位不再白调一次。
+        n = len(driver.calls)
+        self.listener._preview_tick(self._ctrl(seq=3, locator=''))
+        self.assertEqual(len(driver.calls), n)
+
+    def test_preview_off_clears_once(self):
+        driver = self._driver(lambda source, args: {'ok': True})
+        self.listener._driver = lambda: driver
+        self.listener._preview_tick(self._ctrl(seq=1, locator='css=#save'))
+        n = len(driver.calls)
+        self.listener._preview_off()
+        self.assertEqual(len(driver.calls), n + 1)
+        self.assertIn('removeChild', driver.calls[-1][0])
+        self.assertFalse(self.listener._preview_on)
+        # 没有框的时候不再白调。
+        self.listener._preview_off()
+        self.assertEqual(len(driver.calls), n + 1)
+
+    def test_unsupported_strategy_is_ignored(self):
+        driver = self._driver(lambda source, args: {'ok': True})
+        self.listener._driver = lambda: driver
+        self.listener._preview_tick(self._ctrl(seq=1, locator='dom:x'))
+        self.assertEqual(driver.calls, [])
+        self.assertFalse(self.listener._preview_on)
+
+    def test_no_driver_is_silent(self):
+        self.listener._driver = lambda: None
+        self.listener._preview_tick(self._ctrl(seq=1, locator='css=#save'))
+        self.assertFalse(self.listener._preview_on)
 
 
 class PatchNormalizeTest(unittest.TestCase):

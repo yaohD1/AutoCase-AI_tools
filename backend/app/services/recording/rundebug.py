@@ -588,6 +588,10 @@ class DebugRun:
         self.pick_id = 0
         self.pick_on = False
         self.pick_step = None
+        # 悬停预览：seq 递增（listener 按 seq 去重）+ 当前要框的定位（'' = 收框）。
+        # 和拾取分开：拾取是蓝框跟鼠标走，预览只是「这条定位会框住谁」的红框。
+        self.preview_seq = 0
+        self.preview_req = {'seq': 0, 'locator': ''}
         # AI 只读页面查询：和 listener 走文件协议（请求/结果各一个 JSON），同一时刻只发一条。
         self._ai_lock = threading.Lock()
         self._ai_seq = 0
@@ -630,7 +634,8 @@ class DebugRun:
         })
         _atomic_write(self.dir / 'control.json', {'mode': self.mode, 'rev': self.rev,
                                                   'stop': False, 'breaks': [],
-                                                  'pick': {'id': 0, 'on': False, 'step': None}})
+                                                  'pick': {'id': 0, 'on': False, 'step': None},
+                                                  'preview': {'seq': 0, 'locator': ''}})
         return self
 
     def _write_control(self, stop=False):
@@ -646,6 +651,7 @@ class DebugRun:
             # 断点按步骤号升序，读出来的人和日志都好对。
             'breaks': sorted(self.breaks),
             'pick': {'id': self.pick_id, 'on': self.pick_on, 'step': self.pick_step},
+            'preview': self.preview_req or {'seq': 0, 'locator': ''},
         })
 
     def listener_path(self):
@@ -774,8 +780,31 @@ class DebugRun:
             self.pick_on = False
         else:
             raise DebugError('不认识的拾取命令：%s' % action)
+        # 开始新一轮拾取时把悬停预览收掉：页面上马上要挂蓝色拾取层，别叠个红框。
+        self._drop_preview()
         self._write_control()
         return self.state()
+
+    # ---------- 悬停预览定位 ----------
+
+    def preview(self, locator=''):
+        """悬停预览：把「要框哪条定位」写进控制文件，listener 在被测页面里画红框。
+
+        空字符串 = 收框。和拾取一样**不动 rev**：预览不是放行命令，不该让暂停
+        中的执行跑起来。前端悬停有防抖，一次悬停最多一次小文件写入。
+        """
+        self.preview_seq += 1
+        text = str(locator or '').strip()
+        self.preview_req = {'seq': self.preview_seq, 'locator': text}
+        self._write_control()
+        return {'seq': self.preview_seq, 'locator': text}
+
+    def _drop_preview(self):
+        """收掉悬停预览（放行 / 重新拾取时）：seq 加一，listener 下一轮把红框摘掉。"""
+        if not self.preview_req or not self.preview_req.get('locator'):
+            return
+        self.preview_seq += 1
+        self.preview_req = {'seq': self.preview_seq, 'locator': ''}
 
     # ---------- AI 只读页面查询 ----------
 
@@ -849,6 +878,8 @@ class DebugRun:
         self.rev += 1
         # 放行 / 单步时自动退出拾取：脚本一跑起来，页面上的拾取层就失效了。
         self.pick_on = False
+        # 悬停预览的红框也一起收掉：继续执行后页面会变，框停在原处就是误导。
+        self._drop_preview()
         self._write_control()
         return self.state()
 

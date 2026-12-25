@@ -1229,6 +1229,14 @@ def debug_pick(run_id, action):
     return dbg.pick(action)
 
 
+def debug_preview(run_id, locator=''):
+    """悬停预览：把定位写进控制文件，listener 在被测页面里画红框（空 = 收框）。"""
+    dbg = rundebug.current(run_id)
+    if dbg is None:
+        raise RunnerError('这次调试执行已经结束了')
+    return dbg.preview(locator)
+
+
 def start(app, workspace, selection, framework=None, debug=None, driver_version=None):
     """建立运行记录并起线程。selection 是用例 id 列表。
 

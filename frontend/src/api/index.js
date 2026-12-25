@@ -311,6 +311,12 @@ batchDeleteTestcases(ids) {
   debugPick(id, action = 'start') {
     return api.post(`/automation/testrun/debug/${id}/pick`, { action }, { timeout: 15000 })
   },
+  // 悬停定位候选时让调试现场在被测页面上用红框圈出命中的元素（locator 为空 = 收框）。
+  // 纯辅助：失败静默，不打扰用户，也不该在控制台留红字。
+  previewDebugLocator(id, locator = '') {
+    return api.post(`/automation/testrun/debug/${id}/preview`, { locator },
+      { timeout: 8000, silent: true })
+  },
   // 让 AI 分析「这一行为什么挂」。异步：立刻回 202，结果跟着 getDebugRun 的轮询带回来
   analyzeDebugRun(id) {
     return api.post(`/automation/testrun/debug/${id}/analyze`, {}, { timeout: 20000 })

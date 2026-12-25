@@ -64,6 +64,9 @@ STAGE_TRACE_MAX_BLOCKS = 4
 STAGE_TRACE_MAX_ISSUES = 20
 STAGE_TRACE_PATH_ITEMS = 12
 STAGE_TRACE_MESSAGE_CHARS = 300
+# 步骤失败的报错原文上限：实测 Selenium 最长 574 字，
+# 放 4000 既能完整显示又不怕极端消息把状态文件撑爆。
+ERROR_TEXT_MAX = 4000
 # 这些 BuiltIn 关键字会把子调用的失败吞掉、让外层继续跑；摘要里标出来，AI 才知道不是没发生。
 STAGE_SWALLOWERS = ('run keyword and ignore error', 'run keyword and return status')
 # 60ms 足够跟上人手点击，又不至于把 CPU 烧起来（一次调试通常几十步）。
@@ -455,6 +458,138 @@ PICK_CLEAR_MARK_JS = (
     ".forEach(function (el) { el.removeAttribute('data-autocase-target'); }); return true;"
 )
 
+# 悬停预览：调试栏里鼠标停在一条定位候选上时，在被测页面上用红框圈出这条定位
+# 第一个命中的元素（「这条定位到底会点到谁」）。和拾取层分开：拾取是蓝框跟着鼠标
+# 走，这里只按定位画框，不改页面、不滚动、不拦事件。元素不在视口内或当前不可见
+# 时在页面顶部贴一条红色提示，而不是把框画到看不见的地方。
+PREVIEW_JS = r"""
+var strategy = arguments[0];
+var value = arguments[1];
+var HOST_ID = '__autocase_preview';
+var STYLE = ':host { all: initial; }' +
+  '.pv-box { position: fixed; box-sizing: border-box; display: none; border: 2px solid #ff3b30;' +
+  ' border-radius: 3px; background: rgba(255, 59, 48, .12);' +
+  ' box-shadow: 0 0 0 1px rgba(255, 255, 255, .55), 0 0 14px rgba(255, 59, 48, .45);' +
+  ' pointer-events: none; }' +
+  '.pv-tag { position: fixed; left: 50%; top: 12px; transform: translateX(-50%); display: none;' +
+  ' box-sizing: border-box; max-width: 90vw; padding: 5px 12px; border-radius: 999px;' +
+  ' background: #ff3b30; color: #fff; font: 500 12px/1.4 -apple-system, BlinkMacSystemFont,' +
+  ' "Segoe UI", "Microsoft YaHei", sans-serif; white-space: nowrap; overflow: hidden;' +
+  ' text-overflow: ellipsis; box-shadow: 0 6px 18px rgba(0, 0, 0, .28); pointer-events: none; }';
+function pvClear() {
+  var old = document.getElementById(HOST_ID);
+  if (old && old.parentNode) { old.parentNode.removeChild(old); }
+}
+var nodes = [];
+try {
+  if (strategy === 'xpath') {
+    var snap = document.evaluate(value, document, null,
+      XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    for (var i = 0; i < snap.snapshotLength; i++) {
+      nodes.push(snap.snapshotItem(i));
+    }
+  } else if (strategy === 'css') {
+    nodes = Array.prototype.slice.call(document.querySelectorAll(value));
+  } else if (strategy === 'id') {
+    var byId = document.getElementById(value);
+    if (byId) nodes.push(byId);
+  } else if (strategy === 'name') {
+    nodes = Array.prototype.slice.call(document.getElementsByName(value));
+  } else if (strategy === 'class') {
+    nodes = Array.prototype.slice.call(document.getElementsByClassName(value));
+  } else if (strategy === 'tag') {
+    nodes = Array.prototype.slice.call(document.getElementsByTagName(value));
+  } else if (strategy === 'link' || strategy === 'partial link') {
+    var links = document.getElementsByTagName('a');
+    var needle = String(value || '').replace(/^\s+|\s+$/g, '');
+    for (var k = 0; k < links.length; k++) {
+      var anchor = (links[k].innerText || links[k].textContent || '').replace(/^\s+|\s+$/g, '');
+      if (strategy === 'link' ? anchor === needle : anchor.indexOf(needle) !== -1) {
+        nodes.push(links[k]);
+      }
+    }
+  } else {
+    pvClear();
+    return {ok: false, error: 'unsupported strategy: ' + strategy};
+  }
+} catch (e) {
+  pvClear();
+  return {ok: false, error: String(e)};
+}
+if (!nodes.length) {
+  pvClear();
+  return {ok: false, count: 0};
+}
+var el = nodes[0];
+var rect = el.getBoundingClientRect();
+var w = Math.round(rect.width);
+var h = Math.round(rect.height);
+var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+var host = document.getElementById(HOST_ID);
+if (!host) {
+  host = document.createElement('div');
+  host.id = HOST_ID;
+  host.setAttribute('data-autocase-preview', '1');
+  host.style.cssText =
+    'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
+  document.documentElement.appendChild(host);
+}
+var root = host.shadowRoot || host;
+var box = root.querySelector ? root.querySelector('.pv-box') : null;
+if (!box) {
+  if (host.attachShadow && !host.shadowRoot) {
+    try { root = host.attachShadow({mode: 'open'}); } catch (e2) { root = host; }
+  }
+  var styled = false;
+  if ('adoptedStyleSheets' in root && typeof CSSStyleSheet === 'function') {
+    try {
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync(STYLE);
+      root.adoptedStyleSheets = [sheet];
+      styled = true;
+    } catch (e3) { styled = false; }
+  }
+  var wrap = document.createElement('div');
+  wrap.innerHTML = (styled ? '' : '<style>' + STYLE + '</style>') +
+    '<div class="pv-box"></div><div class="pv-tag"></div>';
+  root.appendChild(wrap);
+  box = root.querySelector('.pv-box');
+}
+var tag = root.querySelector('.pv-tag');
+if (!w || !h) {
+  box.style.display = 'none';
+  tag.textContent = '定位命中的元素当前不可见';
+  tag.style.display = 'block';
+  return {ok: true, count: nodes.length, visible: false};
+}
+var off = '';
+if (rect.bottom <= 0) off = '上方';
+else if (rect.top >= vh) off = '下方';
+else if (rect.right <= 0) off = '左侧';
+else if (rect.left >= vw) off = '右侧';
+if (off) {
+  box.style.display = 'none';
+  tag.textContent = '命中的元素不在当前视口内（在' + off + '）';
+  tag.style.display = 'block';
+  return {ok: true, count: nodes.length, offscreen: off};
+}
+box.style.display = 'block';
+box.style.left = Math.round(rect.left) + 'px';
+box.style.top = Math.round(rect.top) + 'px';
+box.style.width = w + 'px';
+box.style.height = h + 'px';
+tag.style.display = 'none';
+return {ok: true, count: nodes.length,
+        rect: {x: Math.round(rect.left), y: Math.round(rect.top), w: w, h: h}};
+"""
+
+PREVIEW_CLEAR_JS = r"""
+var host = document.getElementById('__autocase_preview');
+if (host && host.parentNode) { host.parentNode.removeChild(host); }
+return true;
+"""
+
 
 # 页面提示观察器：注入一次后持续监听新增的 toast/snackbar/alert 节点，
 # 把出现的文字记在 window 与 localStorage（跨页面跳转仍保留，同源）。
@@ -804,6 +939,8 @@ class RfDebugListener:
         self._pick_done = set()      # 已写回 pick.json 的拾取 id
         self._pick_specs_id = 0      # 已计数的拾取 id
         self._pick_js = None         # recorder.js 正文缓存（按需读一次）
+        self._preview_seq = 0        # 已处理的悬停预览 seq（同一个 seq 只画一次）
+        self._preview_on = False     # 页面上当前有没有悬停预览的红框
         self._ai_query_done = set()  # 已处理的 AI 页面查询 id（同一个 id 只查一次）
         # 关键字时间线：每次进入关键字记 {ts, step, name}，用来把 toast 出现时间
         # 对齐到当时正在执行的顶层步骤/关键字（toast 可能很快就消失，失败时已看不到）。
@@ -1140,6 +1277,53 @@ class RfDebugListener:
             if isinstance(specs_data, dict) and specs_data.get('id') == pick_id:
                 self._pick_count_tick(driver, pick_id, specs_data)
         return True
+
+    # ---------- 悬停预览定位（闸门里由调试栏触发） ----------
+
+    def _preview_tick(self, ctrl=None):
+        """按调试栏 hover 的定位在页面里画红框；空定位 = 收框。同一个 seq 只做一次。"""
+        ctrl = ctrl if isinstance(ctrl, dict) else self._read_control()
+        spec = ctrl.get('preview') or {}
+        try:
+            seq = int(spec.get('seq') or 0)
+        except (TypeError, ValueError):
+            return
+        if not seq or seq == self._preview_seq:
+            return
+        self._preview_seq = seq
+        locator = str(spec.get('locator') or '').strip()
+        driver = self._driver()
+        if driver is None:
+            return
+        if not locator:
+            if self._preview_on:
+                self._preview_on = False
+                try:
+                    driver.execute_script(PREVIEW_CLEAR_JS)
+                except Exception:  # noqa: BLE001 - 预览是辅助能力，出错不能让闸门崩
+                    pass
+            return
+        strategy, value = _parse_locator(locator)
+        if not strategy:
+            return
+        try:
+            driver.execute_script(PREVIEW_JS, strategy, value)
+            self._preview_on = True
+        except Exception:  # noqa: BLE001 - 页面跳转/关闭时画不上就算了
+            pass
+
+    def _preview_off(self):
+        """收掉页面上的预览红框（放行 / 单步 / 停止时调用）。"""
+        if not self._preview_on:
+            return
+        self._preview_on = False
+        driver = self._driver()
+        if driver is None:
+            return
+        try:
+            driver.execute_script(PREVIEW_CLEAR_JS)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---------- AI 只读页面查询（失败闸门里由父进程触发） ----------
 
@@ -1595,6 +1779,11 @@ class RfDebugListener:
                         self._pick_off()
                     except Exception:  # noqa: BLE001
                         pass
+                    # 悬停预览的红框也一起收掉：继续执行后页面会变，框停在原处就是误导。
+                    try:
+                        self._preview_off()
+                    except Exception:  # noqa: BLE001
+                        pass
                     # 记下「刚刚消费了什么、焦点落在哪」：排查「点了进入却没进去」时，
                     # 状态文件里能看到这一笔，不用去猜是命令没到还是匹配失败。
                     self._save(focus=self.focus)
@@ -1622,6 +1811,11 @@ class RfDebugListener:
             try:
                 self._pick_tick(ctrl)
             except Exception:  # noqa: BLE001 - 拾取是辅助能力，出错不能让闸门崩
+                pass
+            # 停住期间处理「悬停预览定位」：在页面上用红框圈出候选定位命中的元素。
+            try:
+                self._preview_tick(ctrl)
+            except Exception:  # noqa: BLE001 - 预览是辅助能力，出错不能让闸门崩
                 pass
             # 停住期间处理 AI 的只读页面查询：只查 DOM，不点不输入。
             try:
@@ -2093,7 +2287,10 @@ class RfDebugListener:
 
     def log_message(self, message):
         if message.get('level') == 'FAIL':
-            self.last_error = str(message.get('message') or '')[:400]
+            # 报错原文要完整给到界面：只留 400 字会把
+            # 「is not clickable at point … Other element would receive the click…」这半句——恰恰是定位原因的半句——切掉。
+            # 只留一个很大的上限防极端消息把 state.json 撑爆（实测最长 574 字）。
+            self.last_error = str(message.get('message') or '')[:ERROR_TEXT_MAX]
 
     def close(self):
         if self.stopped:

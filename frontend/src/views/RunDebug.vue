@@ -125,38 +125,47 @@
       </div>
     </div>
 
-    <!-- 失败摘要条：代码区保持主画布，完整报错和 AI 分析在当前窗口浮层里查看。 -->
+    <!-- 失败摘要条：第一行标题 + 操作，第二行把报错原文完整摊开（不省略——真正的原因
+         往往在后半句，比如「Other element would receive the click…」）。点标题或报错
+         都能打开失败详情 / AI 分析浮层。 -->
     <section v-if="state.status === 'failed'" class="rd-fail-strip">
-      <button type="button" class="rd-fail-strip-main"
-              :title="failTitle + ' · ' + diagSummary"
-              :aria-label="'查看失败详情：' + failTitle + '，' + diagSummary"
-              @click="showAnalysisOverlay">
-        <span class="rd-diag-dot"></span>
-        <span class="rd-fail-strip-title">{{ failTitle }}</span>
-        <span v-if="diagTagText" class="rd-ai-tag rd-fail-strip-tag" :class="diagnosisTagClass">{{ diagTagText }}</span>
-        <span class="rd-fail-strip-text">{{ diagSummary }}</span>
-      </button>
-      <div class="rd-fail-strip-acts">
-        <button v-if="canContinueFailed" type="button" class="rd-mini is-continue"
-                title="继续执行脚本" @click="togglePlay">继续执行脚本</button>
-        <button type="button" class="rd-mini" :class="{ 'is-warn': pickOn }"
-                :disabled="!canPick" :title="pickHint" @click="togglePick">
-          {{ pickOn ? '结束拾取' : '拾取' }}
+      <div class="rd-fail-strip-top">
+        <button type="button" class="rd-fail-strip-main"
+                :title="failTitle + ' · 点击查看失败详情和 AI 分析'"
+                :aria-label="'查看失败详情：' + failTitle"
+                @click="showAnalysisOverlay">
+          <span class="rd-diag-dot"></span>
+          <span class="rd-fail-strip-title">{{ failTitle }}</span>
+          <span v-if="diagTagText" class="rd-ai-tag rd-fail-strip-tag" :class="diagnosisTagClass">{{ diagTagText }}</span>
+          <span v-if="analysisLive" class="rd-fail-strip-live">{{ analysisLiveProgress }}</span>
         </button>
-        <button type="button" class="rd-mini primary" :title="analysisHint" @click="openOrRunAnalysis">
-          <span v-if="!(analyzing || analysisRunning)" class="rd-ai-spark">✦</span>
-          {{ analysisActionText }}
-        </button>
+        <div class="rd-fail-strip-acts">
+          <button v-if="canContinueFailed" type="button" class="rd-mini is-continue"
+                  title="继续执行脚本" @click="togglePlay">继续执行脚本</button>
+          <button type="button" class="rd-mini" :class="{ 'is-warn': pickOn }"
+                  :disabled="!canPick" :title="pickHint" @click="togglePick">
+            {{ pickOn ? '结束拾取' : '拾取' }}
+          </button>
+          <button type="button" class="rd-mini primary" :title="analysisHint" @click="openOrRunAnalysis">
+            <span v-if="!(analyzing || analysisRunning)" class="rd-ai-spark">✦</span>
+            {{ analysisActionText }}
+          </button>
+        </div>
       </div>
+      <div class="rd-fail-strip-err" role="button" tabindex="0"
+           title="点击查看失败详情和 AI 分析"
+           @click="onFailErrorClick" @keydown.enter.prevent="showAnalysisOverlay">{{ rawErrorText }}</div>
     </section>
 
-    <!-- AI 诊断浮层：只在当前调试窗口内打开，不再挤占代码主区。 -->
+    <!-- AI 诊断浮层：非模态浮窗——不铺遮罩、不拦外部点击，开着它也能直接点「编辑」、
+         滚代码；按住标题栏可拖动。只有 × / Esc / 关闭按钮才会关掉它。 -->
     <Teleport to="body">
       <Transition name="rd-ai-modal">
-        <div v-if="analysisOpen" class="rd-ai-mask" @mousedown.self="closeAnalysisOverlay">
-        <section ref="aiDialogEl" class="rd-ai-dialog" :class="{ 'is-live': analysisLive }" tabindex="-1" role="dialog" aria-modal="true"
+        <div v-if="analysisOpen" class="rd-ai-layer">
+        <div class="rd-ai-pos" :style="aiPosStyle">
+        <section ref="aiDialogEl" class="rd-ai-dialog" :class="{ 'is-live': analysisLive, 'is-dragging': aiDragging }" tabindex="-1" role="dialog" aria-modal="false"
                  aria-labelledby="rd-ai-dialog-title" @keydown="onAiDialogKeydown">
-          <header class="rd-diag-head rd-ai-dialog-head">
+          <header class="rd-diag-head rd-ai-dialog-head" title="按住拖动浮窗" @mousedown="startAiDrag">
             <div class="rd-diag-top">
               <span class="rd-diag-dot"></span>
               <span id="rd-ai-dialog-title" class="rd-diag-title">{{ failTitle }}{{ state.browser === 'open' && !healVerifyStarted ? ' · 浏览器窗口还开着' : '' }}</span>
@@ -216,10 +225,17 @@
             </div>
             <div class="rd-ai-process-track" aria-hidden="true"><span></span></div>
             <ol class="rd-ai-process-steps" aria-label="分析进度">
-              <li class="is-done"><span class="rd-ai-step-mark" aria-hidden="true">✓</span>读取现场</li>
-              <li class="is-active"><span class="rd-ai-step-mark" aria-hidden="true"></span>模型分析</li>
-              <li :class="{ 'is-active': analysisPageLookupActive, 'is-done': analysisPageLookupDone }">
+              <!-- 一次只亮一个圆点，按顺序走：读取现场（至少演满 2 秒）→ 按需核对页面 →
+                   模型分析 → 生成结论。后一步要等前一步打勾之后才变蓝，不能一上来就
+                   把「模型分析」点亮——用户看到的是流程，不是真实耗时的精确投影。 -->
+              <li :class="analysisReadDone ? 'is-done' : 'is-active'">
+                <span class="rd-ai-step-mark" aria-hidden="true">{{ analysisReadDone ? '✓' : '' }}</span>读取现场
+              </li>
+              <li :class="{ 'is-active': analysisReadDone && !analysisPageLookupDone, 'is-done': analysisPageLookupDone }">
                 <span class="rd-ai-step-mark" aria-hidden="true">{{ analysisPageLookupDone ? '✓' : '' }}</span>按需核对页面
+              </li>
+              <li :class="{ 'is-active': analysisReadDone && analysisPageLookupDone }">
+                <span class="rd-ai-step-mark" aria-hidden="true"></span>模型分析
               </li>
               <li><span class="rd-ai-step-mark" aria-hidden="true"></span>生成结论</li>
             </ol>
@@ -410,6 +426,7 @@
             <button type="button" class="rd-mini primary" @click="closeAnalysisOverlay">{{ analysisLive ? '收起' : '关闭' }}</button>
           </footer>
         </section>
+        </div>
         </div>
       </Transition>
     </Teleport>
@@ -814,18 +831,23 @@
           <!-- 行号单独一列，跟着 textarea 一起滚。改代码时最需要的就是「我现在在第几行」，
                而这正是报错里给的那个数字。 -->
           <div ref="editLnEl" class="rd-edit-ln">
-            <span v-for="n in editLineCount" :key="n"
-                  :class="['rd-ln', { 'is-bad': saveFail && saveFail.line === n }]">{{ n }}</span>
+            <span v-for="line in editViewLines" :key="line.no"
+                  :class="['rd-ln', line.cls, { 'is-bad': saveFail && saveFail.line === line.no }]">{{ line.no }}</span>
             <!-- 文本域底部有 40px 内距（留出最后一行贴着底边也能点），行号列补同样的高度，
                  否则滚到文件末尾时行号会提前停住，和代码错开。 -->
             <span class="rd-edit-ln-pad"></span>
           </div>
-          <textarea ref="editEl" v-model="draft" class="rd-edit-box" spellcheck="false"
-                    @scroll="syncEditScroll"
-                    @keydown.tab.prevent="insertIndent"
-                    @keydown.ctrl.s.prevent="saveAndRun"
-                    @keydown.meta.s.prevent="saveAndRun"
-                    @keydown.esc.prevent="cancelEdit"></textarea>
+          <!-- 语法高亮层：和 textarea 逐像素重叠（同字体 / 行高 / 内距），文字在 textarea 里透明、
+               光标和选区仍然可见；输入时实时重算，滚动由 syncEditScroll 同步。 -->
+          <div class="rd-edit-main">
+            <pre ref="editHlEl" class="rd-edit-hl rd-syntax" aria-hidden="true"><div v-for="line in editViewLines" :key="line.no" :class="['rd-edit-hl-line', line.cls]" v-html="line.html || ' '"></div></pre>
+            <textarea ref="editEl" v-model="draft" class="rd-edit-box" spellcheck="false"
+                      @scroll="syncEditScroll"
+                      @keydown.tab.prevent="insertIndent"
+                      @keydown.ctrl.s.prevent="saveAndRun"
+                      @keydown.meta.s.prevent="saveAndRun"
+                      @keydown.esc.prevent="cancelEdit"></textarea>
+          </div>
         </div>
         <div v-else ref="codeEl" class="rd-code-body rd-syntax" @scroll.passive="onUserScroll">
           <div v-for="line in codeViewLines" :key="line.no"
@@ -849,7 +871,7 @@
              跳过去再跳回来会让人丢掉「现在在流程的哪一步」。
              人工写的用例正文常在 Resource 里，所以这里要按 frame.file 单独加载：
              拿用例文件去切资源文件的行号，会切出一段完全无关的代码。 -->
-        <section v-if="kwOpen && !editing" class="rd-kw" :style="kwStyle">
+        <section v-if="kwOpen" class="rd-kw" :style="kwStyle">
           <div class="rd-kw-head">
             <div class="rd-kw-tabs">
               <button type="button" :class="['rd-kw-badge', 'rd-kw-tab', { 'is-on': bottomTab === 'kw' }]"
@@ -893,7 +915,7 @@
           </div>
           <div v-if="bottomTab === 'pick'" class="rd-kw-body rd-pick" @scroll.passive="onUserScroll">
             <div v-if="!pickView" class="rd-kw-tip">
-              停在某一步（或失败）后点「拾取元素」，再到浏览器里点一下目标元素，这里会列出 Robot/Selenium 可用的定位候选。
+              停在某一步（或失败）后点「拾取元素」，再到浏览器里点一下目标元素，这里会列出 Robot/Selenium 可用的定位候选，点「插入」可直接写进当前步骤。
             </div>
             <div v-else-if="pickView.phase === 'waiting'" class="rd-pick-wait">
               <div class="rd-pick-wait-title"><span class="rd-pick-dot"></span>正在等你在浏览器里点选目标元素</div>
@@ -910,11 +932,27 @@
                 <span v-if="pickView.element && pickView.element.visible === false" class="rd-pick-tag warn">元素不可见</span>
                 <span v-else-if="pickView.element && pickView.element.visible" class="rd-pick-tag ok">可见</span>
                 <span v-if="pickView.phase === 'snap'" class="rd-pick-state">正在页面里核对候选…</span>
+                <span v-else-if="pickView.phase === 'done' && pickView.candidates && pickView.candidates.length"
+                      class="rd-pick-state">悬停候选可在页面上看红框</span>
               </div>
-              <div v-if="pickView.phase === 'done' && pickView.candidates && pickView.candidates.length" ref="pickEl" class="rd-pick-list">
+              <div v-if="pickView.phase === 'done' && pickView.candidates && pickView.candidates.length" class="rd-pick-toolbar">
+                <label class="rd-pick-tpl" title="光标在步骤行会替换定位参数；在空行会按这个模板插入整行">
+                  <span class="rd-pick-tpl-label">插入为</span>
+                  <select v-model="insertTemplateId" class="rd-pick-tpl-select"
+                          aria-label="插入定位时使用的关键字模板">
+                    <option v-for="tpl in LOCATOR_TEMPLATES" :key="tpl.id" :value="tpl.id">
+                      {{ tpl.label }} · {{ tpl.keyword || '仅定位' }}
+                    </option>
+                  </select>
+                </label>
+                <span class="rd-pick-toolbar-tip">步骤行替换定位 · 空行插入整行</span>
+              </div>
+              <div v-if="pickView.phase === 'done' && pickView.candidates && pickView.candidates.length" ref="pickEl" class="rd-pick-list"
+                   @mouseleave="leavePreview">
                 <div v-for="(item, i) in pickView.candidates" :key="i"
                      :data-key="pickKey(item, i)"
-                     :class="['rd-pick-row', { 'is-best': item.recommended }]">
+                     :class="['rd-pick-row', { 'is-best': item.recommended }]"
+                     @mouseenter="hoverPick(item, i)">
                   <template v-if="item.count > 1 && item.indexable">
                     <button type="button"
                             :class="['rd-pick-badge', 'rd-pick-seq-btn', pickBadge(item).tone, { 'is-open': openSeqKey === pickKey(item, i) }]"
@@ -927,20 +965,32 @@
                   </template>
                   <span v-else :class="['rd-pick-badge', pickBadge(item).tone]" :title="pickBadge(item).tip">{{ pickBadge(item).text }}</span>
                   <code class="rd-pick-loc" :class="{ 'is-off': item.count > 1 && !item.indexable }" :title="pickNote(item, i)">{{ pickText(item, i) }}</code>
-                  <button v-if="item.count > 1 && !item.indexable" type="button" class="rd-mini"
-                          disabled title="css 选择器带不了序号：换一条 xpath 候选再复制">复制</button>
-                  <button v-else type="button" class="rd-mini" :title="`复制：${pickText(item, i)}`"
-                          :disabled="item.count == null || item.count <= 0 || pickIndex(item, i) == null && item.count > 1"
-                          @click="copyLocator(pickText(item, i))">复制</button>
+                  <template v-if="item.count > 1 && !item.indexable">
+                    <button type="button" class="rd-mini"
+                            disabled title="css 选择器带不了序号：换一条 xpath 候选再复制">复制</button>
+                    <button type="button" class="rd-mini rd-pick-insert"
+                            disabled title="css 选择器带不了序号：换一条 xpath 候选再插入">插入</button>
+                  </template>
+                  <template v-else>
+                    <button type="button" class="rd-mini" :title="`复制：${pickText(item, i)}`"
+                            :disabled="!pickUsable(item, i)"
+                            @click="copyLocator(pickText(item, i))">复制</button>
+                    <button type="button" class="rd-mini rd-pick-insert"
+                            :title="insertPickTitle(pickText(item, i))"
+                            :disabled="!pickUsable(item, i)"
+                            @click="insertLocator(pickText(item, i))">插入</button>
+                  </template>
                   <div v-if="item.count > 1 && !item.indexable" class="rd-pick-hint">
-                    css 选择器不能带序号，直接复制只会命中第 1 个；换一条 xpath 候选再用。
+                    css 选择器不能带序号，直接复制或插入只会命中第 1 个；换一条 xpath 候选再用。
                   </div>
                   <div v-else-if="item.count > 1 && item.indexable && pickIndex(item, i) == null" class="rd-pick-hint">
                     目标不在这次匹配里，请先在上面的下拉框里选第几个。
                   </div>
                   <div v-if="openSeqKey === pickKey(item, i)" class="rd-pick-menu">
                     <div v-for="opt in item.options" :key="opt.index"
-                         :class="['rd-pick-opt', { 'is-on': pickIndex(item, i) === opt.index }]">
+                         :class="['rd-pick-opt', { 'is-on': pickIndex(item, i) === opt.index }]"
+                         @mouseenter="hoverLocator(opt.locator)"
+                         @mouseleave="hoverPick(item, i)">
                       <button type="button" class="rd-pick-opt-main" :title="opt.locator"
                               @click="chooseSeq(item, i, opt)">
                         <span class="rd-pick-opt-no">{{ opt.index + 1 }}</span>
@@ -950,6 +1000,9 @@
                       <button type="button" class="rd-mini rd-pick-opt-cp"
                               :title="`复制第 ${opt.index + 1} 个：${opt.locator}`"
                               @click="copyLocator(opt.locator)">复制</button>
+                      <button type="button" class="rd-mini rd-pick-opt-cp rd-pick-insert"
+                              :title="`插入第 ${opt.index + 1} 个：${opt.locator}`"
+                              @click="insertLocator(opt.locator)">插入</button>
                     </div>
                     <div v-if="item.count > (item.options || []).length" class="rd-pick-opt-more">
                       共 {{ item.count }} 个匹配，这里只列出前 {{ (item.options || []).length }} 个
@@ -982,12 +1035,13 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, ElImageViewer } from 'element-plus'
 import api from '../api'
 import { dockUrl, openDockWindow } from '../utils/debugDock'
 import { highlightLine } from '../utils/highlight'
+import { LOCATOR_TEMPLATES, getLocatorTemplate, insertLocatorIntoRobotText } from '../utils/robotLocatorInsert'
 
 const route = useRoute()
 const router = useRouter()
@@ -1032,6 +1086,7 @@ const draft = ref('')
 const saving = ref(false)
 const editEl = ref(null)
 const editLnEl = ref(null)
+const editHlEl = ref(null)
 // 最近一次 source_of 的返回：mtime 用于乐观锁，backups 决定「恢复上一版」要不要出现。
 // 用例文件与资源文件各存一份，切换编辑对象时不会串。
 const source = ref({})
@@ -1080,7 +1135,7 @@ const pickHint = computed(() => {
     if (['paused', 'breakpoint', 'failed'].includes(state.value.status)) return '浏览器已关闭，没有现场可拾取'
     return '先停住（暂停 / 断点 / 失败）才能拾取'
   }
-  return '在浏览器里点选一个元素，列出 Robot/Selenium 可用的定位候选（只展示，不改脚本）'
+  return '在浏览器里点选一个元素，列出 Robot/Selenium 可用的定位候选；可复制或直接插入编辑器'
 })
 const pickTitle = computed(() => {
   const item = pickView.value
@@ -1129,6 +1184,21 @@ function pickNote(item, i) {
 }
 const openSeqKey = ref('')
 const pickEl = ref(null)
+// 插入模板和上次选择记在 localStorage：下一次调试直接沿用，不用重新选。
+const INSERT_TEMPLATE_KEY = 'ac-debug-insert-template'
+function readInsertTemplateId() {
+  try {
+    const saved = localStorage.getItem(INSERT_TEMPLATE_KEY)
+    if (saved && LOCATOR_TEMPLATES.some(item => item.id === saved)) return saved
+  } catch (error) { /* 隐私模式下读不到就用默认 */ }
+  return LOCATOR_TEMPLATES[0].id
+}
+const insertTemplateId = ref(readInsertTemplateId())
+watch(insertTemplateId, (id) => {
+  try {
+    localStorage.setItem(INSERT_TEMPLATE_KEY, id)
+  } catch (error) { /* 存不了也不影响本次插入 */ }
+})
 function toggleSeq(item, i) {
   const key = pickKey(item, i)
   openSeqKey.value = openSeqKey.value === key ? '' : key
@@ -1143,6 +1213,129 @@ function chooseSeq(item, i, option) {
   pickPicked.value = { ...pickPicked.value, [pickKey(item, i)]: option.index }
   openSeqKey.value = ''
 }
+function pickUsable(item, i) {
+  if (item.count == null || item.count <= 0) return false
+  if (item.count > 1 && !item.indexable) return false
+  if (item.count > 1 && pickIndex(item, i) == null) return false
+  return true
+}
+function insertPickTitle(locator) {
+  const tpl = getLocatorTemplate(insertTemplateId.value)
+  const kind = tpl.keyword ? `${tpl.label}（${tpl.keyword}）` : '仅定位'
+  return `插入：${locator}｜光标在步骤行会替换定位参数，空行按「${kind}」插入整行`
+}
+function lineRangeInText(text, lineNo) {
+  const rows = String(text || '').split('\n')
+  const no = Math.max(1, Math.min(rows.length, Number(lineNo) || 1))
+  let start = 0
+  for (let i = 0; i < no - 1; i += 1) start += rows[i].length + 1
+  return { start, end: start + rows[no - 1].length, no }
+}
+async function insertLocator(locator) {
+  const value = String(locator || '').trim()
+  if (!value) return
+  if (!canEdit.value) {
+    ElMessage.warning(editHint.value)
+    return
+  }
+  openSeqKey.value = ''
+  let targetName = baseName(editFile.value) || '当前文件'
+  if (!editing.value) {
+    // 没在编辑态：自动打开「出错那一行」所在的文件。失败在资源文件关键字里时优先改资源文件；
+    // 库关键字没有正文，就退回用例文件里的当前步骤行。
+    const info = frame.value || {}
+    const target = info.file && info.file !== state.value.file ? info.file : ''
+    const targetLine = Number(info.lineno || currentStep.value?.lineno || 0)
+    targetName = baseName(target || state.value.file) || '当前文件'
+    const ok = await startEdit(target)
+    if (!ok) return
+    await nextTick()
+    const el = editEl.value
+    if (!el) return
+    if (targetLine > 0) {
+      const range = lineRangeInText(draft.value, targetLine)
+      el.focus()
+      el.setSelectionRange(range.end, range.end)
+    } else {
+      // 没有可定位的行：在文件末尾另起一行，避免误替换最后一行。
+      if (draft.value && !draft.value.endsWith('\n')) draft.value += '\n'
+      await nextTick()
+      const end = draft.value.length
+      editEl.value?.focus()
+      editEl.value?.setSelectionRange(end, end)
+    }
+  }
+  const el = editEl.value
+  if (!el) return
+  const result = insertLocatorIntoRobotText({
+    text: draft.value,
+    selectionStart: el.selectionStart,
+    selectionEnd: el.selectionEnd,
+    locator: value,
+    templateId: insertTemplateId.value,
+  })
+  if (!result.ok) {
+    ElMessage.warning(result.error)
+    return
+  }
+  setDraftAndSelection(result.text, result.selectionStart, result.selectionEnd)
+  nextTick(() => scrollToLine(result.line))
+  ElMessage.success(`已写入 ${targetName}：${result.message}`)
+}
+// ---------- 定位悬停预览 ----------
+// 鼠标停在候选行上：防抖后把这条定位发给调试现场，listener 在被测页面里用红框
+// 圈出它命中的元素；鼠标移开就发空串收框。只在停住且浏览器还开着时发——
+// 只是「看一眼」，不改页面、不滚动，也不影响拾取状态。
+const PREVIEW_DELAY = 140
+let previewTimer = 0
+let previewSent = ''    // 最近一次发给后端的定位（'' = 已收框）
+let previewWanted = ''  // 鼠标当前悬停的定位（'' = 不在任何候选上）
+
+function stopPreviewTimer() {
+  if (previewTimer) {
+    clearTimeout(previewTimer)
+    previewTimer = 0
+  }
+}
+function sendPreview(locator) {
+  const value = String(locator || '')
+  if (value === previewSent) return
+  previewSent = value
+  const id = runId.value
+  if (!id) return
+  api.previewDebugLocator(id, value).catch(() => {
+    // 预览只是辅助：调试已结束 / 网络抖动都不打扰用户，下一次悬停会再试。
+    if (value) previewSent = ''
+  })
+}
+function hoverLocator(locator) {
+  const value = String(locator || '')
+  if (!value || !canPick.value) return
+  previewWanted = value
+  stopPreviewTimer()
+  previewTimer = window.setTimeout(() => {
+    previewTimer = 0
+    sendPreview(previewWanted)
+  }, PREVIEW_DELAY)
+}
+function hoverPick(item, i) {
+  // 未命中的候选没有可框的元素：不白发请求。
+  if (item.count == null || item.count <= 0) return
+  hoverLocator(pickText(item, i))
+}
+function leavePreview() {
+  previewWanted = ''
+  stopPreviewTimer()
+  if (previewSent) sendPreview('')
+}
+function resetPreview() {
+  previewWanted = ''
+  previewSent = ''
+  stopPreviewTimer()
+}
+// 继续 / 单步之后后端会把页面上的红框收掉：本地的「已发送」也要清零，
+// 下次停住再悬停同一条候选还能重新画出来。
+watch(canPick, (ok) => { if (!ok) resetPreview() })
 function onPickDocClick(e) {
   if (!openSeqKey.value) return
   if (pickEl.value && pickEl.value.contains(e.target)) return
@@ -1152,6 +1345,7 @@ function onPickDocClick(e) {
 watch(() => pickView.value && pickView.value.id, () => {
   openSeqKey.value = ''
   pickPicked.value = {}
+  resetPreview()
 })
 function pickBadge(item) {
   const count = item.count
@@ -1227,7 +1421,23 @@ async function togglePick() {
     pickBusy.value = false
   }
 }
-const editLineCount = computed(() => draft.value.split('\n').length)
+// 编辑态逐行高亮：和只读态共用 highlightLine / lineClass，颜色、失败行底色、
+// 当前步标记都跟着输入实时刷新。
+const editLang = computed(() => (editTarget.value
+  ? (frameSource.value?.language || langFromPath(editTarget.value))
+  : codeLang.value))
+const editViewLines = computed(() => {
+  const name = testName.value
+  return draft.value.split('\n').map((text, i) => {
+    const no = i + 1
+    return {
+      no,
+      text,
+      cls: lineClass({ no, isTitle: !!name && text.trim() === name }),
+      html: highlightLine(text, editLang.value),
+    }
+  })
+})
 // 校验没通过时留在代码区：toast 三秒就没了，用户回头想「刚才是哪行」就没了依据。
 // line 是能定位到的那一行（关键字不存在时按关键字名反查），定位不到就是 0。
 const saveFail = ref(null)
@@ -1876,16 +2086,6 @@ const diagnosisKind = computed(() => (analysis.value?.tag_kind || '').trim())
 const diagnosisTagClass = computed(() => (diagnosisKind.value ? `is-${diagnosisKind.value}` : ''))
 const rawErrorText = computed(() => String(state.value.error || '').trim() || '这一步执行失败')
 const diagTagText = computed(() => diagnosisTag.value || String(analysis.value?.category || '').trim())
-const diagSummary = computed(() => {
-  const item = analysis.value
-  if (item) {
-    if (item.status === 'running') return String(item.progress || '').replace(/\s+/g, ' ').trim() || 'AI 分析中…'
-    if (item.status === 'failed') return String(item.error || '').replace(/\s+/g, ' ').trim() || 'AI 分析失败'
-    const text = errorMeaning.value || causeText.value
-    if (text) return text.replace(/\s+/g, ' ').trim()
-  }
-  return rawErrorText.value.replace(/\s+/g, ' ').trim()
-})
 // 后端在跑分析时按钮也要转：POST 立刻返回（202），只靠 analyzing 会一秒就停，
 // 看起来像点了个寂寞。
 const analysisRunning = computed(() => analysis.value?.status === 'running')
@@ -1917,9 +2117,15 @@ const analysisLiveProgress = computed(() => {
   if (analyzing.value && !analysis.value) return '正在提交失败现场，准备分析…'
   return '模型正在阅读报错、脚本上下文和失败截图；需要时会直接查询当前页面…'
 })
-const analysisPageLookupActive = computed(() => {
-  const text = String(analysis.value?.progress || '').trim()
-  return text.startsWith('正在') && /(页面|元素|定位|候选)/.test(text)
+// 「读取现场」这一步实际不到 1 秒就做完了，一打开就全绿用户根本看不出流程。
+// 至少演满 2 秒再打勾——这是给人看的节奏，不影响任何真实耗时。
+// 从「前端第一次看到分析开始跑」起算，而不是 started_at：后者是秒级时间戳
+// （被截掉小数秒），拿它算 2 秒会提前 0~1 秒打勾。
+const ANALYSIS_READ_MIN_MS = 2000
+const analysisLiveSeenAt = ref(0)
+const analysisReadDone = computed(() => {
+  if (!analysisLive.value || !analysisLiveSeenAt.value) return false
+  return analysisClockNow.value - analysisLiveSeenAt.value >= ANALYSIS_READ_MIN_MS
 })
 const analysisPageLookupDone = computed(() => {
   const text = String(analysis.value?.progress || '').trim()
@@ -1930,7 +2136,10 @@ function syncAnalysisClock(active) {
   if (active) {
     analysisClockNow.value = Date.now()
     if (!analysisClockTimer) {
-      analysisClockTimer = setInterval(() => { analysisClockNow.value = Date.now() }, 1000)
+      analysisLiveSeenAt.value = Date.now()
+      // 250ms 一跳：秒数显示不受影响，但「读取现场」2 秒打勾能卡在 2.0~2.25s，
+      // 不用等下一个整秒。
+      analysisClockTimer = setInterval(() => { analysisClockNow.value = Date.now() }, 250)
     }
     return
   }
@@ -1957,6 +2166,13 @@ function showAnalysisOverlay() {
   nextTick(() => aiDialogEl.value?.focus?.())
 }
 
+// 报错原文要能选中复制：拖选文字时别顺手把详情浮层点开。
+function onFailErrorClick() {
+  const sel = window.getSelection ? String(window.getSelection() || '') : ''
+  if (sel) return
+  showAnalysisOverlay()
+}
+
 function closeAnalysisOverlay() {
   if (!analysisOpen.value) return
   analysisOpen.value = false
@@ -1967,38 +2183,76 @@ function closeAnalysisOverlay() {
   })
 }
 
-function aiDialogFocusables() {
-  const root = aiDialogEl.value
-  if (!root) return []
-  return [...root.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-    .filter(el => el.getClientRects().length > 0)
+// 非模态浮窗：不再把 Tab 困在浮窗里（要能 Tab 到页面上的编辑 / 保存按钮），
+// 只有焦点在浮窗内按 Esc 才收起。
+function onAiDialogKeydown(event) {
+  if (event.key !== 'Escape') return
+  if (shotViewer.value.open) return
+  event.stopPropagation()
+  closeAnalysisOverlay()
 }
 
-function onAiDialogKeydown(event) {
-  if (event.key === 'Escape') {
-    if (shotViewer.value.open) return
-    event.stopPropagation()
-    closeAnalysisOverlay()
-    return
+// ---------- AI 浮窗拖动（非模态） ----------
+// 偏移作用在外层 .rd-ai-pos 上：不跟进场动画的 transform 打架，也不改浮窗自身尺寸。
+const aiPos = ref({ x: 0, y: 0 })
+const aiDragging = ref(false)
+const aiPosStyle = computed(() => (
+  aiPos.value.x || aiPos.value.y
+    ? { transform: `translate(${aiPos.value.x}px, ${aiPos.value.y}px)` }
+    : null
+))
+let aiDrag = null
+
+function startAiDrag(event) {
+  if (event.button !== 0) return
+  const target = event.target
+  // 标题栏里的按钮（重新分析 / 关闭）不触发拖动。
+  if (target && target.closest && target.closest('button, a, input, textarea, select, [role="button"]')) return
+  const dialog = aiDialogEl.value
+  if (!dialog) return
+  aiDrag = {
+    startX: event.clientX,
+    startY: event.clientY,
+    baseX: aiPos.value.x,
+    baseY: aiPos.value.y,
   }
-  if (event.key !== 'Tab') return
-  const items = aiDialogFocusables()
-  if (!items.length) {
-    event.preventDefault()
-    return
-  }
-  const first = items[0]
-  const last = items[items.length - 1]
-  const active = document.activeElement
-  if (event.shiftKey) {
-    if (active === first || active === aiDialogEl.value) {
-      event.preventDefault()
-      last.focus()
-    }
-  } else if (active === last) {
-    event.preventDefault()
-    first.focus()
-  }
+  aiDragging.value = true
+  window.addEventListener('mousemove', onAiDragMove)
+  window.addEventListener('mouseup', endAiDrag)
+  event.preventDefault()
+}
+
+function onAiDragMove(event) {
+  if (!aiDrag) return
+  const dialog = aiDialogEl.value
+  if (!dialog) return
+  const rect = dialog.getBoundingClientRect()
+  // 无偏移时的矩形（居中位置），拿它算夹取边界，拖到哪都不会出视口。
+  const baseLeft = rect.left - aiPos.value.x
+  const baseTop = rect.top - aiPos.value.y
+  let x = aiDrag.baseX + (event.clientX - aiDrag.startX)
+  let y = aiDrag.baseY + (event.clientY - aiDrag.startY)
+  const minX = 8 - baseLeft
+  const maxX = window.innerWidth - 8 - baseLeft - rect.width
+  x = maxX >= minX ? Math.min(Math.max(x, minX), maxX) : minX
+  // 纵向也要整个留在视口里：浮窗本来就和视口差不多高时拖不动，而不是把底部按钮拖出去。
+  const minY = 8 - baseTop
+  const maxY = window.innerHeight - 8 - baseTop - rect.height
+  y = maxY >= minY ? Math.min(Math.max(y, minY), maxY) : minY
+  aiPos.value = { x, y }
+}
+
+function endAiDrag() {
+  aiDrag = null
+  aiDragging.value = false
+  window.removeEventListener('mousemove', onAiDragMove)
+  window.removeEventListener('mouseup', endAiDrag)
+}
+
+// 窗口尺寸变了（比如从拼接切回整屏）：偏移可能把浮窗留在视口外，直接回到居中。
+function resetAiPos() {
+  if (!aiPos.value.x && !aiPos.value.y) return
+  aiPos.value = { x: 0, y: 0 }
 }
 
 function openOrRunAnalysis() {
@@ -3031,31 +3285,6 @@ const frameLines = computed(() => {
   return lines.slice(info.kw_start - 1, info.kw_end)
 })
 
-// ---------- 只读展示：去公共缩进 ----------
-// 换行由 .rd-line 的 white-space: pre-wrap 负责，这里只处理前导空白。
-// 上栏按「当前步所在行」的缩进为基准：整份文件的最小缩进通常是 0，按全文件去
-// 等于没去；按当前步去公共空白，既保留相对层级，又能把嵌套块整体往左挪。
-// 下半栏关键字切片取切片内非空行的最小缩进。只影响展示，原文 codeLines / draft 不动。
-function leadingWidth(text) {
-  return (String(text || '').match(/^[ \t]*/) || [''])[0].length
-}
-function dedentDisplay(lines, base) {
-  if (!lines.length) return lines
-  let cut = base
-  if (cut == null) {
-    cut = Infinity
-    for (const line of lines) {
-      if (!line.text || !line.text.trim()) continue
-      cut = Math.min(cut, leadingWidth(line.text))
-    }
-    if (!isFinite(cut)) cut = 0
-  }
-  if (cut <= 0) return lines
-  return lines.map(line => ({
-    no: line.no,
-    text: line.text ? line.text.slice(Math.min(cut, leadingWidth(line.text))) : line.text,
-  }))
-}
 // 语言名后端按后缀给（robotframework / typescript / ...），读不到时按后缀兜底。
 function langFromPath(path) {
   const lower = String(path || '').toLowerCase()
@@ -3070,16 +3299,13 @@ function langFromPath(path) {
 }
 
 const codeLang = computed(() => source.value?.language || langFromPath(state.value.file))
-// 只认当前步的行号：state 每 300ms 轮询一次，整个 steps 数组每次都是新对象，
-// 直接依赖 currentStep 会让整份代码每轮都重新高亮。
-const focusLineNo = computed(() => currentStep.value?.lineno || 0)
 const testName = computed(() => String(state.value.test || '').trim())
 
+// 只读态和编辑态用同一份原文缩进：以前只读态按当前步去公共缩进、编辑态是原文，
+// 一点「编辑」整块代码会横跳一截。现在两边都不做 dedent，切过去位置不动。
 const codeViewLines = computed(() => {
-  const focusLine = codeLines.value.find(line => line.no === focusLineNo.value) || null
-  const lines = dedentDisplay(codeLines.value, focusLine ? leadingWidth(focusLine.text) : null)
   const name = testName.value
-  return lines.map(line => ({
+  return codeLines.value.map(line => ({
     ...line,
     isTitle: !!name && line.text.trim() === name,
     html: highlightLine(line.text, codeLang.value),
@@ -3092,7 +3318,7 @@ const frameLang = computed(() => {
   if (file === state.value.file) return codeLang.value
   return frameEntry.value?.language || langFromPath(file)
 })
-const frameViewLines = computed(() => dedentDisplay(frameLines.value).map(line => ({
+const frameViewLines = computed(() => frameLines.value.map(line => ({
   ...line,
   html: highlightLine(line.text, frameLang.value),
 })))
@@ -3210,10 +3436,105 @@ function apply(data) {
   }
 }
 
-async function refresh() {
-  if (!runId.value) return null
+// ---------- 切 run：keep-alive 缓存下不能只换 URL ----------
+// 本页被 App.vue 的 <keep-alive> 缓存，从执行页点另一条用例调试时不会重新 onMounted。
+// 旧实现只在 runId 变化时 loadTasks，上一轮的 state / 源码 / 轮询都留在页面上，
+// 新 run 已经启动却还显示上一条用例的结束画面。这里统一负责换 run 时的清场和重拉。
+let loadedRunId = ''
+let loadingRunId = ''
+let syncSeq = 0
+let skipWatcherRunId = ''
+let activatedOnce = false
+let pageActive = true
+
+function resetRunView() {
+  // 让在途的旧请求失效：refresh / loadCode / loadTasks 回来后会核对 runId 或 seq。
+  syncSeq += 1
+  loadingRunId = ''
+  loadedRunId = ''
+  stopPoll()
+  stopTaskPoll()
+  state.value = { ...EMPTY }
+  codeLines.value = []
+  codeError.value = ''
+  source.value = {}
+  frameSource.value = {}
+  frameCode.value = {}
+  editing.value = false
+  draft.value = ''
+  editTarget.value = ''
+  editOrig.value = ''
+  saveFail.value = null
+  breaksLoaded = false
+  breaks.value = new Set()
+  analyzing.value = false
+  applyingFix.value = -1
+  pickBusy.value = false
+  pickPicked.value = {}
+  openSeqKey.value = ''
+  localAnalysisStartedAt.value = 0
+  analysisLiveSeenAt.value = 0
+  analysisOpen.value = false
+  aiPos.value = { x: 0, y: 0 }
+  aiDetailOpen.value = false
+  shotViewer.value = { open: false, urls: [], index: 0 }
+  bottomTab.value = 'kw'
+  taskBusy.value = ''
+  taskExpanded.value = {}
+  fixTasks.value = []
+  activeTaskId.value = ''
+  taskNote.value = ''
+  keptTaskIds.value = []
+  tasksForRun = ''
+}
+
+async function syncRun(id = runId.value, options = {}) {
+  const { reset = true, keepBreaks = null, handleDock = true } = options
+  if (!id || loadingRunId === id) return
+  if (reset) resetRunView()
+  const seq = ++syncSeq
+  loadingRunId = id
+  stopPoll()
+  stopTaskPoll()
+  syncDockTitle()
+  const data = await refresh(id)
+  if (seq !== syncSeq || runId.value !== id) return
+  if (data) {
+    if (keepBreaks) {
+      breaks.value = new Set(keepBreaks)
+      breaksLoaded = true
+      if (keepBreaks.size) await api.setDebugBreaks(id, [...keepBreaks]).catch(() => {})
+      if (seq !== syncSeq || runId.value !== id) return
+    }
+    await loadCode(id)
+    if (seq !== syncSeq || runId.value !== id) return
+  }
+  await loadTasks()
+  if (seq !== syncSeq || runId.value !== id) return
+  loadedRunId = id
+  if (loadingRunId === id) loadingRunId = ''
+  await nextTick()
+  if (seq !== syncSeq || runId.value !== id) return
+  // 窄屏的步骤条是横向滚动的：切到新 run 后把当前步滚进可视区。
+  scrollToCurrent()
+  if (!finished.value) startPoll()
+  if (handleDock && isDockWindow.value) {
+    dockArmed = true
+    // 刷新时如果脚本正在跑，先按运行态收起；其余状态默认展开。
+    dockCollapsed.value = state.value.status === 'running'
+    // 只有点「调试执行」后第一次打开调试栏才把两块窗口提到前台一次；之后刷新 /
+    // 自动重载都只静默摆位（claimDockRaise 返回 false），不再抢焦点。
+    pumpDock(0, claimDockRaise(id))
+  }
+}
+
+async function refresh(targetRunId = runId.value) {
+  const id = targetRunId
+  if (!id) return null
   try {
-    const { data } = await api.getDebugRun(runId.value)
+    const { data } = await api.getDebugRun(id)
+    // 旧 run 的响应晚到：页面已经切到新 run 时直接丢掉，别把旧画面盖回来。
+    if (runId.value !== id) return null
     apply(data)
     maybeCloseFinishedDock()
     guardDock()
@@ -3242,10 +3563,14 @@ function stopPoll() {
   }
 }
 
-async function loadCode() {
-  if (!workspace.value || !state.value.file) return
+async function loadCode(targetRunId = runId.value) {
+  const id = targetRunId
+  const ws = workspace.value
+  const file = state.value.file
+  if (!ws || !file) return
   try {
-    const { data } = await api.getTestSource(workspace.value, state.value.file)
+    const { data } = await api.getTestSource(ws, file)
+    if ((id && runId.value !== id) || state.value.file !== file) return
     // mtime 是这一版内容的「身份证」：保存时带回去，中间被重新生成过就冲突。
     source.value = data || {}
     frameSource.value = {}
@@ -3254,6 +3579,7 @@ async function loadCode() {
     }))
     codeError.value = ''
   } catch (error) {
+    if ((id && runId.value !== id) || state.value.file !== file) return
     source.value = {}
     frameSource.value = {}
     codeLines.value = []
@@ -3272,17 +3598,17 @@ function toDisplayLines(text) {
 async function startEdit(target = '') {
   if (!canEdit.value) {
     ElMessage.warning(editHint.value)
-    return
+    return false
   }
   const file = target || state.value.file
   // 正在改一份文件时点另一个编辑入口（如「回到用例文件」）：未保存就确认放弃。
   if (editing.value && dirty.value) {
     const name = editTarget.value ? baseName(editTarget.value) : baseName(state.value.file) || '当前文件'
-    if (!window.confirm(`放弃对 ${name} 的修改？`)) return
+    if (!window.confirm(`放弃对 ${name} 的修改？`)) return false
   }
   if (!file) {
     ElMessage.error('这次调试记录里没有用例文件路径，退出后重新发起调试执行再改代码')
-    return
+    return false
   }
   // 编辑资源文件：先拉完整源码 + mtime + backups（只读态进的时候没带这些）。
   // 只拉一次，之后编辑期间不再挂新内容：getTestSource 会把开头空行去掉（服务端
@@ -3293,7 +3619,7 @@ async function startEdit(target = '') {
       frameSource.value = data || {}
     } catch (error) {
       ElMessage.error(errorText(error))
-      return
+      return false
     }
     // 正文不在这次请求里覆盖展示缓存（展示用去缩进的切片，编辑用原文）。
   }
@@ -3333,6 +3659,7 @@ async function startEdit(target = '') {
       if (Math.abs(el.scrollTop - Math.max(0, (targetLine - 4) * lineHeight)) > 2) applyScroll()
     })
   })
+  return true
 }
 
 function insertIndent() {
@@ -3360,6 +3687,7 @@ function setDraftAndSelection(text, start, end) {
   nextTick(() => {
     const el = editEl.value
     if (!el) return
+    el.focus()
     el.setSelectionRange(start, end)
     syncEditScroll()
   })
@@ -3382,7 +3710,12 @@ function cancelEdit() {
 }
 
 function syncEditScroll() {
-  if (editLnEl.value && editEl.value) editLnEl.value.scrollTop = editEl.value.scrollTop
+  if (!editEl.value) return
+  if (editLnEl.value) editLnEl.value.scrollTop = editEl.value.scrollTop
+  if (editHlEl.value) {
+    editHlEl.value.scrollTop = editEl.value.scrollTop
+    editHlEl.value.scrollLeft = editEl.value.scrollLeft
+  }
 }
 
 async function saveAndRun() {
@@ -3551,6 +3884,7 @@ async function restart(options = {}) {
   const wasEditing = editing.value
   const oldRunId = runId.value
   editing.value = false
+  let newRunId = ''
   try {
     // 断点是这次调试里的「意图」，不该因为重开一轮就丢掉——但源码改过之后
     // 步骤号整体位移了，旧断点会落到别的步骤上，那种情况必须由调用方明确传 false。
@@ -3560,23 +3894,18 @@ async function restart(options = {}) {
       cases: [route.query.case].filter(Boolean),
       mode: 'pause',
     })
-    apply(data)
-    if (keep.size) {
-      breaks.value = keep
-      await api.setDebugBreaks(data.run_id, [...keep]).catch(() => {})
-    } else if (breaks.value.size) {
-      breaks.value = new Set()
-    }
+    newRunId = data.run_id
+    // 这次 runId 变化由下面 syncRun 统一清场和重拉，watch 不要重复触发一次。
+    skipWatcherRunId = newRunId
     await router.replace({ path: '/testrun/debug', query: {
-      ...route.query, run: data.run_id,
+      ...route.query, run: newRunId,
     } })
-    startPoll()
-    // 新一轮会把关键字索引和行号重新算一遍，缓存里的资源文件正文可能已经变了。
-    frameCode.value = {}
-    await loadCode()
+    // 新一轮会把关键字索引、行号、任务书都重新算一遍；统一走 syncRun 清掉旧画面。
+    await syncRun(newRunId, { reset: true, keepBreaks: keep, handleDock: false })
     // 新 run 是新的窗口标题、新的窗口登记：不重建的话调试工具栏就没了。
-    await reattachDock(oldRunId, data.run_id)
+    await reattachDock(oldRunId, newRunId)
   } catch (error) {
+    if (newRunId && skipWatcherRunId === newRunId) skipWatcherRunId = ''
     editing.value = wasEditing
     ElMessage.error(errorText(error))
   } finally {
@@ -3633,35 +3962,37 @@ function onUserScroll() {
 function userScrolling() {
   return Date.now() - lastUserScrollAt < USER_SCROLL_PAUSE
 }
-function smoothScroll(line, box) {
+function smoothScroll(line, box, instant = false) {
   autoScrollUntil = Date.now() + 800
-  line.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  line.scrollIntoView({ block: 'center', behavior: instant ? 'auto' : 'smooth' })
 }
 
-function scrollToCurrent() {
+// `force`：失败定位、调试栏刚展开、源码刚读完这几种情况必须把目标行滚回来——
+// 哪怕用户刚才手动滚过。平时跟随当前步仍遵守「刚滚过就先别抢」的规则。
+function scrollToCurrent(force = false) {
   const step = currentStep.value
   if (!step || !step.lineno) return
-  if (userScrolling()) return
+  if (!force && userScrolling()) return
   nextTick(() => {
     const box = codeEl.value
     const line = box?.querySelector(`[data-line="${step.lineno}"]`)
     if (line && box && !lineInView(box, line) && line.scrollIntoView) {
-      smoothScroll(line, box)
+      smoothScroll(line, box, force)
     }
     const item = listEl.value?.querySelector(`[data-no="${step.no}"]`)
     if (item && item.scrollIntoView) item.scrollIntoView({ block: 'nearest' })
   })
 }
 
-function scrollToFrame() {
+function scrollToFrame(force = false) {
   const info = frame.value
   if (!info || !info.lineno) return
-  if (userScrolling()) return
+  if (!force && userScrolling()) return
   nextTick(() => {
     const box = kwEl.value
     const line = box?.querySelector(`[data-kw-line="${info.lineno}"]`)
     if (line && box && !lineInView(box, line) && line.scrollIntoView) {
-      smoothScroll(line, box)
+      smoothScroll(line, box, force)
     }
   })
 }
@@ -3672,7 +4003,6 @@ function jumpToFailureLine() {
   if (!lineNo) return
   const useFrame = item?.in_case === false
     || !!(item?.file && state.value.file && item.file !== state.value.file)
-  closeAnalysisOverlay()
   nextTick(() => {
     if (useFrame) {
       const box = kwEl.value
@@ -3688,16 +4018,51 @@ function jumpToFailureLine() {
   })
 }
 
-watch(() => state.value.current, scrollToCurrent)
+// 注意要包一层：watch 回调会把 (新值, 旧值) 传进来，直接传 scrollToCurrent
+// 会把新步号当成 force，每换一步都无视「刚手动滚过」。
+watch(() => state.value.current, () => scrollToCurrent())
 // 关键字切了要重画下半栏（内容整体换了），同一关键字内只是行号变化时滚动跟随。
 // 跨文件时文件名也得算进 key：同名关键字在两个资源里各有一份，行号可能一样。
-watch(() => frame.value && `${frame.value.file}:${frame.value.kw}:${frame.value.lineno}`, scrollToFrame)
+watch(() => frame.value && `${frame.value.file}:${frame.value.kw}:${frame.value.lineno}`, () => scrollToFrame())
+
+// 失败定位的三处兜底（只盯 current 会漏）：
+// 1) 失败那一刻：运行中的调试栏是收起态（只剩一条竖轨），失败后展开时 .rd-page 是
+//    重新挂载的，滚动位置回到 0；而 current 在「正在跑第 4 步」和「第 4 步失败」
+//    之间没有变化，watch(current) 不会触发——代码就停在文件顶部，看不到失败那一行。
+watch(() => state.value.status === 'failed', (failed) => {
+  if (failed) scrollToCurrent(true)
+})
+// 2) 调试栏从收起态展开：整页重新挂载，当前行 / 关键字行都得重新滚回来。
+watch(railMode, (rail) => {
+  if (rail) return
+  scrollToCurrent(true)
+  scrollToFrame(true)
+})
+// 3) 源码是异步读的：首屏 state 先到、codeLines 后到，watch(current) 早就错过了。
+watch(() => codeLines.value.length, (n) => { if (n) scrollToCurrent() })
+watch(() => frameViewLines.value.length, (n) => { if (n) scrollToFrame() })
+// 退出编辑态 / 从「拾取定位」切回「关键字内」时代码区也是重新挂载的，同样滚回当前行。
+watch(editing, (on) => { if (!on) scrollToCurrent() })
+watch(bottomTab, (tab) => { if (tab === 'kw') scrollToFrame() })
 watch(() => state.value.file, () => {
   frameCode.value = {}
   loadCode()
 })
 
-watch(runId, () => { loadTasks() })
+watch(runId, (id) => {
+  // restart() 自己会 syncRun，这里不重复清场；其他情况下 runId 变了就整页切到新 run。
+  if (id && id === skipWatcherRunId) {
+    skipWatcherRunId = ''
+    return
+  }
+  if (!pageActive) return
+  if (!id) {
+    resetRunView()
+    return
+  }
+  if (loadedRunId === id || loadingRunId === id) return
+  syncRun(id, { reset: true })
+})
 
 onMounted(async () => {
   if (!runId.value) {
@@ -3705,29 +4070,48 @@ onMounted(async () => {
     router.replace('/recording/runs')
     return
   }
-  syncDockTitle()
   document.addEventListener('click', onPickDocClick, true)
   window.addEventListener('storage', onDockRatioStorage)
-  const data = await refresh()
-  if (data) await loadCode()
-  await loadTasks()
-  startPoll()
-  // 窄屏的步骤条是横向滚动的：首屏就把当前步滚进可视区，否则停在第 5 步时
-  // 打开看到的还是前两步，得自己往右拖。
-  nextTick(() => scrollToCurrent())
-  if (isDockWindow.value) {
-    dockArmed = true
-    // 刷新时如果脚本正在跑，先按运行态收起；其余状态默认展开。
-    dockCollapsed.value = state.value.status === 'running'
-    // 只有点「调试执行」后第一次打开调试栏才把两块窗口提到前台一次；之后刷新 /
-    // 自动重载都只静默摆位（claimDockRaise 返回 false），不再抢焦点。
-    pumpDock(0, claimDockRaise(runId.value))
+  window.addEventListener('resize', resetAiPos)
+  await syncRun(runId.value, { reset: true })
+})
+
+// keep-alive 下从执行页切回来不会重新 mount：补一次刷新，并恢复被离开时停掉的轮询。
+onActivated(() => {
+  pageActive = true
+  // 首次激活紧跟 onMounted（那时 syncRun 已经在跑），跳过。
+  if (!activatedOnce) {
+    activatedOnce = true
+    return
   }
+  const id = runId.value
+  if (!id || loadingRunId === id) return
+  if (loadedRunId !== id) {
+    syncRun(id, { reset: true })
+    return
+  }
+  refresh().then(() => {
+    if (runId.value === id && !finished.value) startPoll()
+  })
+  loadTasks()
+})
+
+onDeactivated(() => {
+  pageActive = false
+  stopDockResize()
+  stopPoll()
+  stopTaskPoll()
+  leavePreview()
 })
 
 onBeforeUnmount(() => {
+  pageActive = false
+  syncSeq += 1
+  leavePreview()
   document.removeEventListener('click', onPickDocClick, true)
   window.removeEventListener('storage', onDockRatioStorage)
+  window.removeEventListener('resize', resetAiPos)
+  endAiDrag()
   stopDockResize()
   stopPoll()
   syncAnalysisClock(false)
@@ -3939,16 +4323,24 @@ html[data-theme="dark"] .rd-page {
 }
 .rd-ai-spark { margin-right: 4px; font-size: 11px; }
 
-/* 失败摘要条：只占一行，完整报错和 AI 分析在当前窗口浮层里看。 */
+/* 失败摘要条：第一行标题 + 操作，第二行报错原文完整换行摊开。
+   原文不截断：ElementClickInterceptedException 的「其他元素挡住了点击」那半句
+   就在 400 字之后，砍掉就只剩「点不到」，等于没说原因。 */
 .rd-fail-strip {
   flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 6px 10px 7px 12px;
+  background: var(--danger-soft);
+  border-bottom: 1px solid var(--danger-line);
+}
+.rd-fail-strip-top {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  padding: 6px 10px 6px 12px;
-  background: var(--danger-soft);
-  border-bottom: 1px solid var(--danger-line);
 }
 .rd-fail-strip-main {
   flex: 1;
@@ -3966,10 +4358,29 @@ html[data-theme="dark"] .rd-page {
 }
 .rd-fail-strip-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .rd-fail-strip-title { flex: none; font-size: 12.5px; font-weight: 700; color: var(--danger); white-space: nowrap; }
-.rd-fail-strip-text {
+/* 分析进行中：把当前进度接在标题后面，一行放不下就省略（完整进度在浮层里）。 */
+.rd-fail-strip-live {
   flex: 1; min-width: 0; font-size: 12px; color: var(--ink-2);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* 报错原文：整段换行铺开、可选中复制；只有真长到离谱才在框内滚动，平时不出滚动条。 */
+.rd-fail-strip-err {
+  max-height: 30vh;
+  overflow-y: auto;
+  padding: 5px 8px;
+  border: 1px solid var(--danger-line);
+  border-radius: 5px;
+  background: var(--bg-card);
+  color: var(--ink-2);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  user-select: text;
+}
+.rd-fail-strip-err:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .rd-fail-strip-acts { flex: none; display: flex; align-items: center; gap: 4px; }
 .rd-fail-strip-acts .rd-mini.is-warn {
   border-color: var(--warn); color: var(--warn); background: var(--warn-soft);
@@ -4011,16 +4422,18 @@ html[data-theme="dark"] .rd-page {
 .rd-diag-hint { margin-top: 5px; padding-left: 14px; font-size: 12px; color: var(--ink-2); line-height: 1.6; }
 .rd-diag-body { flex: 1; min-height: 0; overflow: auto; padding: 10px 14px 14px; }
 
-/* AI 诊断浮层：固定在当前调试窗口内，任务书弹窗 z-index 更高，图片查看器再高一层。 */
-.rd-ai-mask {
+/* AI 诊断浮层：非模态浮窗——整层不接收鼠标事件（不挡下面的编辑按钮和代码），
+   只有浮窗本身可点；任务书弹窗 z-index 更高，图片查看器再高一层。 */
+.rd-ai-layer {
   position: fixed; inset: 0; z-index: 1850;
+  /* 居中但不铺满：比原来窄一半，两侧代码区和右上角的「编辑」按钮都露在外面。 */
   display: flex; align-items: center; justify-content: center;
   padding: 12px;
-  background: rgba(15, 23, 42, .46);
-  backdrop-filter: blur(2px);
+  pointer-events: none;
 }
+.rd-ai-pos { pointer-events: auto; display: flex; max-width: 100%; max-height: 100%; }
 .rd-ai-dialog {
-  width: min(960px, calc(100vw - 24px));
+  width: min(520px, calc(100vw - 24px));
   height: min(900px, calc(100vh - 24px));
   max-height: calc(100vh - 24px);
   display: flex; flex-direction: column;
@@ -4035,21 +4448,15 @@ html[data-theme="dark"] .rd-page {
 }
 .rd-ai-dialog.is-live { height: min(500px, calc(100vh - 24px)); }
 .rd-ai-dialog:focus-visible { outline: none; }
-.rd-ai-dialog-head { flex: none; }
+.rd-ai-dialog-head { flex: none; cursor: move; user-select: none; }
+.rd-ai-dialog.is-dragging { user-select: none; }
+.rd-ai-dialog.is-dragging .rd-ai-dialog-head { cursor: grabbing; }
 .rd-ai-dialog .rd-diag-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .rd-ai-dialog .rd-diag-body { flex: 1; min-height: 0; overflow: auto; }
 .rd-ai-dialog-foot {
   flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
   padding: 10px 14px; border-top: 1px solid var(--line-soft);
   background: var(--bg-card);
-}
-.rd-ai-modal-enter-active, .rd-ai-modal-leave-active {
-  transition: background-color .18s ease, backdrop-filter .18s ease;
-}
-.rd-ai-modal-leave-active { transition-duration: .14s; }
-.rd-ai-modal-enter-from, .rd-ai-modal-leave-to {
-  background-color: rgba(15, 23, 42, 0);
-  backdrop-filter: blur(0);
 }
 .rd-ai-modal-enter-active .rd-ai-dialog {
   transition: transform .22s cubic-bezier(.2, .8, .2, 1), opacity .18s ease;
@@ -4066,7 +4473,7 @@ html[data-theme="dark"] .rd-page {
   .rd-fail-strip { gap: 4px; padding-left: 8px; padding-right: 6px; }
   .rd-fail-strip-tag { display: none; }
   .rd-fail-strip-acts .rd-mini { padding: 0 7px; }
-  .rd-ai-mask { padding: 8px; }
+  .rd-ai-layer { padding: 8px; }
   .rd-ai-dialog {
     width: calc(100vw - 16px);
     height: calc(100vh - 16px);
@@ -4240,8 +4647,9 @@ html[data-theme="dark"] .rd-page {
 }
 .rd-ai-ln.is-muted { color: var(--faint); }
 .rd-ai-src {
-  display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap; padding: 1px 6px; border-radius: 4px;
+  display: inline-block; max-width: 100%;
+  /* 浮窗收窄到 520 后，出错那一行要能换行看全，不再用省略号截断。 */
+  white-space: pre-wrap; word-break: break-all; padding: 1px 6px; border-radius: 4px;
   background: var(--bg-sunken); border: 1px solid var(--line-faint);
   font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; color: var(--ink-2);
 }
@@ -4600,6 +5008,11 @@ html[data-theme="dark"] .rd-page {
   flex: none; padding: 0 2px; border: 0; background: transparent;
   color: inherit; font-size: 14px; line-height: 1; cursor: pointer;
 }
+.rd-edit-ln .rd-ln.done { color: var(--rd-code-done-ln); }
+.rd-edit-ln .rd-ln.bad { background: var(--rd-code-bad-bg); color: var(--rd-code-bad-ln); font-weight: 700; opacity: 1; }
+.rd-edit-ln .rd-ln.current { background: var(--rd-code-cur-bg); color: var(--rd-code-cur-ln); font-weight: 700; opacity: 1; }
+.rd-edit-ln .rd-ln.has-break { background: var(--rd-code-break-bg); }
+/* 语法校验没过的那一行优先级最高：写在 bad / current 后面。 */
 .rd-edit-ln .rd-ln.is-bad {
   background: var(--danger-soft); color: var(--danger); font-weight: 700; opacity: 1;
 }
@@ -4623,17 +5036,43 @@ html[data-theme="dark"] .rd-page {
 }
 .rd-edit-ln .rd-ln { display: block; width: auto; padding-right: 0; }
 .rd-edit-ln-pad { display: block; height: 40px; }
+.rd-edit-main { position: relative; flex: 1; min-width: 0; overflow: hidden; }
+/* 语法高亮层：和 textarea 逐像素重叠（同字体 / 行高 / 内距）。文字在 textarea 里透明，
+   这里的高亮才是看到的颜色；每行固定 20px 高，空行也占位，滚多少行都对得上。 */
+.rd-edit-hl {
+  position: absolute; inset: 0; margin: 0;
+  box-sizing: border-box;
+  padding: 0 14px 40px 0;
+  overflow: hidden;
+  pointer-events: none;
+  font-family: var(--mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 12.5px;
+  line-height: 20px;
+  tab-size: 4;
+  white-space: pre;
+  color: var(--rd-code-fg);
+  background: var(--bg-page);
+}
+.rd-edit-hl-line { height: 20px; white-space: pre; }
+.rd-edit-hl-line.done { box-shadow: inset 3px 0 0 var(--rd-code-done-bar); }
+.rd-edit-hl-line.bad { background: var(--rd-code-bad-bg); box-shadow: inset 3px 0 0 var(--rd-code-bad-bar); }
+.rd-edit-hl-line.current { background: var(--rd-code-cur-bg); box-shadow: inset 3px 0 0 var(--rd-code-cur-bar); }
+.rd-edit-hl-line.bad.current { box-shadow: inset 3px 0 0 var(--rd-code-bad-bar); }
+.rd-edit-hl-line.has-break { background: var(--rd-code-break-bg); }
 .rd-edit-box {
-  flex: 1;
-  min-width: 0;
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  box-sizing: border-box;
   /* 上内距必须是 0：只读态每行自己的 padding 已经去掉了，首行位置由容器那 6px 决定。
      左内距也去掉：行号列右边就是正文起点（只读态在 3+8+36=47px，行号列自己占了 11+36）。 */
   padding: 0 14px 40px 0;
   border: 0;
   outline: none;
   resize: none;
-  background: var(--bg-page);
-  color: var(--ink);
+  background: transparent;
+  /* 文字透明、光标可见：颜色由下面那层 .rd-edit-hl 出，输入/选区都还在 textarea 上。 */
+  color: transparent;
+  caret-color: var(--rd-code-fg);
   font-family: var(--mono, ui-monospace, "Cascadia Code", Consolas, monospace);
   font-size: 12.5px;
   line-height: 20px;
@@ -4641,6 +5080,7 @@ html[data-theme="dark"] .rd-page {
   white-space: pre;
   overflow: auto;
 }
+.rd-edit-box::selection { background: rgba(88, 166, 255, .30); }
 
 /* 下半栏：当前关键字的正文。和上面共用同一套 .rd-line 样式，
    只是因为换了容器，行号、缩进、高亮色都能直接对齐。 */
@@ -4721,6 +5161,38 @@ html[data-theme="dark"] .rd-kw-badge {
 .rd-pick-tag.ok { color: #1d9e75; background: rgba(29, 158, 117, .12); }
 .rd-pick-tag.warn { color: var(--warn, #b57d00); background: rgba(181, 125, 0, .12); }
 .rd-pick-state { flex: none; color: var(--muted); font-size: 11.5px; }
+.rd-pick-toolbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 6px; padding: 5px 8px;
+  border: 1px solid var(--line-soft); border-radius: 6px;
+  background: var(--bg-sunken);
+  font-size: 11px; color: var(--muted);
+}
+.rd-pick-tpl { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.rd-pick-tpl-label { flex: none; color: var(--muted); }
+.rd-pick-tpl-select {
+  height: 22px; max-width: 230px; padding: 0 20px 0 6px;
+  border: 1px solid var(--line-ctl); border-radius: 5px;
+  background: var(--bg-card); color: var(--ink-2);
+  font-family: inherit; font-size: 11px; line-height: 1;
+  outline: none; cursor: pointer;
+}
+.rd-pick-tpl-select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.rd-pick-toolbar-tip { flex: 1 1 auto; min-width: 120px; text-align: right; white-space: nowrap; }
+.rd-pick-insert {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink, var(--accent));
+  font-weight: 600;
+}
+.rd-pick-insert:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
 .rd-pick-list { display: flex; flex-direction: column; gap: 4px; }
 .rd-pick-row {
   position: relative;
