@@ -526,9 +526,10 @@
             <textarea v-model="requestText" class="rd-ai-req-input" rows="2" maxlength="500"
                       :disabled="requestBusy"
                       placeholder="比如：不要改测试数据，先确认第 3 步的 IMSI 是否已存在；或：这步应该先等列表加载完再断言"
-                      @input="requestError = ''"
+                      @input="onRequestInput"
                       @keydown.ctrl.enter.prevent="createRequestTask()"
                       @keydown.meta.enter.prevent="createRequestTask()"></textarea>
+            <div v-if="requestAnswer" class="rd-ai-req-answer" role="status">{{ requestAnswer }}</div>
             <div class="rd-ai-req-foot">
               <span v-if="requestError" class="rd-ai-req-err" role="alert">{{ requestError }}</span>
               <span v-else class="rd-ai-req-tip">Ctrl + Enter 生成 · 任务书只读，确认后才执行，改坏了可撤销</span>
@@ -2714,7 +2715,12 @@ let tasksForRun = ''
 // 「按你的想法修」：用户自己写修复需求 → AI 生成任务书（只读，确认后走同一条自愈管线）。
 const requestText = ref('')
 const requestBusy = ref(false)
+const requestAnswer = ref('')
 const requestError = ref('')
+function onRequestInput() {
+  requestError.value = ''
+  requestAnswer.value = ''
+}
 
 const TASK_TERMINAL = ['passed', 'rolled_back', 'cancelled', 'applied_unverified', 'fixed_with_followup', 'failed']
 const TASK_STATUS_TEXT = {
@@ -2860,8 +2866,14 @@ async function createRequestTask(requirement) {
   }
   requestBusy.value = true
   requestError.value = ''
+  requestAnswer.value = ''
   try {
     const { data } = await api.createRequestFixTask(runId.value, { requirement: text })
+    // 查信息类问题（账号/密码/某步调用等）只回 answer，不生成任务书。
+    if (data && data.answer) {
+      requestAnswer.value = data.answer
+      return
+    }
     if (!data || !data.id) throw new Error('生成任务书失败')
     upsertTask(data)
     activeTaskId.value = data.id
@@ -5591,6 +5603,12 @@ html[data-rd-host="dock"] .rd-ai-modal-leave-to .rd-ai-dialog { opacity: 0; tran
 .rd-ai-req-input::placeholder { color: var(--faint); }
 .rd-ai-req-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .rd-ai-req-input:disabled { opacity: .6; }
+.rd-ai-req-answer {
+  margin-top: 7px; padding: 7px 9px;
+  border: 1px solid var(--line-soft); border-radius: 7px;
+  background: var(--bg-card); color: var(--ink-2);
+  font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+}
 .rd-ai-req-foot { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
 .rd-ai-req-tip { flex: 1; min-width: 0; font-size: 11px; color: var(--muted); line-height: 1.5; }
 .rd-ai-req-err { flex: 1; min-width: 0; font-size: 11.5px; color: var(--danger); line-height: 1.5; word-break: break-word; }

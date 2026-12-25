@@ -925,6 +925,66 @@ class RequestTaskTest(SelfHealBase):
             with self.assertRaises(runner.RunnerConflict):
                 self_heal.create_task_from_request(self.app, self.run_id, '改定位')
 
+    def _write_setup_workspace(self):
+        """用例通过公共资源里的 Suite Setup 登录，凭据变量在单独的 .py 里。"""
+        (self.ws / 'res').mkdir()
+        (self.ws / 'vars').mkdir()
+        (self.ws / 'vars' / 'data.py').write_text(
+            'passwd = "Ailink123456"\nims_url = "https://192.168.23.50"\n', encoding='utf-8')
+        (self.ws / 'res' / 'common.resource').write_text(
+            '*** Settings ***\nVariables    ../vars/data.py\n\n*** Keywords ***\n'
+            '打开浏览器并登录\n    Log    admin@cmcc.com\n    Log    ${passwd}\n', encoding='utf-8')
+        self.case_file.write_text(
+            '*** Settings ***\nResource    res/common.resource\nSuite Setup    打开浏览器并登录\n\n'
+            '*** Test Cases ***\n日常运维菜单\n    Click Element    //span[text()="日常运维"]\n'
+            "    Element Should Be Visible    //div[@id='x']\n", encoding='utf-8')
+        self.state['file'] = self.case_rel
+        self._write_json(self.debug_dir / 'state.json', self.state)
+
+    def test_request_follows_setup_keyword_and_variable_files(self):
+        """按想法修要能自己顺着 Suite Setup 追到关键字定义和变量值，不能叫用户补文件。"""
+        self._write_setup_workspace()
+        reply = {'answer': '账号 admin@cmcc.com（res/common.resource:6），密码 ${passwd} = "Ailink123456"（vars/data.py:1）'}
+        result, seen = self._create('帮我查一下这个脚本账号密码输入的啥', reply=reply)
+        self.assertEqual(result['answer'], reply['answer'])
+        self.assertEqual(self._tasks(), [], '查信息类问题不落任务书')
+        payload = seen['payload']
+        suite = payload['setup_keywords'][0]
+        self.assertEqual('打开浏览器并登录', suite['name'])
+        self.assertEqual('res/common.resource', suite['file'])
+        self.assertEqual(5, suite['line'])
+        body = '\n'.join(row['text'] for row in suite['body'])
+        self.assertIn('admin@cmcc.com', body)
+        self.assertIn('${passwd}', body)
+        vars_by_name = {v['name']: v for v in suite['variables']}
+        self.assertEqual('vars/data.py', vars_by_name['passwd']['file'])
+        self.assertIn('Ailink123456', vars_by_name['passwd']['text'])
+        files = [f['file'] for f in payload['files']]
+        self.assertIn('res/common.resource', files)
+        self.assertIn('vars/data.py', files)
+        self.assertIn('res/common.resource', payload['writable_files'])
+        self.assertIn('vars/data.py', payload['writable_files'])
+        # 话说清楚：查信息走 answer，不要问用户要文件
+        self.assertIn('setup_keywords', seen['system'])
+        self.assertIn('answer', seen['system'])
+        self.assertIn('顺着', seen['system'])
+
+    def test_request_can_patch_setup_variable_file(self):
+        """用户要改登录凭据时，Suite Setup 引用的变量文件也要在可写清单里。"""
+        self._write_setup_workspace()
+        reply = {'label': '改登录密码', 'root_cause': '测试数据里的密码不对',
+                 'advice': '把 vars/data.py 里的 passwd 改成新密码',
+                 'patch': {'file': 'vars/data.py', 'edits': [{
+                     'kind': 'replace', 'line': 1,
+                     'before': 'passwd = "Ailink123456"', 'after': 'passwd = "NewPass123"'}]},
+                 'verify': '重跑确认登录成功'}
+        task, seen = self._create('把密码改成 NewPass123', reply=reply)
+        self.assertEqual(task['status'], 'draft')
+        self.assertIn('vars/data.py', task['writable_files'])
+        self.assertIn('vars/data.py', seen['payload']['writable_files'])
+        self.assertEqual(task['brief']['diffs'][0]['file'], 'vars/data.py')
+        self.assertIn('+passwd = "NewPass123"', task['brief']['diffs'][0]['unified'])
+
     def test_request_requires_done_analysis(self):
         self.analysis['status'] = 'running'
         self._write_json(self.debug_dir / 'analysis.json', self.analysis)

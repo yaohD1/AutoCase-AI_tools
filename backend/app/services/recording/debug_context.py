@@ -716,6 +716,128 @@ def _yaml_variable_defs(root, rel, wanted):
     return out
 
 
+MAX_SETUP_KEYWORDS = 4
+MAX_SETUP_BODY_LINES = 120
+
+
+def _setup_calls(lines):
+    """用例文件 Settings/用例体里 Setup、Teardown、Template 调用的关键字名与行号。"""
+    out = []
+    section = ''
+    for no, raw in enumerate(lines or [], 1):
+        head = SECTION_RE.match(raw)
+        if head:
+            section = head.group(1).strip().lower()
+            continue
+        stripped = str(raw or '').strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        cells = [c.strip() for c in CELL_RE.split(stripped) if c.strip()]
+        if not cells:
+            continue
+        label = cells[0].strip()
+        norm = re.sub(r'[\s\[\]]+', '', label).lower()
+        if section in ('settings', 'setting') and raw[:1] not in (' ', '\t'):
+            if norm in ('suitesetup', 'testsetup', 'suiteteardown', 'testteardown', 'testtemplate'):
+                if len(cells) > 1 and cells[1] and not cells[1].startswith('#'):
+                    out.append({'setting': label, 'name': cells[1], 'call_line': no})
+        elif section in ('test cases', 'test case', 'tasks', 'task') and raw[:1] in (' ', '\t'):
+            if norm in ('setup', 'teardown', 'template'):
+                if len(cells) > 1 and cells[1] and not cells[1].startswith('#'):
+                    out.append({'setting': '[%s]' % label.strip('[]'), 'name': cells[1],
+                                'call_line': no})
+    return out[:MAX_SETUP_KEYWORDS]
+
+
+def _keyword_body(lines, lineno):
+    """从关键字定义行（1-based）截出正文，直到下一个顶层行或新段。"""
+    body = []
+    for idx in range(lineno - 1, len(lines)):
+        raw = lines[idx]
+        if idx > lineno - 1 and SECTION_RE.match(raw):
+            break
+        if idx > lineno - 1 and raw and raw[0] not in (' ', '\t'):
+            break
+        body.append({'no': idx + 1, 'text': raw})
+        if len(body) >= MAX_SETUP_BODY_LINES:
+            break
+    return body
+
+
+def setup_keywords(workspace, case_file):
+    """顺着用例文件的 Suite/Test Setup 等调用，追到关键字定义、正文和正文里的变量定义。
+
+    Suite Setup 往往调一个写在公共资源里的关键字（如「打开浏览器并登录网管IMS」），
+    账号/密码等变量又来自它 Variables 导入的 .py。只给用例文件的话，模型看不到这些，
+    只能让用户补充文件。返回 [{setting, name, call_line, file, line, body, variables}]。
+    """
+    if not workspace or not case_file:
+        return []
+    root = Path(workspace).resolve()
+    if not root.is_dir():
+        return []
+    start = str(case_file).replace('\\', '/')
+    try:
+        lines = _read_text(root / start).splitlines()
+    except (OSError, ValueError):
+        return []
+    calls = _setup_calls(lines)
+    if not calls:
+        return []
+    imports = file_facts(lines).get('imports') or []
+    chain = [start] + [rel for rel in resource_chain(workspace, start, imports) if rel != start]
+    out = []
+    scanned = None
+    for call in calls:
+        want = norm_kw(call.get('name'))
+        if not want:
+            continue
+        found = None
+        for rel in chain:
+            try:
+                rel_lines = _read_text(root / rel).splitlines()
+            except (OSError, ValueError):
+                continue
+            for kw in file_facts(rel_lines).get('defined_keywords') or []:
+                if norm_kw(kw.get('name')) == want:
+                    found = (rel, rel_lines, int(kw.get('lineno') or 0))
+                    break
+            if found:
+                break
+        if not found:
+            # 资源链没覆盖到（导入路径带变量等）时，在工作区里兜底找一次定义。
+            if scanned is None:
+                scanned = _scan(str(root), [c.get('name') for c in calls])[0]
+            for item in scanned.get(want) or []:
+                rel = item.get('file')
+                try:
+                    rel_lines = _read_text(root / rel).splitlines()
+                except (OSError, ValueError):
+                    continue
+                found = (rel, rel_lines, int(item.get('line') or 0))
+                break
+        if not found or not found[2]:
+            continue
+        rel, rel_lines, lineno = found
+        body = _keyword_body(rel_lines, lineno)
+        body_text = '\n'.join(row.get('text') or '' for row in body)
+        rel_imports = file_facts(rel_lines).get('imports') or []
+        try:
+            variables = variable_defs(workspace, rel, rel_imports, [body_text])
+        except Exception:  # noqa: BLE001 - 变量只是补充材料，查不到不影响
+            variables = []
+        out.append({
+            'setting': call.get('setting') or '',
+            'name': call.get('name') or '',
+            'call_line': call.get('call_line'),
+            'file': rel,
+            'line': lineno,
+            'body': body,
+            'variables': variables,
+        })
+    return out
+
+
 def variable_defs(workspace, source_file, imports, lines, names=None):
     """出错行里的 ${变量} 定义在哪：当前文件 Variables 段 → Resource 链 → Variables 导入的 .py/.yaml。
 

@@ -932,7 +932,9 @@ class RfDebugListener:
         self._scroll_hooked = False  # SeleniumLibrary 的滚动包装只挂一次
         self._toast_hooked = False   # 页面提示观察器只注入一次
         self._toast_url = ''         # 注入观察器时的页面地址：页面跳转后要重新注入
-        self._toast_cleared = False  # 每个用例清一次历史提示，避免拿到上一轮残留
+        self._toast_cleared = False  # 清一次历史提示，避免拿到上一轮残留；首用例不清前置的
+        self._test_seq = 0           # 已进入的用例数：区分首用例与后续用例（见 start_test）
+        self._test_started_ts = 0    # 当前用例开始的时间戳（ms）：区分前置阶段的提示
         # 拾取定位状态：当前进入的拾取 id、已注入的 id、已写 snap 的 id、已数完的 id。
         # 同一个 id 只做一次，避免每 60ms 一轮的闸门循环反复注入/重复写文件。
         self._pick_active = 0        # 正在等用户点选的拾取 id（0 = 没在拾取）
@@ -1441,16 +1443,32 @@ class RfDebugListener:
                 continue
             ts = int(item.get('ts') or 0)
             hit = self._keyword_at(ts) or {}
-            step_no = hit.get('step')
-            if not step_no:
+            keyword = str(hit.get('name') or '')
+            if hit:
+                # step=0 表示前置/后置阶段调用：不属于用例步骤，step_no 留空。
+                step_no = int(hit.get('step')) if hit.get('step') else None
+                stage = str(hit.get('stage') or '')
+            elif ts and self._test_started_ts and ts < self._test_started_ts:
+                # 时间线被截断/没记到时，也不能把前置里的提示误算到当前失败步上；
+                # 关键字名退回 stage_trace 里的前置名称（如「打开浏览器并登录网管IMS」）。
+                step_no = None
+                stage = 'suite_setup'
+                keyword = ''
+                for block in reversed(self.state.get('stage_trace') or []):
+                    if isinstance(block, dict) and block.get('stage') == stage:
+                        keyword = str(block.get('name') or '')
+                        break
+            else:
                 # _end_keyword 里先 self.index += 1 再 _probe；index 此时就是失败步号。
                 step_no = int(self.index) if self.index else None
+                stage = ''
             out.append({
                 'text': text[:300],
                 'ts': ts,
                 'time': _fmt_ms(ts),
-                'step_no': int(step_no) if step_no else None,
-                'keyword': str(hit.get('name') or ''),
+                'step_no': step_no,
+                'keyword': keyword,
+                'stage': stage,
             })
         return out[-TOAST_MAX:]
 
@@ -1833,8 +1851,14 @@ class RfDebugListener:
         self.depth = 0
         self.stack = []
         self._failed_calls = []
-        self._timeline = []
-        self._toast_cleared = False
+        self._test_seq += 1
+        self._test_started_ts = int(time.time() * 1000)
+        # 第一个用例不能清掉 Suite Setup 期间刚记下的提示（登录失败的 snackbar 等），
+        # 否则失败时 probe.toasts 是空的，AI 只能看到被吞掉的滑块报错。
+        # 后续用例才清上一轮残留；时间线也只在后续用例重置，前置的仍用来对齐提示。
+        if self._test_seq > 1:
+            self._timeline = []
+            self._toast_cleared = False
         self._toast_hooked = False
         self._toast_url = ''
         self.focus = 0
@@ -1866,6 +1890,7 @@ class RfDebugListener:
             'step': (self.index + 1) if self.in_test else self.index,
             'name': owner or _short(name),
             'depth': self.depth,
+            'stage': self.stage or '',
         })
         if len(self._timeline) > TIMELINE_MAX:
             self._timeline = self._timeline[-TIMELINE_MAX // 2:]

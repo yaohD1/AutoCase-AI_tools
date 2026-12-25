@@ -395,5 +395,63 @@ class VariableDefsTest(unittest.TestCase):
         self.assertIn('测试数据层/公共数据.py', files)
 
 
+class SetupKeywordsTest(unittest.TestCase):
+    """顺着用例的 Suite Setup 追到关键字定义和变量值（账号/密码常藏在公共资源/变量文件里）。"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix='autocase-setup-'))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / '用例').mkdir()
+        (self.root / '资源').mkdir()
+        (self.root / '数据').mkdir()
+        (self.root / '用例' / '登录用例.robot').write_text(
+            '*** Settings ***\n'
+            'Resource    ../资源/公共前置.resource\n'
+            'Suite Setup    打开浏览器并登录网管IMS\n'
+            '\n'
+            '*** Test Cases ***\n'
+            '测试\n'
+            '    [Setup]    准备数据\n'
+            '    Log    hi\n', encoding='utf-8')
+        (self.root / '资源' / '公共前置.resource').write_text(
+            '*** Settings ***\n'
+            'Variables    ../数据/公共数据.py\n'
+            '\n'
+            '*** Keywords ***\n'
+            '打开浏览器并登录网管IMS\n'
+            '    Open Browser    ${ims_url}    gc\n'
+            '    登录    admin@cmcc.com    ${passwd}\n'
+            '\n'
+            '准备数据\n'
+            '    Log    ${passwd}\n', encoding='utf-8')
+        (self.root / '数据' / '公共数据.py').write_text(
+            'email = "admin@ailink.com"\n'
+            'passwd = "Ailink123456"\n'
+            'ims_url = "https://192.168.23.50"\n', encoding='utf-8')
+
+    def test_setup_keyword_body_and_variable_defs_are_resolved(self):
+        items = debug_context.setup_keywords(str(self.root), '用例/登录用例.robot')
+        self.assertEqual(2, len(items))
+        suite = items[0]
+        self.assertEqual('Suite Setup', suite['setting'])
+        self.assertEqual('打开浏览器并登录网管IMS', suite['name'])
+        self.assertEqual('资源/公共前置.resource', suite['file'])
+        self.assertEqual(5, suite['line'])
+        body = '\n'.join(row['text'] for row in suite['body'])
+        self.assertIn('admin@cmcc.com', body)
+        self.assertIn('${passwd}', body)
+        self.assertNotIn('准备数据', body, '正文不能串到下一个关键字')
+        vars_by_name = {v['name']: v for v in suite['variables']}
+        self.assertIn('passwd', vars_by_name)
+        self.assertEqual('数据/公共数据.py', vars_by_name['passwd']['file'])
+        self.assertEqual(2, vars_by_name['passwd']['line'])
+        self.assertIn('Ailink123456', vars_by_name['passwd']['text'])
+        self.assertIn('ims_url', vars_by_name)
+        # 用例体里的 [Setup] 也要追到定义
+        self.assertEqual('[Setup]', items[1]['setting'])
+        self.assertEqual('准备数据', items[1]['name'])
+        self.assertEqual('资源/公共前置.resource', items[1]['file'])
+
+
 if __name__ == '__main__':
     unittest.main()

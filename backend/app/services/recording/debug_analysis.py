@@ -93,10 +93,12 @@ SYSTEM_PROMPT = (
     'matches[{visible, enabled, covered, covered_by, text, role, name, tag}] / page{url,title}，\n'
     'ok=false 时看 error。它是页面侧事实（没有 DOM），优先于截图里的猜测。\n'
     '`probe.toasts` 是失败前页面实际弹出过的提示（toast/snackbar）记录，每条含\n'
-    'text / time / step_no / keyword：toast 可能几十秒前就消失、截图里看不到，\n'
+    'text / time / step_no / keyword / stage：toast 可能几十秒前就消失、截图里看不到，\n'
     '只要 toasts 里有，就是页面确实弹过这条提示。它与截图不一致（截图是干净的）时，\n'
     '业务是否失败以 toasts 为准；若出现明确业务报错（如「网元名称不可重复」），必须\n'
     '原文引用并把根因归到出现它的 step_no/keyword（即使该步状态是 ok）。\n'
+    '前置/后置阶段弹出的提示 step_no 为空、stage 非空（如 suite_setup），keyword 是\n'
+    '当时执行的关键字：这类提示要用作判断前置为何没成功（例如登录失败提示）的直接依据。\n'
     '`stage_trace` 是前置/后置的调用摘要：每个块含 stage / name / status / issues；\n'
     'issues 里的 keyword / message / file / line / path / ignored / count 记录了实际失败过的\n'
     '子调用。即使外层 status=PASS，只要 issues 里有 ignored=true 的 FAIL，就说明前置内部\n'
@@ -1147,7 +1149,8 @@ def _packet(folder, state, images=None):
     if isinstance(toasts, list) and toasts:
         packet['toasts'] = [
             {'text': str(item.get('text') or ''), 'time': str(item.get('time') or ''),
-             'step_no': item.get('step_no'), 'keyword': str(item.get('keyword') or '')}
+             'step_no': item.get('step_no'), 'keyword': str(item.get('keyword') or ''),
+             'stage': str(item.get('stage') or '')}
             for item in toasts if isinstance(item, dict) and item.get('text')
         ]
     return packet
@@ -1590,6 +1593,7 @@ def _probe_summary(probe):
             'time': str(item.get('time') or ''),
             'step_no': item.get('step_no'),
             'keyword': str(item.get('keyword') or ''),
+            'stage': str(item.get('stage') or ''),
         })
     return {
         'ok': bool(probe.get('ok')),

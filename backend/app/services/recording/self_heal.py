@@ -23,7 +23,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from app.services.recording import debug_analysis, runner
+from app.services.recording import debug_analysis, debug_context, runner
 
 logger = logging.getLogger(__name__)
 
@@ -116,8 +116,11 @@ REQUEST_SYSTEM = (
     '输入 JSON：requirement（用户需求原文）、case（用例名）、file（用例文件）、failed_step（失败步骤）、'
     'error（原始报错）、analysis（AI 之前给出的原因 cause / 报错含义 error_meaning / 依据 evidence / 改法 fixes，仅供参考）、'
     'writable_files（允许 patch.file 写的文件清单）、files（这些文件当前磁盘上的原文，每行带行号 no）、'
+    'setup_keywords（用例 Suite/Test Setup、Teardown、Template 调用的关键字：setting / name / 定义文件 file / '
+    '定义行 line / 正文 body / 正文引用的变量定义 variables，已顺着 Resource、Variables 导入追到定义文件）、'
     'previous_tasks（这次调试之前生成过的任务书摘要，可能为空）。\n'
-    '只输出一个 JSON 对象，三选一：\n'
+    '只输出一个 JSON 对象，四选一：\n'
+    '  · 用户在查信息、问问题，不需要改文件：{"answer": "不超过 200 字，直接用输入里的实际值和文件:行号回答"}；\n'
     '  · 能按需求改：{"label": "不超过 30 字，动词开头", "root_cause": "不超过 100 字：为什么这样改能解决这次失败", '
     '"advice": "不超过 90 字：改了什么、为什么", "evidence": ["最多 3 条，每条不超过 40 字，来自输入的事实"], '
     '"patch": {"file": "相对路径", "edits": [...]}, "action": {...}, "verify": "可选，不超过 60 字：怎么验证"}；'
@@ -130,6 +133,9 @@ REQUEST_SYSTEM = (
     '规则：\n'
     '- 行号、before 永远相对 files 里的当前磁盘原文；\n'
     '- 只能改 writable_files 里的文件；需要装库或复制文件时用 action（install_library / copy_file）；\n'
+    '- 用户问账号、密码、URL、变量值、某步调用了什么时，自己从 files / setup_keywords.body / '
+    'setup_keywords.variables / analysis 依据里顺着找，直接引用实际值和 文件:行号 回答；'
+    '输入材料已顺着 Resource / Variables 导入给出，不要回头要求用户补充文件，也不要对查信息类需求返回 clarify / give_up；\n'
     '- 用户需求是最高优先级，按用户说的方向改，不要擅自扩大范围，也不要改回 AI 分析里用户没采纳的那套改法；\n'
     '- 如果用户的要求会削弱校验或掩盖失败（例如删断言、加 Skip、忽略错误），照做，但要在 advice 里写清这样做的代价；'
     '风险会由审查单独提示给用户；\n'
@@ -1008,14 +1014,40 @@ def continue_task(app, run_id, task_id, note=''):
 
 
 
-def _request_files_context(root, state, analysis, limit=200, max_files=6):
-    """给「按需求生成任务书」的模型看当前磁盘原文：用例文件 + 可写清单，长文件按失败行取窗口。"""
+def _request_files_context(root, state, analysis, setup=None, limit=240, max_files=10):
+    """给「按需求生成任务书」的模型看当前磁盘原文：用例文件 + 可写清单 + 前置关键字/变量文件。
+
+    长文件按锚点取窗口：用例/报错行用失败行，公共资源用关键字定义行，变量文件用变量定义行。
+    """
     case_file = str(state.get('file') or '').replace('\\', '/')
     rels = []
     if case_file:
         rels.append(case_file)
     rels.extend(str(rel or '').replace('\\', '/') for rel in (analysis.get('writable_files') or []))
     anchors = {}
+    for item in setup or []:
+        if not isinstance(item, dict):
+            continue
+        rel = str(item.get('file') or '').replace('\\', '/')
+        if rel:
+            rels.append(rel)
+            try:
+                if int(item.get('line') or 0):
+                    anchors.setdefault(rel, int(item.get('line')))
+            except (TypeError, ValueError):
+                pass
+        for var in item.get('variables') or []:
+            if not isinstance(var, dict):
+                continue
+            var_rel = str(var.get('file') or '').replace('\\', '/')
+            if not var_rel:
+                continue
+            rels.append(var_rel)
+            try:
+                if int(var.get('line') or 0):
+                    anchors.setdefault(var_rel, int(var.get('line')))
+            except (TypeError, ValueError):
+                pass
     frame = state.get('frame') or {}
     try:
         frame_line = int(frame.get('lineno') or 0)
@@ -1116,6 +1148,29 @@ def create_task_from_request(app, run_id, requirement):
     if not model:
         raise runner.RunnerError('没有可用的模型，无法生成任务书')
     allowed = list(analysis.get('writable_files') or [])
+    # 前置/后置关键字定义和它引用的变量文件：模型要能顺着代码查账号/密码/URL 等；
+    # 用户要求改这些文件（改登录凭据、去掉吞错）时也要在可写清单里。
+    try:
+        setup_ctx = debug_context.setup_keywords(str(root), case_file)
+    except Exception:  # noqa: BLE001 - 只是补充材料，查不到不影响生成
+        logger.warning('前置关键字追踪失败，生成任务书继续', exc_info=True)
+        setup_ctx = []
+    extra_rels = []
+    for item in setup_ctx:
+        extra_rels.append(item.get('file'))
+        for var in item.get('variables') or []:
+            extra_rels.append(var.get('file'))
+    for rel in extra_rels:
+        text = str(rel or '').replace('\\', '/').strip()
+        if not text or text in allowed:
+            continue
+        target = _inside_path(root, text)
+        if target is None or not target.is_file():
+            continue
+        if target.suffix.lower() not in ('.robot', '.resource', '.py', '.yaml', '.yml'):
+            continue
+        allowed.append(text)
+    request_analysis = dict(analysis, writable_files=allowed)
     step_no = 0
     try:
         step_no = int(state.get('current') or 0)
@@ -1140,7 +1195,8 @@ def create_task_from_request(app, run_id, requirement):
                       for f in (analysis.get('fixes') or []) if isinstance(f, dict)][:2],
         },
         'writable_files': allowed,
-        'files': _request_files_context(root, state, analysis),
+        'files': _request_files_context(root, state, request_analysis, setup=setup_ctx),
+        'setup_keywords': setup_ctx,
         'previous_tasks': _request_history(run_id, (existing or {}).get('id') or ''),
     }
     try:
@@ -1149,13 +1205,16 @@ def create_task_from_request(app, run_id, requirement):
         raise runner.RunnerError('AI 生成任务书失败：%s' % str(exc)[:200])
     if not isinstance(reply, dict):
         raise runner.RunnerError('AI 回复不是 JSON 对象，换个说法再试一次')
+    answer = str(reply.get('answer') or '').strip()
+    if answer and not reply.get('patch') and not reply.get('action'):
+        return {'answer': answer[:800], 'requirement': requirement}
     clarify = str(reply.get('clarify') or '').strip()
     if clarify:
         raise runner.RunnerError('AI 需要你补充一下：%s' % clarify[:160])
     if reply.get('give_up'):
         raise runner.RunnerError('AI 判断这个需求做不了：%s'
                                  % (str(reply.get('reason') or '没有说明')[:160]))
-    changes, diffs, risks = _brief_from_request(root, state, analysis, reply)
+    changes, diffs, risks = _brief_from_request(root, state, request_analysis, reply)
     if not changes:
         raise runner.RunnerError('AI 没有给出可执行的修改（只有文字建议），把需求写具体一点再试一次')
 
@@ -1195,6 +1254,9 @@ def create_task_from_request(app, run_id, requirement):
         'case_title': str(state.get('test') or ''),
         'original_failure': _original_failure(state, analysis),
         'writable_files': allowed,
+        'setup_keywords': [{'setting': item.get('setting'), 'name': item.get('name'),
+                            'file': item.get('file'), 'line': item.get('line')}
+                           for item in setup_ctx],
         'brief': brief,
         'progress': {'stage': ST_DRAFT, 'text': '任务书待确认', 'attempt': 0,
                      'max_attempts': MAX_ATTEMPTS, 'updated_at': _now(), 'elapsed': 0},

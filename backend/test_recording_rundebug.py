@@ -2769,6 +2769,59 @@ class ToastCaptureTest(unittest.TestCase):
         self.listener._hook_toast()
         self.assertEqual(len(calls), 2, '不会对同一页面重复注入，也不会重复清空')
 
+    def test_first_test_keeps_suite_setup_toasts_then_second_test_clears(self):
+        """Suite Setup 里记下的提示（登录失败的 snackbar）不能被首个用例的清空动作抹掉。"""
+        scripts = []
+
+        class _D(object):
+            current_url = 'http://a/'
+
+            def execute_script(self, script, *args):
+                scripts.append(script)
+
+        self.listener._driver = lambda: _D()
+        self.listener._toast_cleared = True       # Suite Setup 阶段首次注入时已经清过旧提示
+        self.listener._toast_hooked = True
+        self.listener._toast_url = 'http://a/'
+        self.listener._timeline = [
+            {'ts': 1000, 'step': 0, 'name': '拖动滑块完成拼图', 'stage': 'suite_setup'}]
+
+        self.listener.start_test('用例1', {})
+        self.listener._hook_toast()
+        self.assertFalse(any('localStorage.removeItem' in s for s in scripts),
+                         '首个用例开始时不能清掉前置阶段记下的提示')
+        self.assertEqual(len(self.listener._timeline), 1, '前置阶段的时间线要保留给首用例对齐提示')
+        self.assertIn('MutationObserver', scripts[-1])
+
+        self.listener.start_test('用例2', {})
+        self.listener._hook_toast()
+        self.assertTrue(any('localStorage.removeItem' in s for s in scripts),
+                        '后续用例仍要清掉上一轮残留的提示')
+        self.assertEqual(self.listener._timeline, [])
+
+    def test_suite_setup_toast_has_keyword_and_stage_without_step_no(self):
+        """前置阶段弹出的提示不能算到当前失败步上：step_no 留空，带上 keyword/stage。"""
+        self.listener.index = 1
+        self.listener._test_started_ts = 5000
+        self.listener._timeline = [
+            {'ts': 1000, 'step': 0, 'name': '拖动滑块完成拼图', 'stage': 'suite_setup'}]
+        items = self.listener._toasts_for_probe([
+            {'text': '用户名或密码错误，请重试!', 'ts': 1500, 'cls': 'v-snackbar__content'}])
+        self.assertIsNone(items[0]['step_no'])
+        self.assertEqual(items[0]['keyword'], '拖动滑块完成拼图')
+        self.assertEqual(items[0]['stage'], 'suite_setup')
+
+        # 时间线被截断、找不到对应关键字时，也不能退回当前失败步号：
+        # 关键字名退回 stage_trace 里的前置名称。
+        self.listener._timeline = []
+        self.listener.state['stage_trace'] = [
+            {'stage': 'suite_setup', 'name': '打开浏览器并登录网管IMS', 'status': 'PASS', 'issues': []}]
+        items = self.listener._toasts_for_probe([
+            {'text': '用户名或密码错误，请重试!', 'ts': 1500, 'cls': 'v-snackbar__content'}])
+        self.assertIsNone(items[0]['step_no'])
+        self.assertEqual(items[0]['stage'], 'suite_setup')
+        self.assertEqual(items[0]['keyword'], '打开浏览器并登录网管IMS')
+
     def test_fetch_toasts_returns_normalized_list(self):
         self.listener._toast_hooked = True
         self.listener._driver = lambda: type('D', (), {

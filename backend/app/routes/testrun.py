@@ -587,7 +587,8 @@ def create_fix_task_from_requirement(run_id):
     except Exception as exc:  # noqa: BLE001
         logger.exception('按需求生成任务书失败')
         return jsonify({'error': '按需求生成任务书失败：%s' % exc}), 500
-    return jsonify(data), 201
+    # 纯查信息的问题只回 answer，不落任务书。
+    return jsonify(data), (200 if data.get('answer') and not data.get('id') else 201)
 
 
 @testrun_bp.route('/automation/testrun/debug/<run_id>/analyze', methods=['POST'])
