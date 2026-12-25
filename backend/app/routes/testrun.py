@@ -575,6 +575,21 @@ def continue_fix_task(run_id, task_id):
     return jsonify(data), 201
 
 
+@testrun_bp.route('/automation/testrun/debug/<run_id>/fix-tasks/from-requirement', methods=['POST'])
+def create_fix_task_from_requirement(run_id):
+    """用户自己写修复需求 → AI 生成 draft 任务书（只读，不执行）。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        data = self_heal.create_task_from_request(
+            current_app._get_current_object(), run_id, body.get('requirement') or '')
+    except runner.RunnerError as exc:
+        return jsonify({'error': str(exc)}), getattr(exc, 'status', 400)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('按需求生成任务书失败')
+        return jsonify({'error': '按需求生成任务书失败：%s' % exc}), 500
+    return jsonify(data), 201
+
+
 @testrun_bp.route('/automation/testrun/debug/<run_id>/analyze', methods=['POST'])
 def analyze_debug_run(run_id):
     """让 AI 分析「这一行为什么挂」。
@@ -619,6 +634,9 @@ def get_run(run_id):
     run = db.session.get(TestRun, run_id)
     if run is None:
         return jsonify({'error': '运行记录不存在'}), 404
+    # 调试失败被强杀时 output.xml 收不全，老记录的结果行可能空着：
+    # 失败现场还在就从 state.json 补一条，别让报告一直是「有失败但 0/0/0/0」。
+    runner.backfill_failed_row(run)
     data = run.to_dict()
     data['progress'] = runner.progress(run.id)
     return jsonify(data)
@@ -753,6 +771,7 @@ def export_run(run_id):
         return jsonify({'error': '运行记录不存在'}), 404
     if run.status == 'running':
         return jsonify({'error': '运行还没结束，先等它跑完再导出'}), 409
+    runner.backfill_failed_row(run)
     try:
         text = report_html.render(run)
     except Exception as exc:  # noqa: BLE001 - 导出失败不该把 500 变成白屏

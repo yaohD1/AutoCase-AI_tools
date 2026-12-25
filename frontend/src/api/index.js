@@ -351,6 +351,10 @@ batchDeleteTestcases(ids) {
     // 让 AI 针对新失败生成下一份 draft 任务书，可能等一次模型调用（最长 300s）
     return api.post(`/automation/testrun/debug/${id}/fix-tasks/${taskId}/continue`, payload || {}, { timeout: 330000 })
   },
+  // 用户自己写修复需求 → AI 按需求生成 draft 任务书（只读，不执行；可能等一次模型调用，最长 300s）
+  createRequestFixTask(id, payload) {
+    return api.post(`/automation/testrun/debug/${id}/fix-tasks/from-requirement`, payload || {}, { timeout: 330000 })
+  },
   // 产物（失败截图）直接走 URL：<img src> 用不了 axios 的 baseURL，这里补上 /api 前缀
   testRunArtifactUrl(id, path) {
     return `/api/automation/testrun/runs/${id}/artifact?path=${encodeURIComponent(path)}`

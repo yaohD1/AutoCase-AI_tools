@@ -1041,7 +1041,7 @@ class LiveStageTraceTest(unittest.TestCase):
         # 准备阶段默认停在第一步前；先放行，让用例走到故意失败的那一步。
         self.dbg.control('continue')
         state = self._wait(lambda item: item['status'] == 'failed')
-        # DebugRun.state() 是给前端的白名单快照；stage_trace 只在原始 state.json 里给 AI 用。
+        # stage_trace 落在原始 state.json 里：AI 分析和前端测试报告都读它（快照里也带一份）。
         raw = json.loads((self.dbg.dir / 'state.json').read_text(encoding='utf-8'))
         trace = raw.get('stage_trace') or []
         block = next(item for item in trace if item['stage'] == 'suite_setup')
@@ -2034,6 +2034,24 @@ class FinalizeStateTest(unittest.TestCase):
         self.assertEqual(snapshot['elapsed_ms'], 12345)
         self.assertEqual(snapshot['finished_at'], '2026-12-17 18:24:14')
 
+    def test_state_snapshot_carries_stage_trace(self):
+        """测试报告的「前置 / 后置」靠快照里的 stage_trace：阶段名、耗时、被忽略的失败。"""
+        raw = self._raw()
+        raw['stage_trace'] = [{
+            'stage': 'suite_setup', 'name': '打开浏览器并登录网管2', 'status': 'PASS', 'ms': 31547,
+            'issues': [{'keyword': 'Match Gaps', 'status': 'FAIL', 'message': 'No keyword',
+                        'ignored': True, 'count': 49}],
+        }]
+        (self.dbg.dir / 'state.json').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        trace = self.dbg.state()['stage_trace']
+        self.assertEqual(trace[0]['stage'], 'suite_setup')
+        self.assertEqual(trace[0]['ms'], 31547)
+        self.assertEqual(trace[0]['issues'][0]['keyword'], 'Match Gaps')
+        self.assertTrue(trace[0]['issues'][0]['ignored'])
+
+    def test_state_snapshot_stage_trace_defaults_to_empty(self):
+        self.assertEqual(self.dbg.state()['stage_trace'], [])
+
     def test_terminal_state_is_not_overwritten(self):
         raw = self._raw()
         raw['status'] = 'done'
@@ -2047,6 +2065,30 @@ class FinalizeStateTest(unittest.TestCase):
         raw['status'] = 'paused'
         (self.dbg.dir / 'state.json').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
         self.assertEqual('paused', self.dbg.phase())
+
+    def test_read_failure_keeps_last_good_snapshot(self):
+        """state.json 偶发读不到时不能把状态打回 starting：前端拿它切调试栏收起/展开，
+        状态抖一拍就会让被测浏览器窗口在两个尺寸之间来回跳。"""
+        raw = self._raw()
+        raw.update({'status': 'running', 'current': 2, 'index': 1})
+        (self.dbg.dir / 'state.json').write_text(json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        self.assertEqual('running', self.dbg.state()['status'])
+        # 模拟 listener 正在原子重写：读到坏 JSON（重试三次都失败）。
+        (self.dbg.dir / 'state.json').write_text('{"status": "run', encoding='utf-8')
+        snapshot = self.dbg.state()
+        self.assertEqual('running', snapshot['status'])
+        self.assertEqual(2, snapshot['current'])
+        self.assertEqual(1, snapshot['index'])
+        self.assertEqual('running', self.dbg.phase())
+        # 读失败时返回的是副本：调用方改它不该污染下一次兜底。
+        snapshot['status'] = 'done'
+        self.assertEqual('running', self.dbg.state()['status'])
+
+    def test_read_failure_without_history_still_falls_back_to_starting(self):
+        fresh = rundebug.DebugRun('t-fin2', self.dir, {}, self.dir / 'run')
+        fresh.dir.mkdir(parents=True, exist_ok=True)
+        (fresh.dir / 'state.json').write_text('not json', encoding='utf-8')
+        self.assertEqual('starting', fresh.state()['status'])
 
     def test_missing_state_file_returns_false(self):
         shutil.rmtree(self.dbg.dir, ignore_errors=True)

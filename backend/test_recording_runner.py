@@ -643,6 +643,186 @@ class DebugWatchTest(unittest.TestCase):
         self.assertEqual('boom', handle.debug_failed['error'])
 
 
+class DebugFailedRowTest(unittest.TestCase):
+    """调试失败被强杀：output.xml 是半截的，报告行要从失败现场补，不能是 0/0/0/0。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_app()
+        cls.app.config['TESTING'] = True
+
+    def setUp(self):
+        with self.app.app_context():
+            reset_database()
+
+    def _state(self, **extra):
+        state = {
+            'status': 'failed',
+            'test': '设置页面记录数&翻页功能-编号1496',
+            'file': '测试用例层/安全日志中功能-1496.robot',
+            'error': '安全日志列表数据不足40条，无法执行该用例',
+            'stage': None,
+            'shot': 'debug/shots/failure.png',
+            'steps': [
+                {'no': 1, 'name': '进入日志管理二级菜单', 'text': '进入日志管理二级菜单',
+                 'lineno': 19, 'status': 'ok', 'ms': 12241, 'error': None},
+                {'no': 2, 'name': 'Run Keyword If', 'lineno': 23,
+                 'text': 'Run Keyword If    ${num} < 40    Fail    msg=安全日志列表数据不足40条，无法执行该用例',
+                 'status': 'failed', 'ms': 15,
+                 'error': '安全日志列表数据不足40条，无法执行该用例'},
+                {'no': 3, 'name': '没跑到的步骤', 'text': '没跑到的步骤', 'lineno': 24,
+                 'status': 'pending', 'ms': None, 'error': None},
+            ],
+        }
+        state.update(extra)
+        return state
+
+    def _mk_run(self):
+        with self.app.app_context():
+            run = TestRun(workspace='/ws', framework='robot-selenium', status='running',
+                          started_at=datetime.utcnow())
+            db.session.add(run)
+            db.session.commit()
+            return run.id
+
+    def test_persist_fills_row_from_debug_state(self):
+        rid = self._mk_run()
+        at = datetime(2026, 12, 25, 3, 18, 13)
+        with self.app.app_context():
+            run = db.session.get(TestRun, rid)
+            handle = runner.RunHandle(rid)
+            handle.debug_failed = {'error': '安全日志列表数据不足40条，无法执行该用例', 'at': at,
+                                   'duration_ms': 49732, 'state': self._state()}
+            runner._persist(run, [], 0, handle)
+            self.assertEqual('failed', run.status)
+            self.assertEqual(1, run.total)
+            self.assertEqual(1, run.failed)
+            self.assertEqual(0, run.passed)
+            self.assertEqual(0, run.skipped)
+            row = run.results()[0]
+            self.assertEqual('failed', row['status'])
+            self.assertEqual('安全日志列表数据不足40条，无法执行该用例', row['error'])
+            self.assertEqual('rf|测试用例层/安全日志中功能-1496.robot|设置页面记录数&翻页功能-编号1496',
+                             row['id'])
+            self.assertEqual(['debug/shots/failure.png'], row['screenshots'])
+            self.assertEqual(['passed', 'failed', 'skipped'], [s['status'] for s in row['steps']])
+            self.assertEqual('Run Keyword If', row['steps'][1]['title'])
+            self.assertEqual('测试用例层/安全日志中功能-1496.robot:23', row['where'])
+            self.assertEqual(49732, run.duration_ms)
+            self.assertEqual(at, run.finished_at)
+
+    def test_watcher_writes_the_row_before_process_is_killed(self):
+        import threading
+        rid = self._mk_run()
+        handle = runner.RunHandle(rid)
+        handle.debug = mock.Mock()
+        handle.debug.state.return_value = self._state()
+        worker = threading.Thread(target=runner._watch_debug, args=(self.app, rid, handle))
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        with self.app.app_context():
+            got = db.session.get(TestRun, rid)
+            self.assertEqual('failed', got.status)
+            self.assertEqual(1, got.total)
+            self.assertEqual(1, got.failed)
+            self.assertEqual('安全日志列表数据不足40条，无法执行该用例', got.results()[0]['error'])
+        self.assertEqual('failed', handle.debug_failed['state']['status'])
+
+    def test_stage_failure_gets_its_own_failed_step(self):
+        state = self._state(stage='suite_setup', error='套件前置失败：登录失败！',
+                            steps=[{'no': 1, 'name': '进入日志管理二级菜单', 'lineno': 19,
+                                    'status': 'pending', 'ms': None, 'error': None}])
+        row = runner._debug_row_from_state(state)
+        self.assertEqual('failed', row['steps'][0]['status'])
+        self.assertEqual('套件前置', row['steps'][0]['title'])
+        self.assertEqual('套件前置失败：登录失败！', row['steps'][0]['error'])
+        self.assertEqual('skipped', row['steps'][1]['status'])
+
+    def test_watcher_missed_still_recognised_as_failed(self):
+        # 失败后 0.4 秒内就被结束：watcher 还没落库，收尾也不能把这次记成「已停止」
+        rid = self._mk_run()
+        with self.app.app_context():
+            run = db.session.get(TestRun, rid)
+            handle = runner.RunHandle(rid)
+            handle.stopped = True
+            handle.debug = mock.Mock()
+            handle.debug.state.return_value = self._state()
+            runner._persist(run, [], 0, handle)
+            self.assertEqual('failed', run.status)
+            self.assertEqual(1, run.total)
+            self.assertEqual(1, run.failed)
+            self.assertEqual('安全日志列表数据不足40条，无法执行该用例', run.results()[0]['error'])
+
+    def test_complete_output_xml_wins_over_state(self):
+        # 放行后跑完、output.xml 写全了：以真实报告为准，别拿失败瞬间的快照覆盖
+        rid = self._mk_run()
+        with self.app.app_context():
+            run = db.session.get(TestRun, rid)
+            handle = runner.RunHandle(rid)
+            handle.debug_failed = {'error': 'old', 'state': self._state()}
+            xml_row = {'id': 'rf|a.robot|真报告', 'file': 'a.robot', 'title': '真报告',
+                       'status': 'failed', 'error': '真报告里的错', 'steps': [], 'duration_ms': 10}
+            runner._persist(run, [xml_row], 0, handle)
+            self.assertEqual(1, run.total)
+            self.assertEqual(1, run.failed)
+            self.assertEqual('真报告', run.results()[0]['title'])
+
+    def test_stopped_debug_without_failure_stays_stopped(self):
+        rid = self._mk_run()
+        with self.app.app_context():
+            run = db.session.get(TestRun, rid)
+            handle = runner.RunHandle(rid)
+            handle.stopped = True
+            handle.debug = mock.Mock()
+            handle.debug.state.return_value = {'status': 'stopped'}
+            runner._persist(run, [], 0, handle)
+            self.assertEqual('stopped', run.status)
+            self.assertEqual(0, run.total)
+
+    def test_backfill_old_failed_record_from_leftover_state(self):
+        # 老记录：收尾时 output.xml 没收全，库里只有 env 没有行；现场还在就补回来
+        rid = self._mk_run()
+        folder = Path(_TMP, 'backfill', rid)
+        (folder / 'debug' / 'shots').mkdir(parents=True, exist_ok=True)
+        (folder / 'debug' / 'state.json').write_text(
+            json.dumps(self._state(), ensure_ascii=False), encoding='utf-8')
+        (folder / 'debug' / 'shots' / 'failure.png').write_bytes(b'png')
+        with self.app.app_context():
+            run = db.session.get(TestRun, rid)
+            run.status = 'failed'
+            run.error = '安全日志列表数据不足40条，无法执行该用例'
+            run.duration_ms = 49732
+            run.results_json = json.dumps({'env': {'chromedriver': {'version': '159'}}, 'rows': []})
+            run.artifacts_dir = str(folder)
+            db.session.commit()
+            self.assertTrue(runner.backfill_failed_row(run))
+            self.assertEqual(1, run.total)
+            self.assertEqual(1, run.failed)
+            row = run.results()[0]
+            self.assertEqual('failed', row['status'])
+            self.assertEqual(['debug/shots/failure.png'], row['screenshots'])
+            self.assertEqual(3, len(row['steps']))
+            # 幂等：补过之后再打开不会重复补、也不会多出一行
+            self.assertFalse(runner.backfill_failed_row(run))
+            self.assertEqual(1, run.total)
+
+    def test_backfill_ignores_records_without_failed_state(self):
+        rid = self._mk_run()
+        folder = Path(_TMP, 'backfill-stopped', rid)
+        (folder / 'debug').mkdir(parents=True, exist_ok=True)
+        (folder / 'debug' / 'state.json').write_text(
+            json.dumps({'status': 'stopped'}, ensure_ascii=False), encoding='utf-8')
+        with self.app.app_context():
+            run = db.session.get(TestRun, rid)
+            run.status = 'failed'
+            run.results_json = json.dumps({'env': {}, 'rows': []})
+            run.artifacts_dir = str(folder)
+            db.session.commit()
+            self.assertFalse(runner.backfill_failed_row(run))
+            self.assertEqual(0, run.total)
+
+
 class DebugWatchdogTest(unittest.TestCase):
     """调试看门狗只累计实际执行时间；暂停/断点/失败保现场的等待不算超时。"""
 

@@ -595,6 +595,9 @@ class DebugRun:
         # AI 只读页面查询：和 listener 走文件协议（请求/结果各一个 JSON），同一时刻只发一条。
         self._ai_lock = threading.Lock()
         self._ai_seq = 0
+        # 上一次成功读到的 state.json 快照。读失败时沿用它，而不是凭空造一个 starting：
+        # 前端每 300ms 轮询一次，状态字抖一拍就会让调试栏收起/展开、被测窗口忽宽忽窄。
+        self._last_raw = None
 
     # ---------- 准备 ----------
 
@@ -669,14 +672,23 @@ class DebugRun:
     def _read_state(self):
         path = self.dir / 'state.json'
         # 读也可能撞上 listener 正在替换文件（同样是 Windows 的共享冲突）。
-        # 重试两次再退到占位状态：一次读不到就把界面打回 starting 太像「刚启动」。
+        # 重试两次，还读不到就沿用上一次成功读到的快照——不能凭空造一个 'starting'：
+        # 前端每 300ms 轮询一次，状态字只要抖一拍（running → starting → running），
+        # 依赖状态的逻辑就会来回切（调试栏收起/展开、被测窗口忽宽忽窄）。
         for attempt in range(3):
             try:
                 with open(path, encoding='utf-8') as fh:
-                    return json.load(fh)
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    self._last_raw = raw
+                    return raw
             except (OSError, ValueError):
-                if attempt < 2:
-                    time.sleep(0.01)
+                pass
+            if attempt < 2:
+                time.sleep(0.01)
+        if isinstance(self._last_raw, dict):
+            # 给副本：调用方改返回的 dict 不该污染下一次兜底。
+            return dict(self._last_raw)
         return {'status': 'starting', 'index': 0, 'total': len(self.steps),
                 'steps': self.steps, 'error': None}
 
@@ -745,6 +757,10 @@ class DebugRun:
             # suite_teardown / test_teardown = 前置后置。它们不占步骤号，
             # 前端据此把「第 N 步失败」换成「套件前置失败」。
             'stage': raw.get('stage'),
+            # 前置 / 后置阶段跑完后的摘要：阶段名、耗时、被忽略的失败明细（listener
+            # 写进 state.json）。测试报告要摆「套件前置 · 31.5s」「其中 3 处失败被忽略」，
+            # 以前只给 AI 分析用，现在随快照一起给前端。
+            'stage_trace': raw.get('stage_trace') or [],
             # 库/资源文件导入失败的提示。不判失败，但相关关键字一跑就报找不到。
             'warnings': _import_warnings(self.dir),
             # AI 分析结果（失败后点「AI 分析」才有）。单独一个文件：listener 会整份

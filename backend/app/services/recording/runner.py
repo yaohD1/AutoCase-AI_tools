@@ -1153,9 +1153,20 @@ def _watch_debug(app, run_id, handle):
                         run.error = error
                         run.finished_at = now
                         run.duration_ms = max(0, duration)
+                        # 失败现场已经定了：立刻把这条结果写进报告，别等被强杀的进程
+                        # 写完 output.xml（它写不完，原因见 _debug_row_from_state）。
+                        row = _debug_row_from_state(state, error=error,
+                                                    duration_ms=max(0, duration))
+                        run.results_json = _dump_results(run.env() or {}, [row])
+                        run.total = 1
+                        run.passed = 0
+                        run.failed = 1
+                        run.skipped = 0
+                        run.flaky = 0
                         db.session.commit()
                         handle.debug_failed = {'error': error, 'at': now,
-                                               'duration_ms': max(0, duration)}
+                                               'duration_ms': max(0, duration),
+                                               'state': state}
             except Exception:  # noqa: BLE001 - 线程里记日志，别让 sqlite 抖动打断调试
                 logger.warning('同步调试失败状态到运行记录失败', exc_info=True)
             return
@@ -1505,6 +1516,138 @@ def _trim_steps(rows):
     return dropped
 
 
+_DEBUG_STAGE_NAMES = {
+    'suite_setup': '套件前置',
+    'test_setup': '用例前置',
+    'suite_teardown': '套件后置',
+    'test_teardown': '用例后置',
+}
+
+
+def _debug_row_from_state(state, error=None, duration_ms=None):
+    """把调试现场（state.json）拼成一条 failed 的结果行。
+
+    调试失败后进程挂在闸门上保现场，用户结束时是 taskkill /F：Robot 来不及把
+    output.xml 写完（实测文件断在一条 msg 中间，连 <test> 都没有），`_rf_collect`
+    解析失败只能返回空行——报告就成了「有失败，但通过/失败/跳过全是 0」。
+    现场状态里步骤、失败步骤和报错原文都在，用它补出这条结果。
+    """
+    if not isinstance(state, dict):
+        state = {}
+    text = str(error or state.get('error') or '调试执行失败')
+    file = str(state.get('file') or '')
+    title = str(state.get('test') or '')
+    steps = []
+    failed = False
+    where = ''
+    for item in state.get('steps') or []:
+        if not isinstance(item, dict):
+            continue
+        raw = str(item.get('status') or '').strip().lower()
+        if raw in ('ok', 'pass', 'passed'):
+            status = 'passed'
+        elif raw in ('fail', 'failed'):
+            status = 'failed'
+            failed = True
+            if not where and item.get('lineno'):
+                where = '%s:%s' % (file, item.get('lineno'))
+        else:
+            # pending / running：还没跑到就结束了，按「跳过」展示，不冒充通过
+            status = 'skipped'
+        steps.append({
+            'title': item.get('name') or item.get('text') or '',
+            'category': '',
+            'duration_ms': int(item.get('ms') or 0),
+            'status': status,
+            'error': str(item.get('error') or ''),
+            'depth': 0,
+        })
+    stage = str(state.get('stage') or '')
+    if stage and not failed:
+        # 前置/后置失败不占步骤号：补一条失败行，否则列表里全是「跳过」看不出挂在哪
+        steps.insert(0, {
+            'title': _DEBUG_STAGE_NAMES.get(stage, stage),
+            'category': '',
+            'duration_ms': 0,
+            'status': 'failed',
+            'error': text,
+            'depth': 0,
+        })
+    shot = str(state.get('shot') or '')
+    return {
+        'id': 'rf|%s|%s' % (file, title),
+        'file': file,
+        'line': 0,
+        'title': title,
+        'project': '',
+        'status': 'failed',
+        'duration_ms': int(duration_ms if duration_ms is not None
+                           else (state.get('elapsed_ms') or 0)),
+        'start_time': '',
+        'error': text,
+        'where': where,
+        'tags': [],
+        'annotations': [],
+        'doc': '',
+        'screenshots': [shot] if shot else [],
+        'artifacts': [],
+        'retry': 0,
+        'worker': None,
+        'steps': steps,
+        'env_error': is_env_error(text),
+    }
+
+
+def _debug_rows_fallback(handle):
+    """output.xml 没收全（调试失败被强杀）时，从失败现场补一条结果行。"""
+    pinned = handle.debug_failed
+    if pinned:
+        return [_debug_row_from_state(pinned.get('state'), error=pinned.get('error'),
+                                      duration_ms=pinned.get('duration_ms'))]
+    dbg = getattr(handle, 'debug', None)
+    if dbg is None:
+        return []
+    try:
+        live = dbg.state() or {}
+    except Exception:  # noqa: BLE001 - 状态文件读不到就按没有处理
+        return []
+    if live.get('status') != 'failed':
+        return []
+    # watcher 每 0.4 秒才看一次：失败后马上被结束的，这里兜底认出来
+    error = live.get('error') or '调试执行失败'
+    handle.debug_failed = {'error': error, 'state': live}
+    return [_debug_row_from_state(live, error=error)]
+
+
+def backfill_failed_row(run):
+    """老记录 / 收尾没赶上的：报告行空着但失败现场还在 → 从 state.json 补一行。
+
+    只认「状态 failed、results 为空、产物目录里还有 debug/state.json」的；
+    补完写回库，打开报告页时计数就能对上。返回是否补过。
+    """
+    if run is None or run.status != 'failed' or run.results():
+        return False
+    root = Path(run.artifacts_dir) if run.artifacts_dir else None
+    if root is None or not (root / 'debug' / 'state.json').is_file():
+        return False
+    try:
+        state = rundebug.DebugRun(run.id, None, {}, root).state() or {}
+    except Exception:  # noqa: BLE001 - 读不到现场就当没有，别把报告页拖垮
+        return False
+    if state.get('status') != 'failed':
+        return False
+    row = _debug_row_from_state(state, error=state.get('error') or run.error,
+                                duration_ms=run.duration_ms or None)
+    run.results_json = _dump_results(run.env() or {}, [row])
+    run.total = 1
+    run.passed = 0
+    run.failed = 1
+    run.skipped = 0
+    run.flaky = 0
+    db.session.commit()
+    return True
+
+
 def _keep_debug_failed(run, pinned):
     """沿用调试失败那一刻记下的结果（状态、错误原文、耗时）。"""
     run.status = 'failed'
@@ -1520,6 +1663,10 @@ def _persist(run, rows, started, handle, env=None):
     # 但 test_runs 表已经是既有的，加列不会自动迁移，只能塞进这个 JSON 列。
     # 读取侧兼容旧的纯数组格式，见 TestRun.results()。
     env = dict(env or {})
+    if not rows:
+        # 调试失败被强杀时 output.xml 是半截的，_rf_collect 只能返回空行：
+        # 用失败现场的状态补一条 failed 结果，别让报告变成「有失败但 0/0/0/0」。
+        rows = _debug_rows_fallback(handle)
     text = _dump_results(env, rows)
     if len(text.encode('utf-8')) > RESULTS_BUDGET:
         env['steps_trimmed'] = _trim_steps(rows)

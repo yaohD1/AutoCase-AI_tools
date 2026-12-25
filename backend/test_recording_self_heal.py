@@ -783,6 +783,189 @@ class RunOutcomeTest(unittest.TestCase):
         self.assertEqual(out['error'], '驱动没起来')
 
 
+class RequestTaskTest(SelfHealBase):
+    """「按你的想法修」：用户自己写需求 → 模型翻译成 draft 任务书，走同一条执行管线。"""
+
+    def _tasks(self):
+        with self.app.app_context():
+            return self_heal.list_tasks(self.run_id)
+
+    def _create(self, requirement='把点击改成 role=option', reply=None):
+        reply = reply or {
+            'label': '改点击定位', 'root_cause': '原定位命中了隐藏项', 'advice': '换成 role=option 的 xpath',
+            'evidence': ['页面只有一个 option'], 'patch': _patch(3), 'verify': '重跑确认第 1 步通过'}
+        seen = {}
+
+        def fake(app, model, system, payload, timeout):
+            seen['system'] = system
+            seen['payload'] = payload
+            seen['model'] = model
+            return reply
+
+        with mock.patch.object(self_heal, '_ask_model', fake), \
+                mock.patch.object(self_heal.debug_analysis, '_model', return_value='test/model'):
+            with self.app.app_context():
+                task = self_heal.create_task_from_request(self.app, self.run_id, requirement)
+        return task, seen
+
+    def test_request_builds_draft_with_real_diff_and_verify_plan(self):
+        task, seen = self._create()
+        self.assertEqual(task['status'], 'draft')
+        self.assertEqual(task['source'], 'request')
+        self.assertEqual(task['fix_index'], -1)
+        self.assertEqual(task['requirement'], '把点击改成 role=option')
+        self.assertEqual(task['model'], 'test/model')
+        self.assertEqual(task['brief']['title'], '改点击定位')
+        self.assertEqual(task['brief']['root_cause'], '原定位命中了隐藏项')
+        self.assertEqual(task['brief']['evidence'], ['页面只有一个 option'])
+        diff = task['brief']['diffs'][0]
+        self.assertEqual(diff['file'], self.case_rel)
+        self.assertIn('+    Click Element    xpath=', diff['unified'])
+        verify = task['brief']['verify']
+        self.assertEqual(verify['case_id'], 'rf|cases/demo.robot|日常运维菜单')
+        self.assertIn('第 1 步', verify['expect'])
+        self.assertEqual(verify['hint'], '重跑确认第 1 步通过')
+        self.assertEqual(task['brief']['risks'], [])
+        # 模型拿到：需求原文、分析结论、可写清单、当前磁盘原文（带行号）
+        self.assertEqual(seen['system'], self_heal.REQUEST_SYSTEM)
+        payload = seen['payload']
+        self.assertEqual(payload['requirement'], '把点击改成 role=option')
+        self.assertEqual(payload['writable_files'], [self.case_rel])
+        self.assertEqual(payload['analysis']['cause'], '定位失效')
+        self.assertEqual(payload['files'][0]['file'], self.case_rel)
+        self.assertEqual(payload['files'][0]['lines'][2],
+                         {'no': 3, 'text': '    Click Element    //span[text()="日常运维"]'})
+        self.assertEqual(payload['error'], 'ElementNotFound')
+        self.assertEqual(payload['previous_tasks'], [])
+        # 只读：文件一个字节都没动；任务书已落盘
+        self.assertEqual(self.case_file.read_bytes(), self.orig_bytes)
+        self.assertEqual([t['id'] for t in self._tasks()], [task['id']])
+
+    def test_request_reuses_draft_for_same_requirement_without_model_call(self):
+        task, _ = self._create()
+        with mock.patch.object(self_heal, '_ask_model', side_effect=AssertionError('不应重复调用')):
+            with self.app.app_context():
+                again = self_heal.create_task_from_request(self.app, self.run_id, '  把点击改成 role=option  ')
+        self.assertEqual(again['id'], task['id'])
+
+    def test_request_new_requirement_replaces_existing_draft(self):
+        first, _ = self._create()
+        second, _ = self._create('改成 role=menuitem', reply={
+            'label': '换 menuitem', 'root_cause': '菜单项角色是 menuitem', 'patch': _patch(3, REVISED_LINE)})
+        self.assertEqual(second['id'], first['id'])
+        self.assertEqual(second['requirement'], '改成 role=menuitem')
+        self.assertEqual(second['brief']['title'], '换 menuitem')
+        self.assertIn(REVISED_LINE, second['brief']['diffs'][0]['unified'])
+        drafts = [t for t in self._tasks() if t['status'] == 'draft']
+        self.assertEqual(len(drafts), 1)
+
+    def test_request_clarify_and_give_up_do_not_create_task(self):
+        for reply, expect in (({'clarify': '你想改第几步？'}, '你想改第几步'),
+                              ({'give_up': True, 'reason': '需要产品确认'}, '需要产品确认')):
+            with mock.patch.object(self_heal, '_ask_model', return_value=reply), \
+                    mock.patch.object(self_heal.debug_analysis, '_model', return_value='test/model'):
+                with self.app.app_context():
+                    with self.assertRaises(runner.RunnerError) as ctx:
+                        self_heal.create_task_from_request(self.app, self.run_id, '改一下')
+            self.assertIn(expect, str(ctx.exception))
+        self.assertEqual(self._tasks(), [])
+
+    def test_request_rejects_empty_requirement(self):
+        with self.app.app_context():
+            with self.assertRaises(runner.RunnerError):
+                self_heal.create_task_from_request(self.app, self.run_id, '   ')
+        self.assertEqual(self._tasks(), [])
+
+    def test_request_rejects_patch_outside_writable_files(self):
+        reply = {'label': '改别的文件', 'patch': {
+            'file': 'cases/other.robot',
+            'edits': [{'kind': 'replace', 'line': 1, 'before': 'x', 'after': 'y'}]}}
+        with mock.patch.object(self_heal, '_ask_model', return_value=reply), \
+                mock.patch.object(self_heal.debug_analysis, '_model', return_value='test/model'):
+            with self.app.app_context():
+                with self.assertRaises(runner.RunnerError) as ctx:
+                    self_heal.create_task_from_request(self.app, self.run_id, '改别的文件')
+        self.assertIn('可写清单', str(ctx.exception))
+        self.assertEqual(self._tasks(), [])
+
+    def test_request_rejects_patch_that_does_not_match_file(self):
+        bad = {'file': self.case_rel, 'edits': [{
+            'kind': 'replace', 'line': 3,
+            'before': '    Click Element    //span[text()="不存在"]', 'after': PATCH_LINE}]}
+        with mock.patch.object(self_heal, '_ask_model', return_value={'label': 'x', 'patch': bad}), \
+                mock.patch.object(self_heal.debug_analysis, '_model', return_value='test/model'):
+            with self.app.app_context():
+                with self.assertRaises(runner.RunnerError) as ctx:
+                    self_heal.create_task_from_request(self.app, self.run_id, '改定位')
+        self.assertIn('对不上', str(ctx.exception))
+        self.assertEqual(self._tasks(), [])
+        self.assertEqual(self.case_file.read_bytes(), self.orig_bytes)
+
+    def test_request_action_reply_builds_action_change_with_env_risk(self):
+        reply = {'label': '装库', 'root_cause': '缺库', 'advice': '安装 requests',
+                 'action': {'kind': 'install_library', 'name': 'requests', 'version': '2.32.3'}}
+        task, _ = self._create('装上 requests', reply=reply)
+        self.assertEqual(task['brief']['changes'][0]['kind'], 'install_library')
+        self.assertEqual(task['brief']['changes'][0]['action']['name'], 'requests')
+        self.assertTrue(any('工作区环境' in r['text'] for r in task['brief']['risks']))
+
+    def test_request_risky_patch_is_flagged_not_blocked(self):
+        # 用户要求删断言：照做，但风险规则要标出来（只提示，不拦）
+        reply = {'label': '删掉断言', 'advice': '按你的要求删掉这行断言', 'patch': {
+            'file': self.case_rel,
+            'edits': [{'kind': 'replace', 'line': 4,
+                       'before': "    Element Should Be Visible    //div[@id='x']", 'after': ''}]}}
+        task, _ = self._create('把第 4 行断言删掉', reply=reply)
+        self.assertTrue(any(r.get('kind') == 'removed_assert' for r in task['brief']['risks']))
+
+    def test_request_blocked_while_other_task_running(self):
+        self_heal._ACTIVE.add('ft-other')
+        self.addCleanup(self_heal._ACTIVE.discard, 'ft-other')
+        with self.app.app_context():
+            with self.assertRaises(runner.RunnerConflict):
+                self_heal.create_task_from_request(self.app, self.run_id, '改定位')
+
+    def test_request_requires_done_analysis(self):
+        self.analysis['status'] = 'running'
+        self._write_json(self.debug_dir / 'analysis.json', self.analysis)
+        with self.app.app_context():
+            with self.assertRaises(runner.RunnerError):
+                self_heal.create_task_from_request(self.app, self.run_id, '改定位')
+
+    def test_followup_from_request_keeps_requirement_and_negative_fix_index(self):
+        task, _ = self._create()
+        path = self_heal._task_file(self.debug_dir, task['id'])
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['status'] = 'fixed_with_followup'
+        data['result'] = {'outcome': 'fixed_with_followup', 'message': '原问题已解决，但仍有新失败',
+                          'resolved': True,
+                          'residual': {'status': 'failed', 'failed_step': {'no': 1, 'name': '点菜单'},
+                                       'error': '新失败'}}
+        self._write_json(path, data)
+        with mock.patch.object(self_heal, '_ask_model', return_value={
+                'label': '修新失败', 'advice': '改定位', 'root_cause': '新失败原因',
+                'patch': _patch(3, REVISED_LINE), 'verify': '重跑确认'}):
+            with self.app.app_context():
+                child = self_heal.continue_task(self.app, self.run_id, task['id'])
+        self.assertEqual(child['source'], 'followup')
+        self.assertEqual(child['fix_index'], -1)
+        self.assertEqual(child['requirement'], '把点击改成 role=option')
+
+    def test_request_task_runs_through_same_heal_loop(self):
+        task, _ = self._create('把点击改成 role=option')
+        seen = {}
+
+        def reviewer(app, model, system, payload, timeout):
+            seen['payload'] = payload
+            return {'verdict': 'approve', 'issues': [], 'risk_notes': []}
+
+        done = self._run(task['id'], run_case=lambda *a, **k: _passed(), ask=reviewer)
+        self.assertEqual(done['status'], 'passed')
+        self.assertEqual(done['attempts'][0]['source'], 'request')
+        self.assertEqual(seen['payload']['task']['requirement'], '把点击改成 role=option')
+        self.assertIn(PATCH_LINE, self.case_file.read_text(encoding='utf-8'))
+
+
 class FixTaskRouteTest(SelfHealBase):
 
     def setUp(self):
@@ -870,6 +1053,25 @@ class FixTaskRouteTest(SelfHealBase):
         res = self.client.post(self.base, json={'index': 0, 'note': '只改定位，别动等待'})
         self.assertEqual(res.status_code, 201)
         self.assertEqual(res.get_json()['note'], '只改定位，别动等待')
+
+
+    def test_from_requirement_route_creates_draft_and_rejects_empty(self):
+        with mock.patch.object(self_heal, '_ask_model', return_value={
+                'label': '改点击定位', 'root_cause': '定位失效', 'patch': _patch(3), 'verify': '重跑确认'}):
+            with mock.patch.object(self_heal.debug_analysis, '_model', return_value='test/model'):
+                res = self.client.post('%s/from-requirement' % self.base,
+                                       json={'requirement': '把点击改成 role=option'})
+        self.assertEqual(res.status_code, 201)
+        task = res.get_json()
+        self.assertEqual(task['source'], 'request')
+        self.assertEqual(task['status'], 'draft')
+        self.assertEqual(task['requirement'], '把点击改成 role=option')
+        self.assertEqual(task['brief']['diffs'][0]['file'], self.case_rel)
+
+        res = self.client.post('%s/from-requirement' % self.base, json={'requirement': '  '})
+        self.assertEqual(res.status_code, 400)
+        res = self.client.post('%s/from-requirement' % self.base, json={})
+        self.assertEqual(res.status_code, 400)
 
 
 if __name__ == '__main__':

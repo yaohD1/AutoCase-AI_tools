@@ -115,74 +115,172 @@
       </div>
     </div>
 
-    <!-- 超时 / 异常退出：没有浏览器现场可保，只说明原因；工具栏自动关闭前主窗口能看。 -->
-    <div v-if="state.status === 'timeout' || state.status === 'error'" class="rd-fail">
-      <span class="rd-fail-dot"></span>
-      <div class="rd-fail-body">
-        <div class="rd-fail-title">{{ statusText }}</div>
-        <div class="rd-fail-text">{{ state.error || '调试执行没有正常结束' }}</div>
-        <div class="rd-fail-hint">进程已收尾、浏览器已关闭；可以重新开始，或到「执行记录」查看本次结果。</div>
-      </div>
-    </div>
-
-    <!-- 失败摘要条：第一行标题 + 操作，第二行把报错原文完整摊开（不省略——真正的原因
-         往往在后半句，比如「Other element would receive the click…」）。点标题或报错
-         都能打开失败详情 / AI 分析浮层。 -->
-    <section v-if="state.status === 'failed'" class="rd-fail-strip">
-      <div class="rd-fail-strip-top">
-        <button type="button" class="rd-fail-strip-main"
-                :title="failTitle + ' · 点击查看失败详情和 AI 分析'"
-                :aria-label="'查看失败详情：' + failTitle"
-                @click="showAnalysisOverlay">
-          <span class="rd-diag-dot"></span>
-          <span class="rd-fail-strip-title">{{ failTitle }}</span>
-          <span v-if="diagTagText" class="rd-ai-tag rd-fail-strip-tag" :class="diagnosisTagClass">{{ diagTagText }}</span>
-          <span v-if="analysisLive" class="rd-fail-strip-live">{{ analysisLiveProgress }}</span>
+    <!-- 终态结果条：调试跑完（通过 / 失败 / 停止 / 超时 / 异常）都常驻这一条——结果、步骤计数
+         一眼看到，点「查看报告」在右侧浮窗里看完整报告（步骤明细、报错原文、失败截图、前置/
+         后置）。失败时保留原来那排「继续执行脚本 / 拾取 / AI 分析」，报错原文完整摊开不省略：
+         真正的原因往往在后半句（比如「Other element would receive the click…」）。 -->
+    <section v-if="isTerminal" class="rd-result" :class="'is-' + resultTone">
+      <div class="rd-result-top">
+        <button type="button" class="rd-result-main"
+                :title="resultTitle + ' · 点击查看测试报告'"
+                :aria-label="'查看测试报告：' + resultTitle"
+                @click="openReport">
+          <span class="rd-result-ico" aria-hidden="true">{{ resultIcon }}</span>
+          <span class="rd-result-title">{{ resultTitle }}</span>
+          <span v-if="state.status === 'failed' && diagTagText" class="rd-ai-tag rd-result-tag" :class="diagnosisTagClass">{{ diagTagText }}</span>
+          <span v-for="chip in reportChips" :key="chip.key" class="rd-result-chip" :class="'is-' + chip.key">{{ chip.text }}</span>
+          <span v-if="failedStepLabel" class="rd-result-step" :title="failedStepLabel">{{ failedStepLabel }}</span>
+          <span v-if="analysisLive" class="rd-result-live">{{ analysisLiveProgress }}</span>
         </button>
-        <div class="rd-fail-strip-acts">
+        <div class="rd-result-acts">
           <button v-if="canContinueFailed" type="button" class="rd-mini is-continue"
                   title="继续执行脚本" @click="togglePlay">继续执行脚本</button>
-          <button type="button" class="rd-mini" :class="{ 'is-warn': pickOn }"
+          <button v-if="state.status === 'failed'" type="button" class="rd-mini" :class="{ 'is-warn': pickOn }"
                   :disabled="!canPick" :title="pickHint" @click="togglePick">
             {{ pickOn ? '结束拾取' : '拾取' }}
           </button>
-          <button type="button" class="rd-mini primary" :title="analysisHint" @click="openOrRunAnalysis">
+          <button v-if="state.status === 'failed'" type="button" class="rd-mini primary" :title="analysisHint" @click="openOrRunAnalysis">
             <span v-if="!(analyzing || analysisRunning)" class="rd-ai-spark">✦</span>
             {{ analysisActionText }}
           </button>
+          <button type="button" class="rd-mini" :class="{ primary: state.status !== 'failed' }"
+                  title="查看本次调试的测试报告：步骤耗时、报错原文、失败截图、前置/后置"
+                  @click="openReport">查看报告</button>
         </div>
       </div>
-      <div class="rd-fail-strip-err" role="button" tabindex="0"
-           title="点击查看失败详情和 AI 分析"
-           @click="onFailErrorClick" @keydown.enter.prevent="showAnalysisOverlay">{{ rawErrorText }}</div>
+      <div v-if="resultErrorText" class="rd-result-err" role="button" tabindex="0"
+           title="点击查看测试报告"
+           @click="onResultErrorClick" @keydown.enter.prevent="openReport">{{ resultErrorText }}</div>
+      <div v-if="resultHintText" class="rd-result-hint">{{ resultHintText }}</div>
     </section>
 
-    <!-- AI 诊断浮层：非模态浮窗——不铺遮罩、不拦外部点击，开着它也能直接点「编辑」、
-         滚代码；按住标题栏可拖动。只有 × / Esc / 关闭按钮才会关掉它。 -->
+    <!-- 结果浮窗（测试报告 / AI 分析）：非模态浮窗——不铺遮罩、不拦外部点击，开着它也能直接
+         点「编辑」、滚代码；按住标题栏可拖动。只有 × / Esc / 关闭按钮才会关掉它。
+         通过 / 停止 / 超时只摆报告；失败时多一个「AI 分析」页签。 -->
     <Teleport to="body">
       <Transition name="rd-ai-modal">
-        <div v-if="analysisOpen" class="rd-ai-layer">
+        <div v-if="analysisOpen" class="rd-ai-layer" :class="{ 'is-dock-host': isDockWindow }">
         <div class="rd-ai-pos" :style="aiPosStyle">
-        <section ref="aiDialogEl" class="rd-ai-dialog" :class="{ 'is-live': analysisLive, 'is-dragging': aiDragging }" tabindex="-1" role="dialog" aria-modal="false"
+        <section ref="aiDialogEl" class="rd-ai-dialog" :class="['is-' + resultTone, { 'is-dock': isDockWindow, 'is-live': analysisLive && activeTab === 'ai', 'is-report': activeTab === 'report', 'is-dragging': aiDragging }]" tabindex="-1" role="dialog" aria-modal="false"
                  aria-labelledby="rd-ai-dialog-title" @keydown="onAiDialogKeydown">
-          <header class="rd-diag-head rd-ai-dialog-head" title="按住拖动浮窗" @mousedown="startAiDrag">
-            <div class="rd-diag-top">
+          <header class="rd-diag-head rd-ai-dialog-head" :title="isDockWindow ? '' : '按住拖动浮窗'" @mousedown="startAiDrag">
+            <div class="rd-ai-dialog-top">
               <span class="rd-diag-dot"></span>
-              <span id="rd-ai-dialog-title" class="rd-diag-title">{{ failTitle }}{{ state.browser === 'open' && !healVerifyStarted ? ' · 浏览器窗口还开着' : '' }}</span>
+              <span id="rd-ai-dialog-title" class="rd-diag-title">{{ resultTitle }}<span v-if="state.browser === 'open' && !healVerifyStarted" class="rd-diag-sub"> · 浏览器窗口还开着</span></span>
+              <!-- 双页签只在失败时出现：通过 / 停止 / 超时没有可分析的东西，看报告就够了。
+                   标题右侧做成分段控件，和操作按钮收在同一条 48px 头部里，不再单独占一行。 -->
+              <div v-if="showAiTab" class="rd-ai-tabs" role="tablist" aria-label="结果浮窗页签">
+                <button type="button" role="tab" class="rd-ai-tab" :class="{ 'is-on': activeTab === 'report' }"
+                        :aria-selected="activeTab === 'report'" @click="dialogTab = 'report'">测试报告</button>
+                <button type="button" role="tab" class="rd-ai-tab" :class="{ 'is-on': activeTab === 'ai' }"
+                        :aria-selected="activeTab === 'ai'" @click="dialogTab = 'ai'">
+                  <span class="rd-ai-spark" aria-hidden="true">✦</span>AI 分析
+                  <i v-if="analysisLive" class="rd-ai-tab-dot" aria-hidden="true"></i>
+                </button>
+              </div>
               <div class="rd-diag-acts">
-                <el-button v-if="analyzing || analysisRunning" size="small" plain loading disabled>分析中…</el-button>
-                <el-button v-else size="small" type="primary" plain :title="analysisHint" @click="analyzeFailure">
-                  <span v-if="!(analyzing || analysisRunning)" class="rd-ai-spark">✦</span>
-                  {{ analysis ? '重新分析' : 'AI 分析' }}
-                </el-button>
-                <button type="button" class="rd-sh-x" title="关闭" aria-label="关闭失败详情"
+                <template v-if="activeTab === 'ai'">
+                  <el-button v-if="analyzing || analysisRunning" size="small" plain loading disabled>分析中…</el-button>
+                  <el-button v-else size="small" type="primary" plain :title="analysisHint" @click="analyzeFailure">
+                    <span v-if="!(analyzing || analysisRunning)" class="rd-ai-spark">✦</span>
+                    {{ analysis ? '重新分析' : 'AI 分析' }}
+                  </el-button>
+                </template>
+                <button type="button" class="rd-sh-x" title="关闭" aria-label="关闭结果浮窗"
                         @click="closeAnalysisOverlay">×</button>
               </div>
             </div>
-            <div class="rd-diag-hint">{{ failHint }}</div>
           </header>
 
-        <div class="rd-diag-body">
+        <div v-if="activeTab === 'report'" class="rd-diag-body">
+
+          <!-- 测试报告页签：步骤明细、报错原文、失败截图、前置/后置，数据全来自调试现场
+               （state.json 快照），不额外发请求。 -->
+          <div class="rd-rep rd-ai-result-in">
+            <section class="rd-rep-hero" :class="'is-' + resultTone">
+              <span class="rd-rep-hero-ico" aria-hidden="true">{{ resultIcon }}</span>
+              <div class="rd-rep-hero-main">
+                <div class="rd-rep-hero-line">
+                  <span class="rd-rep-hero-title">{{ resultTitle }}</span>
+                  <span v-for="chip in reportChips" :key="chip.key" class="rd-rep-chip" :class="'is-' + chip.key">{{ chip.text }}</span>
+                </div>
+                <div class="rd-rep-hero-name" :title="state.test">{{ state.test || '（未命名用例）' }}</div>
+                <div class="rd-rep-hero-meta">
+                  <span v-if="elapsedText">耗时 {{ elapsedText }}</span>
+                  <span v-if="reportRangeText">{{ reportRangeText }}</span>
+                  <span v-if="state.file" class="rd-rep-hero-file" :title="state.file">{{ state.file }}</span>
+                </div>
+              </div>
+            </section>
+
+            <section v-if="resultErrorText" class="rd-rep-sec">
+              <div class="rd-rep-sec-head">
+                <span class="rd-rep-sec-title">报错原文</span>
+                <button type="button" class="rd-mini" title="复制报错原文"
+                        @click="copyCommand(state.error || resultErrorText, '已复制报错原文')">复制</button>
+              </div>
+              <div class="rd-rep-err">{{ resultErrorText }}</div>
+            </section>
+
+            <section v-if="shotUrl && !shotBroken" class="rd-rep-sec">
+              <div class="rd-rep-sec-head">
+                <span class="rd-rep-sec-title">失败截图</span>
+                <span class="rd-rep-sec-note">点击看大图</span>
+              </div>
+              <button type="button" class="rd-rep-shot" title="点击在当前窗口查看大图" @click="openShotViewer(0)">
+                <img :src="shotUrl" alt="失败截图" @error="shotBroken = true" />
+              </button>
+            </section>
+
+            <section v-if="reportSteps.length" class="rd-rep-sec">
+              <div class="rd-rep-sec-head">
+                <span class="rd-rep-sec-title">步骤明细</span>
+                <span class="rd-rep-sec-note">点步骤跳到代码对应行</span>
+              </div>
+              <ol class="rd-rep-steps">
+                <li v-for="step in reportSteps" :key="step.no">
+                  <button type="button" class="rd-rep-step" :class="['is-' + step.tone, { 'is-static': !step.lineno }]"
+                          :title="step.tip" @click="jumpToStep(step)">
+                    <span class="rd-rep-step-mark" aria-hidden="true">{{ step.mark }}</span>
+                    <span class="rd-rep-step-no">{{ step.no }}</span>
+                    <span class="rd-rep-step-name">{{ step.name }}</span>
+                    <span class="rd-rep-step-bar" aria-hidden="true"><i :style="{ width: step.barWidth }"></i></span>
+                    <span class="rd-rep-step-ms">{{ step.msText }}</span>
+                  </button>
+                  <div v-if="step.error" class="rd-rep-step-err">{{ step.error }}</div>
+                </li>
+              </ol>
+            </section>
+
+            <section v-if="reportStages.length" class="rd-rep-sec">
+              <div class="rd-rep-sec-head">
+                <span class="rd-rep-sec-title">前置 / 后置</span>
+              </div>
+              <ul class="rd-rep-stages">
+                <li v-for="(st, si) in reportStages" :key="si" class="rd-rep-stage" :class="'is-' + st.tone">
+                  <div class="rd-rep-stage-row">
+                    <span class="rd-rep-stage-mark" aria-hidden="true">{{ st.mark }}</span>
+                    <span class="rd-rep-stage-label">{{ st.label }}</span>
+                    <span class="rd-rep-stage-name" :title="st.name">{{ st.name }}</span>
+                    <span class="rd-rep-stage-ms">{{ st.msText }}</span>
+                  </div>
+                  <div v-if="st.issues.length" class="rd-rep-stage-issues">
+                    <div class="rd-rep-stage-issues-k">{{ st.issueLabel }} {{ st.issueCount }} 处</div>
+                    <div v-for="(it, ii) in st.issues" :key="ii" class="rd-rep-stage-issue" :title="it.message">
+                      <span class="rd-rep-stage-issue-name">{{ it.keyword }}</span>
+                      <span v-if="it.count > 1" class="rd-rep-stage-issue-n">×{{ it.count }}</span>
+                      <span class="rd-rep-stage-issue-msg">{{ it.message }}</span>
+                    </div>
+                  </div>
+                </li>
+              </ul>
+            </section>
+          </div>
+        </div>
+
+        <!-- AI 分析页签：内容不变，只是从浮窗正文挪进页签里。 -->
+        <div v-else class="rd-diag-body rd-ai-pane">
+            <div v-if="resultHintText" class="rd-diag-hint rd-ai-hint">{{ resultHintText }}</div>
           <!-- AI 分析的头行：状态标签、模型/耗时、失败截图缩略图；不再和失败标题抢一行 -->
           <header v-if="analysis || analyzing" class="rd-ai-head">
             <span class="rd-ai-title">✦ AI 分析</span>
@@ -418,12 +516,36 @@
               </div>
             </div>
           </div>
+
+          <!-- 用户自己的修复需求：不局限于 AI 给的改法。模型据此生成任务书（只读），确认后才走同一条自愈管线。 -->
+          <div v-if="canRequestTask" class="rd-ai-req">
+            <div class="rd-ai-req-head">
+              <span class="rd-ai-req-title">✎ 按你的想法修</span>
+              <span class="rd-ai-req-sub">不局限于上面的改法：写下你的需求，AI 生成任务书，确认后才会改文件</span>
+            </div>
+            <textarea v-model="requestText" class="rd-ai-req-input" rows="2" maxlength="500"
+                      :disabled="requestBusy"
+                      placeholder="比如：不要改测试数据，先确认第 3 步的 IMSI 是否已存在；或：这步应该先等列表加载完再断言"
+                      @input="requestError = ''"
+                      @keydown.ctrl.enter.prevent="createRequestTask()"
+                      @keydown.meta.enter.prevent="createRequestTask()"></textarea>
+            <div class="rd-ai-req-foot">
+              <span v-if="requestError" class="rd-ai-req-err" role="alert">{{ requestError }}</span>
+              <span v-else class="rd-ai-req-tip">Ctrl + Enter 生成 · 任务书只读，确认后才执行，改坏了可撤销</span>
+              <button type="button" class="rd-mini primary rd-ai-req-btn"
+                      :disabled="!canRequestNow || requestBusy" :title="requestHint"
+                      @click="createRequestTask()">
+                <span v-if="requestBusy" class="rd-btn-spin" aria-hidden="true"></span>{{ requestBusy ? 'AI 生成中…' : '生成任务书' }}
+              </button>
+            </div>
+          </div>
         </div>
 
           <footer class="rd-ai-dialog-foot">
-            <span v-if="analysisLive" class="rd-ai-live-foot-note">收起后分析会在后台继续</span>
-            <button v-if="canJumpToFailureLine" type="button" class="rd-mini" @click="jumpToFailureLine">定位到代码</button>
-            <button type="button" class="rd-mini primary" @click="closeAnalysisOverlay">{{ analysisLive ? '收起' : '关闭' }}</button>
+            <span v-if="activeTab === 'ai' && analysisLive" class="rd-ai-live-foot-note">收起后分析会在后台继续</span>
+            <button v-if="activeTab === 'ai' && canJumpToFailureLine" type="button" class="rd-mini" @click="jumpToFailureLine">定位到代码</button>
+            <button v-if="activeTab === 'report' && failedStepLineno" type="button" class="rd-mini" @click="jumpToFailedStep">定位到失败行</button>
+            <button type="button" class="rd-mini primary" @click="closeAnalysisOverlay">{{ activeTab === 'ai' && analysisLive ? '收起' : '关闭' }}</button>
           </footer>
         </section>
         </div>
@@ -447,7 +569,9 @@
             <span class="rd-sh-chip" :class="'is-' + activeTask.status">{{ taskStatusText(activeTask.status) }}</span>
             <span class="rd-sh-name" :title="(activeTask.brief && activeTask.brief.title) || ''">{{ (activeTask.brief && activeTask.brief.title) || '修复' }}</span>
             <span class="rd-sh-meta">
-              <template v-if="activeTask.model">{{ activeTask.model }} · </template>第 {{ activeTask.fix_index + 1 }} 条改法
+              <template v-if="activeTask.model">{{ activeTask.model }} · </template>
+              <template v-if="activeTask.fix_index >= 0">第 {{ activeTask.fix_index + 1 }} 条改法</template>
+              <template v-else>按你的需求生成</template>
               <template v-if="activeTask.source === 'followup'"> · 后续任务书</template>
               <template v-if="activeTask.elapsed"> · {{ taskElapsedText(activeTask.elapsed) }}</template>
             </span>
@@ -461,6 +585,10 @@
           <!-- ① 任务书：只读预览，确认后才改文件 -->
           <div v-if="activeTask.status === 'draft'" class="rd-sh-scroll">
             <div class="rd-sh-body">
+              <div v-if="activeTask.source === 'request' && activeTask.requirement" class="rd-sh-block">
+                <div class="rd-sh-label">你的需求</div>
+                <p class="rd-sh-req">{{ activeTask.requirement }}</p>
+              </div>
               <div class="rd-sh-block">
                 <div class="rd-sh-label">根因</div>
                 <p class="rd-sh-text">{{ activeTask.brief.root_cause || '（没有记录根因）' }}</p>
@@ -664,7 +792,7 @@
           <!-- 底部操作固定：弹窗正文再长也不会把「执行修复 / 放弃」顶出屏幕。 -->
           <footer class="rd-sh-foot">
             <template v-if="activeTask.status === 'draft'">
-              <div class="rd-sh-note">
+              <div v-if="activeTask.source !== 'request'" class="rd-sh-note">
                 <input v-model="taskNote" class="rd-sh-note-input" type="text" maxlength="500"
                        placeholder="补充要求（可选）：比如只改定位，不要动等待逻辑" @keyup.enter="startTask(activeTask)" />
               </div>
@@ -1459,6 +1587,15 @@ const workspace = computed(() => route.query.workspace || '')
 // 真正的难点不是第一次摆位，而是脚本自己会把浏览器撑满——被测项目的登录前置里就有
 // Maximize Browser Window。所以摆位是幂等的，refresh 之后按节流反复调，被撑大就按回去。
 const isDockWindow = computed(() => route.query.dock === '1')
+// 调试栏窗口（dock=1）和系统调试页共用本组件，但弹窗是两套皮肤：给 <html> 打一个宿主
+// 标记，CSS 用 html[data-rd-host="dock"] 单独写调试栏的样式——改系统页的浮窗就不会再
+// 带到调试栏里（弹窗 Teleport 到 body，挂在组件根节点上的 class 管不到它）。
+function syncHostMark(dock) {
+  const root = document.documentElement
+  if (dock) root.dataset.rdHost = 'dock'
+  else if (root.dataset.rdHost === 'dock') delete root.dataset.rdHost
+}
+watch(isDockWindow, syncHostMark, { immediate: true })
 const dockOpening = ref(false)
 const dockWin = ref(null)
 const DOCK_RATIO_STORE_KEY = 'ac-dock-ratio'
@@ -1773,9 +1910,32 @@ function pumpDock(tries, forceRaise = false) {
 // 又不至于每秒都去碰 SetWindowPos。守护只静默摆位（不带 raise），不抢前台。
 // 只有「正在跑」才收起——那时用户要看被测页面。任何停下来的状态（暂停、失败、断点、
 // 跑完）都自动展开：停住却只剩一条竖轨，用户根本不知道脚本卡在哪、为什么停。
+//
+// 但收起 / 展开会同时挪被测浏览器窗口（running 时浏览器铺满，停下来缩回 62%），
+// 所以不能拿一次轮询的结果直接切：state.json 偶发读失败、或旧响应晚到，都可能让
+// status 抖一拍（running → starting → running），浏览器窗口就会在两个尺寸之间来回跳。
+// 这里只认稳定态，并且等 400ms 确认后才真正收起/展开；starting 这类过渡态直接忽略。
+const DOCK_SETTLED_STATUSES = new Set(['running', 'paused', 'breakpoint', 'failed', 'done', 'stopped', 'timeout', 'error'])
+let dockCollapseTimer = null
+function cancelDockCollapse() {
+  if (dockCollapseTimer) {
+    clearTimeout(dockCollapseTimer)
+    dockCollapseTimer = null
+  }
+}
 watch(() => state.value.status, (status) => {
   if (!dockArmed || !isDockWindow.value) return
-  setDockCollapsed(status === 'running')
+  if (!DOCK_SETTLED_STATUSES.has(status)) return
+  const next = status === 'running'
+  cancelDockCollapse()
+  if (next === dockCollapsed.value) return
+  dockCollapseTimer = setTimeout(() => {
+    dockCollapseTimer = null
+    if (!dockArmed || !isDockWindow.value) return
+    const now = state.value.status
+    if (!DOCK_SETTLED_STATUSES.has(now)) return
+    setDockCollapsed(now === 'running')
+  }, 400)
 })
 
 function guardDock() {
@@ -1896,6 +2056,7 @@ function closeDock() {
   const id = runId.value
   dockArmed = false
   dockAutoCloseArmed = false
+  cancelDockCollapse()
   api.closeDockPanel(id).catch(() => {})
   api.undockDebug(id).catch(() => {})
   // --app 窗口不是 window.open 开的，close 可能被拒；上面那条终止进程才是主路径，
@@ -1951,6 +2112,8 @@ const analysis = computed(() => state.value.analysis || null)
 const analyzing = ref(false)
 // 诊断内容默认收在当前窗口的浮层里，页面打开时先让代码区完整显示。
 const analysisOpen = ref(false)
+// 结果浮窗的页签：'report' 测试报告 / 'ai' AI 分析。只有失败时才有 AI 页签（见 activeTab）。
+const dialogTab = ref('report')
 const aiDialogEl = ref(null)
 let aiOverlayTrigger = null
 const shotViewer = ref({ open: false, urls: [], index: 0 })
@@ -2166,11 +2329,11 @@ function showAnalysisOverlay() {
   nextTick(() => aiDialogEl.value?.focus?.())
 }
 
-// 报错原文要能选中复制：拖选文字时别顺手把详情浮层点开。
-function onFailErrorClick() {
+// 报错原文要能选中复制：拖选文字时别顺手把结果浮窗点开。
+function onResultErrorClick() {
   const sel = window.getSelection ? String(window.getSelection() || '') : ''
   if (sel) return
-  showAnalysisOverlay()
+  openReport()
 }
 
 function closeAnalysisOverlay() {
@@ -2204,6 +2367,7 @@ const aiPosStyle = computed(() => (
 let aiDrag = null
 
 function startAiDrag(event) {
+  if (isDockWindow.value) return
   if (event.button !== 0) return
   const target = event.target
   // 标题栏里的按钮（重新分析 / 关闭）不触发拖动。
@@ -2256,6 +2420,7 @@ function resetAiPos() {
 }
 
 function openOrRunAnalysis() {
+  dialogTab.value = 'ai'
   showAnalysisOverlay()
   if (!analysis.value || analysis.value.status === 'failed') analyzeFailure()
 }
@@ -2517,6 +2682,7 @@ async function analyzeFailure() {
   localAnalysisStartedAt.value = Date.now()
   analysisClockNow.value = localAnalysisStartedAt.value
   analyzing.value = true
+  dialogTab.value = 'ai'
   showAnalysisOverlay()
   aiDetailOpen.value = false
   try {
@@ -2545,6 +2711,10 @@ const taskExpanded = ref({})
 const keptTaskIds = ref([])
 let taskPollTimer = null
 let tasksForRun = ''
+// 「按你的想法修」：用户自己写修复需求 → AI 生成任务书（只读，确认后走同一条自愈管线）。
+const requestText = ref('')
+const requestBusy = ref(false)
+const requestError = ref('')
 
 const TASK_TERMINAL = ['passed', 'rolled_back', 'cancelled', 'applied_unverified', 'fixed_with_followup', 'failed']
 const TASK_STATUS_TEXT = {
@@ -2606,6 +2776,15 @@ const taskHint = computed(() => {
   if (editing.value && dirty.value) return '当前有未保存的编辑草稿，先保存或取消编辑再生成'
   return '生成任务书：先看真实 diff 和验证方式，确认后才改文件'
 })
+// 「按你的想法修」：分析完成后才显示输入框；调试在跑或有未保存草稿时不能生成。
+const canRequestTask = computed(() => !!analysis.value && analysis.value.status === 'done' && !analysisLive.value)
+const canRequestNow = computed(() => canApplyFix.value && !(editing.value && dirty.value) && !!requestText.value.trim())
+const requestHint = computed(() => {
+  if (!canApplyFix.value) return '调试正在执行，先暂停或停止再生成任务书'
+  if (editing.value && dirty.value) return '当前有未保存的编辑草稿，先保存或取消编辑再生成任务书'
+  if (!requestText.value.trim()) return '先写下你的修复需求，再生成任务书'
+  return 'AI 按你的需求生成任务书（只读）：先看 diff 和验证方式，确认后才会改文件'
+})
 
 function upsertTask(task) {
   if (!task || !task.id) return
@@ -2662,6 +2841,42 @@ async function createTask(index, note) {
   }
 }
 
+// 用户自己写需求 → AI 生成任务书（只读）。requirement 传字符串时是「再试一次」复用原需求。
+async function createRequestTask(requirement) {
+  if (!runId.value || requestBusy.value) return
+  const fromInput = typeof requirement !== 'string'
+  const text = (fromInput ? requestText.value : requirement).trim()
+  if (!text) {
+    ElMessage.warning('先写下你的修复需求')
+    return
+  }
+  if (!canApplyFix.value) {
+    ElMessage.warning('调试正在执行，先暂停或停止再生成任务书')
+    return
+  }
+  if (editing.value && dirty.value) {
+    ElMessage.warning('当前有未保存的编辑草稿，先保存或取消编辑再生成任务书')
+    return
+  }
+  requestBusy.value = true
+  requestError.value = ''
+  try {
+    const { data } = await api.createRequestFixTask(runId.value, { requirement: text })
+    if (!data || !data.id) throw new Error('生成任务书失败')
+    upsertTask(data)
+    activeTaskId.value = data.id
+    taskNote.value = data.note || ''
+    if (fromInput) requestText.value = ''
+    ElMessage.success('已按你的需求生成任务书，确认后才会执行')
+  } catch (error) {
+    const msg = errorText(error)
+    if (fromInput) requestError.value = msg
+    else ElMessage.error(msg)
+  } finally {
+    requestBusy.value = false
+  }
+}
+
 async function startTask(task) {
   if (!task || !runId.value || task.status !== 'draft' || taskBusy.value) return
   if (!canApplyFix.value) {
@@ -2681,7 +2896,7 @@ async function startTask(task) {
   try {
     let cur = task
     const note = (taskNote.value || '').trim()
-    if (note !== (task.note || '')) {
+    if (task.source !== 'request' && note !== (task.note || '')) {
       // 补充要求通过同一个 draft 写回：后端复用未开始的任务书并更新 note，不会新建任务。
       const { data } = await api.createFixTask(runId.value, { index: task.fix_index, note })
       if (data && data.id) { cur = data; upsertTask(data) }
@@ -2752,6 +2967,8 @@ async function rollbackTask(task) {
 
 async function retryTask(task) {
   if (!task) return
+  // fix_index < 0 的是「按你的需求」生成的任务书（含它的后续任务书）：按原需求重新生成一份
+  if (task.fix_index < 0) return createRequestTask(task.requirement || task.note || '')
   await createTask(task.fix_index, task.note || '')
 }
 
@@ -2927,6 +3144,7 @@ function attemptsLabel(task) {
 function attemptSourceText(source) {
   if (source === 'revision') return 'AI 修订'
   if (source === 'followup') return '后续任务书'
+  if (source === 'request') return '按你的需求'
   return '任务书初版'
 }
 function taskResultTitle(task) {
@@ -3195,6 +3413,200 @@ const statusText = computed(() => {
   return STATUS_TEXT[status] || status
 })
 
+// ---------- 测试报告（终态结果条 + 结果浮窗的报告页签） ----------
+// 数据全来自调试现场 state.json：steps 带每步状态 / 耗时 / 行号 / 报错，elapsed_ms 与
+// started_at / finished_at 是收尾时落的总账，stage_trace 是前置 / 后置。轮询本来就把
+// 这些带回来了，报告只是把它们摊开给人看，不额外发请求。
+const TERMINAL_STATUSES = ['done', 'failed', 'stopped', 'timeout', 'error']
+const isTerminal = computed(() => TERMINAL_STATUSES.includes(state.value.status))
+// 通过=绿，失败 / 超时 / 异常=红，手动停止=灰。
+const resultTone = computed(() => {
+  const s = state.value.status
+  if (s === 'done') return 'ok'
+  if (s === 'stopped') return 'muted'
+  return 'bad'
+})
+const resultIcon = computed(() => {
+  const s = state.value.status
+  if (s === 'done') return '✓'
+  if (s === 'failed') return '✕'
+  if (s === 'stopped') return '■'
+  if (s === 'timeout') return '⏱'
+  if (s === 'error') return '!'
+  return '·'
+})
+const resultTitle = computed(() => {
+  const s = state.value.status
+  if (s === 'done') return '通过'
+  if (s === 'failed') return failTitle.value
+  if (s === 'stopped') return '已停止'
+  if (s === 'timeout') return '执行超时'
+  if (s === 'error') return '执行异常'
+  return statusText.value
+})
+const reportCounts = computed(() => {
+  const steps = state.value.steps || []
+  let passed = 0
+  let failed = 0
+  let notRun = 0
+  for (const item of steps) {
+    if (item.status === 'ok') passed += 1
+    else if (item.status === 'failed') failed += 1
+    else notRun += 1
+  }
+  return { passed, failed, notRun, total: steps.length }
+})
+// 摘要条 / 报告头的小胶囊：只摆非零项，通过 5 · 失败 1 · 未执行 3。
+const reportChips = computed(() => {
+  const c = reportCounts.value
+  const list = []
+  if (c.passed) list.push({ key: 'ok', text: `通过 ${c.passed}` })
+  if (c.failed) list.push({ key: 'bad', text: `失败 ${c.failed}` })
+  if (c.notRun) list.push({ key: 'skip', text: `未执行 ${c.notRun}` })
+  return list
+})
+const failedStepInfo = computed(() => (state.value.steps || [])
+  .find(item => item.status === 'failed') || null)
+const failedStepLabel = computed(() => {
+  const step = failedStepInfo.value
+  return step ? String(step.name || '').trim() : ''
+})
+const failedStepLineno = computed(() => Number(failedStepInfo.value?.lineno) || 0)
+// 失败 / 超时 / 异常把报错原文摆出来；通过和手动停止没有「报错」可摆。
+const resultErrorText = computed(() => {
+  const s = state.value.status
+  if (s === 'stopped' || s === 'done') return ''
+  if (s === 'failed') return rawErrorText.value
+  return String(state.value.error || '').trim() || '调试执行没有正常结束'
+})
+const resultHintText = computed(() => {
+  const s = state.value.status
+  if (s === 'failed') {
+    if (healVerifyStarted.value) return failHint.value
+    // 只有明确 closed 才算现场收尾；老状态文件没有 browser 字段时按「还在」处理，和「继续执行脚本」按钮的判断一致。
+    if (state.value.browser === 'closed') {
+      return '失败现场已收尾（浏览器已关闭）；点「重新开始」可以再跑一次，历史记录在「执行记录」里。'
+    }
+    return failHint.value
+  }
+  if (s === 'stopped') return '已手动停止，浏览器已关闭；已执行到的步骤留在测试报告里。'
+  if (s === 'timeout' || s === 'error') {
+    return '进程已收尾、浏览器已关闭；可以重新开始，或到「执行记录」查看本次结果。'
+  }
+  return ''
+})
+// 起止时间只取时分秒：日期对一次调试没意义，反而把一行撑满。
+function clockText(value) {
+  const m = String(value || '').trim().match(/(\d{2}:\d{2}:\d{2})/)
+  return m ? m[1] : ''
+}
+const reportRangeText = computed(() => {
+  const a = clockText(state.value.started_at)
+  const b = clockText(state.value.finished_at)
+  if (a && b) return `${a} → ${b}`
+  return a || b || ''
+})
+// 报告里的步骤行：状态点、序号、名字、相对耗时条、耗时；失败步下面再摊开它自己的报错。
+const reportSteps = computed(() => {
+  const steps = state.value.steps || []
+  let maxMs = 0
+  for (const item of steps) {
+    const ms = Number(item.ms)
+    if (Number.isFinite(ms) && ms > maxMs) maxMs = ms
+  }
+  return steps.map(item => {
+    const ms = Number(item.ms)
+    const hasMs = item.ms != null && Number.isFinite(ms) && ms >= 0
+    const tone = item.status === 'ok' ? 'ok'
+      : item.status === 'failed' ? 'bad'
+        : item.status === 'running' ? 'run' : 'skip'
+    const mark = tone === 'ok' ? '✓' : tone === 'bad' ? '✕' : tone === 'run' ? '▶' : '·'
+    const statusWord = tone === 'ok' ? '已完成' : tone === 'bad' ? '失败' : tone === 'run' ? '执行中' : '未执行'
+    const parts = [`第 ${item.no} 步`, statusWord]
+    if (item.lineno) parts.push(`第 ${item.lineno} 行`)
+    if (item.name) parts.push(item.name)
+    if (hasMs) parts.push(msText(ms))
+    if (item.lineno) parts.push('点击跳到代码对应行')
+    return {
+      no: item.no,
+      name: item.name || `第 ${item.no} 步`,
+      lineno: Number(item.lineno) || 0,
+      tone,
+      mark,
+      msText: hasMs ? msText(ms) : '',
+      barWidth: hasMs && maxMs > 0 ? `${Math.max(3, Math.round((ms / maxMs) * 100))}%` : '0%',
+      error: item.status === 'failed' ? String(item.error || '').trim() : '',
+      tip: parts.join(' · '),
+    }
+  })
+})
+const STAGE_LABEL = {
+  suite_setup: '套件前置', test_setup: '用例前置',
+  suite_teardown: '套件后置', test_teardown: '用例后置',
+}
+// 前置 / 后置阶段的摘要（listener 写在 state.json 的 stage_trace）：耗时 + 被忽略的失败。
+const reportStages = computed(() => {
+  const list = Array.isArray(state.value.stage_trace) ? state.value.stage_trace : []
+  return list.filter(block => block && typeof block === 'object').map(block => {
+    const status = String(block.status || '').toUpperCase()
+    const raw = Array.isArray(block.issues) ? block.issues : []
+    const issues = raw.slice(0, 3).map(issue => ({
+      keyword: String(issue.keyword || ''),
+      count: Number(issue.count) || 1,
+      message: String(issue.message || '').trim(),
+    }))
+    const ms = Number(block.ms)
+    return {
+      label: STAGE_LABEL[block.stage] || String(block.stage || '阶段'),
+      name: String(block.name || ''),
+      tone: status === 'PASS' ? 'ok' : 'bad',
+      mark: status === 'PASS' ? '✓' : '✕',
+      msText: block.ms != null && Number.isFinite(ms) ? msText(ms) : '',
+      issueCount: raw.length,
+      issues,
+      issueLabel: status === 'PASS' ? '阶段内失败被忽略' : '阶段内失败',
+    }
+  })
+})
+// 只有失败才有可分析的东西：通过 / 停止 / 超时 / 异常不摆「AI 分析」页签。
+const showAiTab = computed(() => state.value.status === 'failed')
+const activeTab = computed(() => (dialogTab.value === 'ai' && showAiTab.value ? 'ai' : 'report'))
+function openReport() {
+  dialogTab.value = 'report'
+  showAnalysisOverlay()
+}
+// 点报告里的某一步：收起浮窗（别挡住代码）→ 滚到那一行。
+function jumpToStep(step) {
+  const lineNo = Number(step && step.lineno) || 0
+  if (!lineNo) return
+  closeAnalysisOverlay()
+  nextTick(() => {
+    const box = codeEl.value
+    const line = box?.querySelector(`[data-line="${lineNo}"]`)
+    if (line && box) smoothScroll(line, box)
+  })
+}
+function jumpToFailedStep() {
+  jumpToStep(failedStepInfo.value)
+}
+// 跑完自动弹测试报告：只有本页亲眼看着它跑（还没结束过）才弹——刷新后停在终态的老记录
+// 不抢屏，摘要条上的「查看报告」随时能点开。拼接用的调试栏窗口不弹：它跑完自己就关，
+// 报告留给主窗口。
+let sawLiveRun = false
+function maybeAutoOpenReport() {
+  if (!isRunEnded()) {
+    sawLiveRun = true
+    return
+  }
+  if (!sawLiveRun) return
+  sawLiveRun = false
+  if (isDockWindow.value || !pageActive) return
+  if (analysisOpen.value) return
+  // 自愈任务接管期间（执行修复会主动收掉旧现场）不抢屏：任务书弹窗才是主角。
+  if (healVerifyStarted.value || fixTasks.value.some(t => t.status === 'running')) return
+  openReport()
+}
+
 // 当前步：失败时停在失败那一步，运行时是正在执行的那一步。
 const currentStep = computed(() => {
   const no = state.value.current
@@ -3434,6 +3846,8 @@ function apply(data) {
     breaks.value = new Set(data.breaks)
     breaksLoaded = true
   }
+  // 跑完（浏览器已关、这次调试真的结束了）自动把测试报告摆出来。
+  maybeAutoOpenReport()
 }
 
 // ---------- 切 run：keep-alive 缓存下不能只换 URL ----------
@@ -3475,6 +3889,8 @@ function resetRunView() {
   localAnalysisStartedAt.value = 0
   analysisLiveSeenAt.value = 0
   analysisOpen.value = false
+  dialogTab.value = 'report'
+  sawLiveRun = false
   aiPos.value = { x: 0, y: 0 }
   aiDetailOpen.value = false
   shotViewer.value = { open: false, urls: [], index: 0 }
@@ -3528,13 +3944,20 @@ async function syncRun(id = runId.value, options = {}) {
   }
 }
 
+let refreshSeq = 0
+let refreshAppliedSeq = 0
 async function refresh(targetRunId = runId.value) {
   const id = targetRunId
   if (!id) return null
+  const seq = ++refreshSeq
   try {
     const { data } = await api.getDebugRun(id)
     // 旧 run 的响应晚到：页面已经切到新 run 时直接丢掉，别把旧画面盖回来。
     if (runId.value !== id) return null
+    // 同一 run 的轮询 300ms 一次、请求可能重叠：先发后到的旧响应不能盖掉已经应用过的
+    // 新快照，否则 status 会来回抖（调试栏收起/展开，被测窗口跟着忽宽忽窄）。
+    if (seq < refreshAppliedSeq) return null
+    refreshAppliedSeq = seq
     apply(data)
     maybeCloseFinishedDock()
     guardDock()
@@ -4098,6 +4521,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   pageActive = false
+  cancelDockCollapse()
   stopDockResize()
   stopPoll()
   stopTaskPoll()
@@ -4107,6 +4531,8 @@ onDeactivated(() => {
 onBeforeUnmount(() => {
   pageActive = false
   syncSeq += 1
+  if (document.documentElement.dataset.rdHost === 'dock') delete document.documentElement.dataset.rdHost
+  cancelDockCollapse()
   leavePreview()
   document.removeEventListener('click', onPickDocClick, true)
   window.removeEventListener('storage', onDockRatioStorage)
@@ -4294,56 +4720,25 @@ html[data-theme="dark"] .rd-page {
 .rd-pause-text { margin-top: 2px; font-size: 12px; color: var(--muted); line-height: 1.55; }
 .rd-pause-acts { margin-left: auto; flex: none; display: flex; gap: 6px; }
 
-.rd-fail {
-  display: flex;
-  gap: 10px;
-  flex: none;
-  padding: 10px 16px;
-  background: var(--danger-soft);
-  border-bottom: 1px solid var(--line-soft);
-}
-.rd-fail-dot { width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; background: var(--danger); flex: none; }
-.rd-fail-body { min-width: 0; }
-.rd-fail-title { font-size: 13px; font-weight: 600; color: var(--danger); }
-.rd-fail-text { margin-top: 2px; font-size: 12.5px; color: var(--ink-2); font-family: var(--mono, ui-monospace, monospace); word-break: break-all; }
-.rd-fail-hint { margin-top: 4px; font-size: 12px; color: var(--muted); line-height: 1.5; }
-/* 分析按钮靠右：横幅正文可能很长，按钮不能跟着换行跑到中间去。 */
-.rd-fail-acts { margin-left: auto; flex: none; display: flex; align-items: flex-start; gap: 4px; }
-/* 描边小按钮：全局修好 plain 之后底色已经是浅主色，这里只把底色收到全透明、
-   字提亮一档，避免在红色横幅上又叠一层蓝调色块。 */
-.rd-fail-acts :deep(.el-button--primary.is-plain) {
-  background: transparent;
-  border-color: rgba(10, 132, 255, .5);
-  color: var(--accent-ink);
-}
-.rd-fail-acts :deep(.el-button--primary.is-plain:not(.is-disabled):hover) {
-  background: var(--accent-soft);
-  border-color: rgba(10, 132, 255, .7);
-  color: var(--accent-ink);
-}
-.rd-ai-spark { margin-right: 4px; font-size: 11px; }
-
-/* 失败摘要条：第一行标题 + 操作，第二行报错原文完整换行摊开。
-   原文不截断：ElementClickInterceptedException 的「其他元素挡住了点击」那半句
-   就在 400 字之后，砍掉就只剩「点不到」，等于没说原因。 */
-.rd-fail-strip {
+/* 终态结果条：调试跑完（通过 / 失败 / 停止 / 超时 / 异常）都常驻这一条——结果、步骤计数
+   一眼看到；「查看报告」打开结果浮窗的报告页签。失败时保留原来那排操作，报错原文完整
+   换行摊开不省略：ElementClickInterceptedException 的「其他元素挡住了点击」那半句就在
+   400 字之后，砍掉就只剩「点不到」，等于没说原因。 */
+.rd-result {
   flex: none;
   display: flex;
   flex-direction: column;
   gap: 5px;
   min-width: 0;
   padding: 6px 10px 7px 12px;
-  background: var(--danger-soft);
-  border-bottom: 1px solid var(--danger-line);
+  background: var(--bg-sunken);
+  border-bottom: 1px solid var(--line-soft);
 }
-.rd-fail-strip-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.rd-fail-strip-main {
-  flex: 1;
+.rd-result.is-ok { background: var(--ok-soft); border-bottom-color: var(--ok-line); }
+.rd-result.is-bad { background: var(--danger-soft); border-bottom-color: var(--danger-line); }
+.rd-result-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
+.rd-result-main {
+  flex: 1 1 220px;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -4356,15 +4751,120 @@ html[data-theme="dark"] .rd-page {
   text-align: left;
   cursor: pointer;
 }
-.rd-fail-strip-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
-.rd-fail-strip-title { flex: none; font-size: 12.5px; font-weight: 700; color: var(--danger); white-space: nowrap; }
+.rd-result-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.rd-result-ico {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--muted);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+.rd-result.is-ok .rd-result-ico { background: var(--ok); }
+.rd-result.is-bad .rd-result-ico { background: var(--danger); }
+.rd-result-title { flex: none; font-size: 12.5px; font-weight: 700; color: var(--ink-2); white-space: nowrap; }
+.rd-result.is-ok .rd-result-title { color: var(--ok); }
+.rd-result.is-bad .rd-result-title { color: var(--danger); }
+.rd-result-chip {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--line-soft);
+  border-radius: 5px;
+  background: var(--bg-card);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.rd-result-chip.is-ok { border-color: var(--ok-line); color: var(--ok); }
+.rd-result-chip.is-bad { border-color: var(--danger-line); color: var(--danger); }
+.rd-result-step {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 /* 分析进行中：把当前进度接在标题后面，一行放不下就省略（完整进度在浮层里）。 */
-.rd-fail-strip-live {
-  flex: 1; min-width: 0; font-size: 12px; color: var(--ink-2);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.rd-result-live {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 操作区：四个按钮统一高度 / 圆角 / 字号 / 间距，只靠填充区分主次——
+   继续执行脚本=淡强调底，AI 分析=实心强调，拾取 / 查看报告=中性描边；
+   不再让两种蓝色描边和实心蓝混在一排里。 */
+.rd-result-acts { flex: none; display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.rd-result-acts .rd-mini {
+  height: 26px;
+  min-width: 56px;
+  padding: 0 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 1px solid var(--line-ctl);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+.rd-result-acts .rd-mini:hover:not(:disabled) {
+  border-color: var(--line-ctl-hover);
+  background: var(--bg-card);
+  color: var(--ink);
+}
+.rd-result-acts .rd-mini:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.rd-result-acts .rd-ai-spark { margin-right: 0; }
+.rd-result-acts .rd-mini.is-continue {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.rd-result-acts .rd-mini.is-continue:hover:not(:disabled) {
+  border-color: var(--accent-line);
+  background: var(--accent-soft-hover);
+  color: var(--accent-ink);
+}
+.rd-result-acts .rd-mini.is-warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.rd-result-acts .rd-mini.is-warn:hover:not(:disabled) {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.rd-result-acts .rd-mini.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.rd-result-acts .rd-mini.primary:hover:not(:disabled) {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
+  color: #fff;
 }
 /* 报错原文：整段换行铺开、可选中复制；只有真长到离谱才在框内滚动，平时不出滚动条。 */
-.rd-fail-strip-err {
+.rd-result-err {
   max-height: 30vh;
   overflow-y: auto;
   padding: 5px 8px;
@@ -4380,47 +4880,38 @@ html[data-theme="dark"] .rd-page {
   cursor: pointer;
   user-select: text;
 }
-.rd-fail-strip-err:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.rd-fail-strip-acts { flex: none; display: flex; align-items: center; gap: 4px; }
-.rd-fail-strip-acts .rd-mini.is-warn {
-  border-color: var(--warn); color: var(--warn); background: var(--warn-soft);
-}
-.rd-fail-strip-acts .rd-mini.is-continue {
-  border-color: var(--accent);
-  background: var(--bg-card);
-  color: var(--accent-ink);
-  font-weight: 600;
-}
-.rd-fail-strip-acts .rd-mini.is-continue:hover:not(:disabled) {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-.rd-fail-strip-acts .rd-mini.primary { min-width: 64px; }
+.rd-result-err:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.rd-result-hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.rd-ai-spark { margin-right: 4px; font-size: 11px; }
 
-/* 失败诊断头：浮层里的红色标题区和现场提示。 */
+/* 结果浮窗头部：中性表面 + 48px 单行——状态点、标题、分段页签、操作按钮排在同一条里。
+   红色只留在状态点上，不再用整条红底 + 红标题压住内容。 */
 .rd-diag-head {
-  padding: 10px 14px;
-  background: var(--danger-soft);
-  border-bottom: 1px solid var(--danger-line);
+  padding: 0 14px 0 16px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--line-soft);
 }
-.rd-diag-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.rd-ai-dialog-top { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
 .rd-diag-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--danger); flex: none; }
-.rd-diag-title { font-size: 13px; font-weight: 700; color: var(--danger); white-space: nowrap; }
-.rd-diag-acts { margin-left: auto; flex: none; display: flex; align-items: center; gap: 4px; }
-/* 描边小按钮：全局修好 plain 之后底色已经是浅主色，这里把底色收到全透明，
-   避免在红色横幅上又叠一层蓝调色块（沿用原来失败横幅的处理）。 */
+.rd-diag-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; color: var(--ink); }
+.rd-diag-sub { font-weight: 400; color: var(--muted); }
+.rd-diag-acts { margin-left: 4px; flex: none; display: flex; align-items: center; gap: 6px; }
+.rd-diag-acts :deep(.el-button) { height: 26px; border-radius: 7px; font-size: 12px; }
+/* 描边小按钮：底色收到全透明，描边/文字都走当前主题的强调色，不再写死蓝色。 */
 .rd-diag-acts :deep(.el-button--primary.is-plain) {
   background: transparent;
-  border-color: rgba(10, 132, 255, .5);
+  border-color: var(--accent-line);
   color: var(--accent-ink);
 }
 .rd-diag-acts :deep(.el-button--primary.is-plain:not(.is-disabled):hover) {
   background: var(--accent-soft);
-  border-color: rgba(10, 132, 255, .7);
+  border-color: var(--accent);
   color: var(--accent-ink);
 }
 .rd-diag-hint { margin-top: 5px; padding-left: 14px; font-size: 12px; color: var(--ink-2); line-height: 1.6; }
-.rd-diag-body { flex: 1; min-height: 0; overflow: auto; padding: 10px 14px 14px; }
+.rd-diag-body { flex: 1; min-height: 0; overflow: auto; padding: 0; }
+/* AI 页签保留原来的正文留白；报告页签各分区自己带左右 18px 内边距。 */
+.rd-ai-pane { padding: 14px 18px 16px; }
 
 /* AI 诊断浮层：非模态浮窗——整层不接收鼠标事件（不挡下面的编辑按钮和代码），
    只有浮窗本身可点；任务书弹窗 z-index 更高，图片查看器再高一层。 */
@@ -4433,7 +4924,7 @@ html[data-theme="dark"] .rd-page {
 }
 .rd-ai-pos { pointer-events: auto; display: flex; max-width: 100%; max-height: 100%; }
 .rd-ai-dialog {
-  width: min(520px, calc(100vw - 24px));
+  width: min(680px, calc(100vw - 24px));
   height: min(900px, calc(100vh - 24px));
   max-height: calc(100vh - 24px);
   display: flex; flex-direction: column;
@@ -4441,21 +4932,21 @@ html[data-theme="dark"] .rd-page {
   overflow: hidden;
   outline: none;
   border: 1px solid var(--line-soft);
-  border-top: 3px solid var(--danger);
   border-radius: 12px;
   background: var(--bg-card);
-  box-shadow: 0 24px 72px rgba(15, 23, 42, .34);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, .34), 0 2px 8px rgba(0, 0, 0, .18);
 }
 .rd-ai-dialog.is-live { height: min(500px, calc(100vh - 24px)); }
+/* 报告页签按内容自适应高度：通过的运行只有几行步骤，不该在下面留一大块白。 */
+.rd-ai-dialog.is-report { height: auto; }
 .rd-ai-dialog:focus-visible { outline: none; }
-.rd-ai-dialog-head { flex: none; cursor: move; user-select: none; }
+.rd-ai-dialog-head { flex: none; display: flex; align-items: center; height: 48px; cursor: move; user-select: none; }
 .rd-ai-dialog.is-dragging { user-select: none; }
 .rd-ai-dialog.is-dragging .rd-ai-dialog-head { cursor: grabbing; }
-.rd-ai-dialog .rd-diag-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .rd-ai-dialog .rd-diag-body { flex: 1; min-height: 0; overflow: auto; }
 .rd-ai-dialog-foot {
   flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
-  padding: 10px 14px; border-top: 1px solid var(--line-soft);
+  padding: 10px 18px; border-top: 1px solid var(--line-soft);
   background: var(--bg-card);
 }
 .rd-ai-modal-enter-active .rd-ai-dialog {
@@ -4469,10 +4960,18 @@ html[data-theme="dark"] .rd-page {
 .rd-ai-modal-enter-from .rd-ai-dialog { opacity: 0; transform: translateY(10px) scale(.965); }
 .rd-ai-modal-leave-to .rd-ai-dialog { opacity: 0; transform: translateY(5px) scale(.985); }
 .rd-ai-live-foot-note { margin-right: auto; font-size: 11px; color: var(--muted); }
+@media (max-width: 640px) {
+  .rd-diag-sub { display: none; }
+  .rd-ai-tab { padding: 0 9px; }
+  .rd-ai-dialog-foot { padding-left: 14px; padding-right: 14px; }
+  .rd-rep-hero, .rd-rep-sec { padding-left: 14px; padding-right: 14px; }
+  .rd-ai-pane { padding-left: 14px; padding-right: 14px; }
+}
 @media (max-width: 560px) {
-  .rd-fail-strip { gap: 4px; padding-left: 8px; padding-right: 6px; }
-  .rd-fail-strip-tag { display: none; }
-  .rd-fail-strip-acts .rd-mini { padding: 0 7px; }
+  .rd-result { gap: 4px; padding-left: 8px; padding-right: 6px; }
+  .rd-result-tag { display: none; }
+  .rd-result-acts { gap: 4px; }
+  .rd-result-acts .rd-mini { min-width: 0; padding: 0 8px; }
   .rd-ai-layer { padding: 8px; }
   .rd-ai-dialog {
     width: calc(100vw - 16px);
@@ -4481,6 +4980,310 @@ html[data-theme="dark"] .rd-page {
   }
   .rd-ai-dialog.is-live { height: min(500px, calc(100vh - 16px)); }
 }
+
+/* 结果浮窗按结局换色：失败 / 超时 / 异常=红（默认），通过=绿，手动停止=灰。
+   只给状态点换色，头部保持中性表面，避免整条红/绿底把弹窗染成另一套东西。 */
+.rd-ai-dialog.is-ok .rd-diag-dot { background: var(--ok); }
+.rd-ai-dialog.is-muted .rd-diag-dot { background: var(--muted); }
+/* 浮窗页签：测试报告 / AI 分析，分段控件样式（底槽 + 选中项浮起）。只有失败时才摆第二个。 */
+.rd-ai-tabs {
+  display: flex; align-items: center; gap: 2px;
+  margin-left: auto;
+  padding: 2px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--bg-sunken);
+}
+.rd-ai-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+.rd-ai-tab:hover { color: var(--ink); }
+.rd-ai-tab.is-on {
+  background: var(--bg-card);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .16);
+}
+.rd-ai-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.rd-ai-tab .rd-ai-spark { margin-right: 0; }
+.rd-ai-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  animation: rd-ai-breathe 1.4s ease-in-out infinite;
+}
+/* AI 页签里那句「现场还保留着」的提示：以前在浮窗头里，现在跟正文走。 */
+.rd-ai-hint { margin: 0 0 6px; padding-left: 0; }
+
+/* ---------- 调试栏窗口（dock=1）专用弹窗皮肤 ----------
+   系统调试页和调试栏窗口共用 RunDebug.vue，但弹窗是两套皮肤：上面那套是系统页的
+   居中浮窗（680px 卡片、可拖动）；下面这套是调试栏自己的嵌入式面板——贴满它那个
+   窄窗口、无圆角无投影、顶部一条状态色细线、头部更紧凑，也不支持拖动。
+   两边用 html[data-rd-host="dock"] 隔开，以后改系统页的浮窗不会再带到调试栏里。 */
+html[data-rd-host="dock"] .rd-ai-layer { padding: 0; align-items: stretch; justify-content: stretch; }
+html[data-rd-host="dock"] .rd-ai-pos { width: 100%; height: 100%; max-width: none; max-height: none; justify-content: center; }
+html[data-rd-host="dock"] .rd-ai-dialog {
+  box-sizing: border-box;
+  width: min(560px, 100%);
+  height: 100%;
+  max-height: none;
+  border: 0;
+  border-top: 3px solid var(--danger);
+  border-radius: 0;
+  background: var(--bg-card);
+  box-shadow: none;
+  transition: none;
+}
+html[data-rd-host="dock"] .rd-ai-dialog.is-ok { border-top-color: var(--ok); }
+html[data-rd-host="dock"] .rd-ai-dialog.is-muted { border-top-color: var(--muted); }
+html[data-rd-host="dock"] .rd-ai-dialog.is-live,
+html[data-rd-host="dock"] .rd-ai-dialog.is-report { height: 100%; }
+html[data-rd-host="dock"] .rd-ai-dialog-head {
+  height: 42px;
+  padding: 0 10px 0 12px;
+  cursor: default;
+}
+html[data-rd-host="dock"] .rd-ai-dialog .rd-diag-title { color: var(--danger); font-weight: 700; }
+html[data-rd-host="dock"] .rd-ai-dialog.is-ok .rd-diag-title { color: var(--ok); }
+html[data-rd-host="dock"] .rd-ai-dialog.is-muted .rd-diag-title { color: var(--muted); }
+html[data-rd-host="dock"] .rd-ai-dialog .rd-diag-sub { color: var(--muted); font-weight: 400; }
+html[data-rd-host="dock"] .rd-ai-dialog .rd-ai-pane { padding: 12px 12px 14px; }
+html[data-rd-host="dock"] .rd-ai-dialog .rd-ai-dialog-foot { padding: 8px 12px; }
+html[data-rd-host="dock"] .rd-ai-dialog .rd-rep-hero,
+html[data-rd-host="dock"] .rd-ai-dialog .rd-rep-sec { padding-left: 12px; padding-right: 12px; }
+/* 嵌入式面板不做浮窗那种缩放弹入，只淡入，避免整块界面“弹”一下。 */
+html[data-rd-host="dock"] .rd-ai-modal-enter-active .rd-ai-dialog,
+html[data-rd-host="dock"] .rd-ai-modal-leave-active .rd-ai-dialog { transition: opacity .14s ease; }
+html[data-rd-host="dock"] .rd-ai-modal-enter-from .rd-ai-dialog,
+html[data-rd-host="dock"] .rd-ai-modal-leave-to .rd-ai-dialog { opacity: 0; transform: none; }
+
+/* ---------- 测试报告页签 ---------- */
+.rd-rep { display: flex; flex-direction: column; gap: 0; }
+/* 报告主体：去掉红底卡片堆叠，分区之间只用 1px 细线；状态色留给图标、徽标和左细条。 */
+.rd-rep-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 16px 18px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+}
+.rd-rep-hero-ico {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--muted);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.rd-rep-hero.is-ok .rd-rep-hero-ico { background: var(--ok); }
+.rd-rep-hero.is-bad .rd-rep-hero-ico { background: var(--danger); }
+.rd-rep-hero-main { flex: 1; min-width: 0; }
+.rd-rep-hero-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rd-rep-hero-title { font-size: 14px; font-weight: 700; line-height: 1.5; color: var(--ink); }
+.rd-rep-hero.is-ok .rd-rep-hero-title { color: var(--ok); }
+.rd-rep-hero.is-bad .rd-rep-hero-title { color: var(--danger); }
+.rd-rep-chip {
+  padding: 1px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--bg-sunken);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.rd-rep-chip.is-ok { color: var(--ok); }
+.rd-rep-chip.is-bad { color: var(--danger); }
+.rd-rep-hero-name {
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rd-rep-hero-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.rd-rep-hero-file {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 11px;
+  color: var(--faint);
+}
+.rd-rep-sec { display: flex; flex-direction: column; gap: 8px; padding: 14px 18px; border-bottom: 1px solid var(--line-faint); }
+.rd-rep-sec:last-child { border-bottom: 0; }
+.rd-rep-sec-head { display: flex; align-items: center; gap: 8px; }
+.rd-rep-sec-title { font-size: 11.5px; font-weight: 600; color: var(--muted); letter-spacing: .03em; }
+.rd-rep-sec-note { margin-left: auto; font-size: 11px; color: var(--faint); }
+.rd-rep-sec-head .rd-mini { margin-left: auto; }
+.rd-rep-err {
+  padding: 10px 12px;
+  border: 0;
+  border-left: 3px solid var(--danger);
+  border-radius: 0 6px 6px 0;
+  background: var(--bg-code);
+  color: #ffb3ad;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.rd-rep-shot {
+  display: block;
+  max-height: 210px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--bg-sunken);
+  cursor: zoom-in;
+}
+.rd-rep-shot img { display: block; width: 100%; max-height: 208px; object-fit: cover; object-position: top; transition: transform .2s ease; }
+.rd-rep-shot:hover img { transform: scale(1.02); }
+.rd-rep-shot:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.rd-rep-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0; }
+.rd-rep-step {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--line-faint);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rd-rep-step:hover { background: var(--bg-hover); }
+.rd-rep-step.is-static { cursor: default; }
+.rd-rep-step.is-static:hover { background: transparent; }
+.rd-rep-step:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.rd-rep-step-mark {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--line-soft);
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+.rd-rep-step.is-ok .rd-rep-step-mark { background: var(--ok); color: #fff; }
+.rd-rep-step.is-bad .rd-rep-step-mark { background: var(--danger); color: #fff; }
+.rd-rep-step.is-run .rd-rep-step-mark { background: var(--accent); color: #fff; }
+.rd-rep-step-no { flex: none; width: 16px; text-align: right; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.rd-rep-step-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rd-rep-step.is-bad .rd-rep-step-name { color: var(--danger); font-weight: 600; }
+.rd-rep-step.is-skip .rd-rep-step-name { color: var(--muted); }
+.rd-rep-step-bar {
+  flex: none;
+  width: 56px;
+  height: 4px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--line-soft);
+}
+.rd-rep-step-bar i { display: block; height: 100%; border-radius: inherit; background: var(--ok); opacity: .55; }
+.rd-rep-step.is-bad .rd-rep-step-bar i { background: var(--danger); opacity: .8; }
+.rd-rep-step.is-run .rd-rep-step-bar i { background: var(--accent); opacity: .8; }
+.rd-rep-step.is-skip .rd-rep-step-bar { visibility: hidden; }
+.rd-rep-step-ms { flex: none; width: 46px; text-align: right; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rd-rep-step-err {
+  margin: 0 0 8px 29px;
+  padding: 0 0 0 9px;
+  border-left: 2px solid var(--danger);
+  color: var(--danger);
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.rd-rep-stages { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0; }
+.rd-rep-stage { padding: 7px 4px; border-radius: 0; border-bottom: 1px solid var(--line-faint); background: transparent; }
+.rd-rep-stage:last-child { border-bottom: 0; }
+.rd-rep-stage-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rd-rep-stage-mark {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--muted);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+}
+.rd-rep-stage.is-ok .rd-rep-stage-mark { background: var(--ok); }
+.rd-rep-stage.is-bad .rd-rep-stage-mark { background: var(--danger); }
+.rd-rep-stage-label { flex: none; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.rd-rep-stage-name { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rd-rep-stage-ms { flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rd-rep-stage-issues { margin: 5px 0 0 21px; display: flex; flex-direction: column; gap: 3px; }
+.rd-rep-stage-issues-k { font-size: 11px; color: var(--warn); }
+.rd-rep-stage-issue { display: flex; align-items: baseline; gap: 5px; min-width: 0; font-size: 11px; color: var(--muted); }
+.rd-rep-stage-issue-name { flex: none; font-weight: 600; color: var(--ink-2); }
+.rd-rep-stage-issue-n { flex: none; color: var(--warn); }
+.rd-rep-stage-issue-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .rd-ai-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .rd-ai-title { font-size: 12px; font-weight: 700; color: var(--accent-ink); margin-right: 2px; white-space: nowrap; }
@@ -4766,6 +5569,32 @@ html[data-theme="dark"] .rd-page {
 }
 .rd-ai-code.bad { color: var(--danger); }
 .rd-ai-code.good { color: var(--ok); }
+
+/* AI 分析页签底部：用户自己的修复需求 → AI 生成任务书（只读）。 */
+.rd-ai-req {
+  margin-top: 14px; padding: 10px 12px 11px;
+  border: 1px solid var(--line-soft); border-radius: 8px;
+  background: var(--bg-sunken);
+}
+.rd-ai-req-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.rd-ai-req-title { font-size: 12px; font-weight: 600; color: var(--ink); }
+.rd-ai-req-sub { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.rd-ai-req-input {
+  display: block; width: 100%; box-sizing: border-box;
+  min-height: 52px; max-height: 120px; resize: vertical;
+  padding: 7px 9px;
+  border: 1px solid var(--line-ctl); border-radius: 7px;
+  background: var(--bg-card); color: var(--ink);
+  font: inherit; font-size: 12.5px; line-height: 1.6;
+  outline: none;
+}
+.rd-ai-req-input::placeholder { color: var(--faint); }
+.rd-ai-req-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.rd-ai-req-input:disabled { opacity: .6; }
+.rd-ai-req-foot { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
+.rd-ai-req-tip { flex: 1; min-width: 0; font-size: 11px; color: var(--muted); line-height: 1.5; }
+.rd-ai-req-err { flex: 1; min-width: 0; font-size: 11.5px; color: var(--danger); line-height: 1.5; word-break: break-word; }
+.rd-ai-req-btn { flex: none; display: inline-flex; align-items: center; }
 
 .rd-body { flex: 1; display: flex; min-height: 0; }
 
@@ -5668,6 +6497,11 @@ button.rd-sh-chip:hover { filter: brightness(.96); text-decoration: underline; }
 .rd-sh-block { min-width: 0; }
 .rd-sh-label { font-size: 11.5px; font-weight: 600; color: var(--muted); margin-bottom: 3px; }
 .rd-sh-text { margin: 0; font-size: 12.5px; line-height: 1.7; color: var(--ink); white-space: pre-wrap; word-break: break-word; }
+.rd-sh-req {
+  margin: 0; padding: 6px 10px; border-left: 3px solid var(--accent); border-radius: 0 6px 6px 0;
+  background: var(--accent-soft); color: var(--ink);
+  font-size: 12.5px; line-height: 1.7; white-space: pre-wrap; word-break: break-word;
+}
 .rd-sh-list { margin: 0; padding-left: 16px; }
 .rd-sh-list li { font-size: 12px; line-height: 1.7; color: var(--ink-2); word-break: break-word; }
 

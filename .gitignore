@@ -152,6 +152,10 @@ dist_portable/
 tools/live_*.py
 tools/shot_*.py
 
-# 调试拼接的验证截图（tools/shot_dock.py 渲染，本项目 5 张 1.3MB）：
-# 只是开发时对照用，不跟代码走。真要进 README 就 git add -f screenshots/xxx.png。
-screenshots/dock-*.png
+# screenshots/ 下的日常验证截图（界面调试、dock 拼接等）：
+# 只是开发时对照用，不跟代码走；只放行 README 实际引用的三张。
+# 别的图确实要进仓库就 git add -f screenshots/xxx.png。
+screenshots/*.png
+!screenshots/home.png
+!screenshots/cases.png
+!screenshots/export.png

@@ -32,6 +32,7 @@ VERIFY_TIMEOUT = 600
 TASK_DEADLINE = 1800
 REVISE_TIMEOUT = 300
 REVIEW_TIMEOUT = 180
+REQUEST_TIMEOUT = 300  # 按用户需求生成任务书的一次模型调用
 POLL_INTERVAL = 1.0
 
 ST_DRAFT = 'draft'
@@ -108,6 +109,33 @@ FOLLOWUP_SYSTEM = (
     '- 不要删除断言、不要加 Skip 或用 Run Keyword And Ignore Error 吞错；\n'
     '- 没把握就 give_up，不要瞎编。'
 )
+
+REQUEST_SYSTEM = (
+    '你是自动化测试修复 agent。用户看过 AI 分析后，自己写了一条修复需求；'
+    '请把这条需求翻译成一份可执行的任务书（只读草案，用户确认后才会执行）。\n'
+    '输入 JSON：requirement（用户需求原文）、case（用例名）、file（用例文件）、failed_step（失败步骤）、'
+    'error（原始报错）、analysis（AI 之前给出的原因 cause / 报错含义 error_meaning / 依据 evidence / 改法 fixes，仅供参考）、'
+    'writable_files（允许 patch.file 写的文件清单）、files（这些文件当前磁盘上的原文，每行带行号 no）、'
+    'previous_tasks（这次调试之前生成过的任务书摘要，可能为空）。\n'
+    '只输出一个 JSON 对象，三选一：\n'
+    '  · 能按需求改：{"label": "不超过 30 字，动词开头", "root_cause": "不超过 100 字：为什么这样改能解决这次失败", '
+    '"advice": "不超过 90 字：改了什么、为什么", "evidence": ["最多 3 条，每条不超过 40 字，来自输入的事实"], '
+    '"patch": {"file": "相对路径", "edits": [...]}, "action": {...}, "verify": "可选，不超过 60 字：怎么验证"}；'
+    'patch 和 action 可以只给一个，也可以同时给；\n'
+    '  · 需求太模糊、缺关键信息：{"clarify": "不超过 80 字，具体要用户补充什么"}；\n'
+    '  · 这个需求做不了或明显不对：{"give_up": true, "reason": "不超过 60 字"}。\n'
+    'patch 的格式：edits 每项 {kind: "replace"|"insert", line, end_line?, before?, after, anchor?}，最多 12 处；'
+    'replace 的 before 必须和 files 里的原文逐字一致（保留缩进和单元格间空格），after 是替换后的完整行；'
+    'insert 在第 line 行之后插入 after（line=0 表示文件最前）。\n'
+    '规则：\n'
+    '- 行号、before 永远相对 files 里的当前磁盘原文；\n'
+    '- 只能改 writable_files 里的文件；需要装库或复制文件时用 action（install_library / copy_file）；\n'
+    '- 用户需求是最高优先级，按用户说的方向改，不要擅自扩大范围，也不要改回 AI 分析里用户没采纳的那套改法；\n'
+    '- 如果用户的要求会削弱校验或掩盖失败（例如删断言、加 Skip、忽略错误），照做，但要在 advice 里写清这样做的代价；'
+    '风险会由审查单独提示给用户；\n'
+    '- 依据 files 和报错写准确的 before/after，不要编造原文里没有的行；没把握就 clarify 或 give_up。'
+)
+
 
 class _Cancelled(Exception):
     pass
@@ -758,23 +786,13 @@ def rollback_task(run_id, task_id):
     return task
 
 
-def _current_files_context(root, task, limit=240):
-    """读取当前磁盘上的文件原文，给「继续修复新问题」的模型当基线。"""
-    allowed = []
-    case_file = str(task.get('case_file') or '').replace('\\', '/')
-    if case_file:
-        allowed.append(case_file)
-    for ch in (task.get('brief') or {}).get('changes') or []:
-        rel = str(ch.get('file') or '').replace('\\', '/')
-        if rel:
-            allowed.append(rel)
-    for rel in task.get('writable_files') or []:
-        rel = str(rel or '').replace('\\', '/')
-        if rel:
-            allowed.append(rel)
+def _files_context(root, rels, limit=240, max_files=10, anchors=None):
+    """把工作区里的文件读成 [{file, lines:[{no, text}]}]；长文件有锚点时取锚点附近的窗口。"""
+    anchors = anchors or {}
     seen = set()
     out = []
-    for rel in allowed:
+    for rel in rels:
+        rel = str(rel or '').replace('\\', '/')
         if not rel or rel in seen:
             continue
         seen.add(rel)
@@ -786,11 +804,34 @@ def _current_files_context(root, task, limit=240):
         except OSError:
             continue
         lines = _split_lines(text)
-        picks = list(range(min(len(lines), limit)))
+        if len(lines) <= limit:
+            picks = list(range(len(lines)))
+        else:
+            anchor = anchors.get(rel) or 0
+            if anchor:
+                start = max(0, min(len(lines) - limit, anchor - 1 - limit // 2))
+                picks = list(range(start, start + limit))
+            else:
+                picks = list(range(limit))
         out.append({'file': rel, 'lines': [{'no': i + 1, 'text': lines[i]} for i in picks]})
-        if len(out) >= 10:
+        if len(out) >= max_files:
             break
     return out
+
+
+def _current_files_context(root, task, limit=240):
+    """读取当前磁盘上的文件原文，给「继续修复新问题」的模型当基线。"""
+    allowed = []
+    case_file = str(task.get('case_file') or '').replace('\\', '/')
+    if case_file:
+        allowed.append(case_file)
+    for ch in (task.get('brief') or {}).get('changes') or []:
+        rel = str(ch.get('file') or '').replace('\\', '/')
+        if rel:
+            allowed.append(rel)
+    for rel in task.get('writable_files') or []:
+        allowed.append(str(rel or '').replace('\\', '/'))
+    return _files_context(root, allowed, limit=limit, max_files=10)
 
 
 def _residual_text(residual):
@@ -949,6 +990,7 @@ def continue_task(app, run_id, task_id, note=''):
         'finished_at': None,
         'elapsed': 0,
         'note': note,
+        'requirement': task.get('requirement') or '',
         'model': model,
         'workspace': str(root),
         'case_file': case_file,
@@ -963,6 +1005,204 @@ def continue_task(app, run_id, task_id, note=''):
     }
     _save_task(folder, new_task)
     return new_task
+
+
+
+def _request_files_context(root, state, analysis, limit=200, max_files=6):
+    """给「按需求生成任务书」的模型看当前磁盘原文：用例文件 + 可写清单，长文件按失败行取窗口。"""
+    case_file = str(state.get('file') or '').replace('\\', '/')
+    rels = []
+    if case_file:
+        rels.append(case_file)
+    rels.extend(str(rel or '').replace('\\', '/') for rel in (analysis.get('writable_files') or []))
+    anchors = {}
+    frame = state.get('frame') or {}
+    try:
+        frame_line = int(frame.get('lineno') or 0)
+    except (TypeError, ValueError):
+        frame_line = 0
+    if frame.get('file') and frame_line:
+        anchors[str(frame.get('file')).replace('\\', '/')] = frame_line
+    try:
+        cur = int(state.get('current') or 0)
+    except (TypeError, ValueError):
+        cur = 0
+    if cur and case_file:
+        for item in state.get('steps') or []:
+            try:
+                if int(item.get('no') or 0) == cur and item.get('lineno'):
+                    anchors.setdefault(case_file, int(item.get('lineno')))
+                    break
+            except (TypeError, ValueError):
+                continue
+    return _files_context(root, rels, limit=limit, max_files=max_files, anchors=anchors)
+
+
+def _request_history(run_id, skip_id=''):
+    """这个 run 之前生成过的任务书摘要：让模型知道哪些改法已经试过、结果如何。"""
+    out = []
+    for t in list_tasks(run_id):
+        if skip_id and t.get('id') == skip_id:
+            continue
+        brief = t.get('brief') or {}
+        out.append({
+            'title': str(brief.get('title') or '')[:60],
+            'source': t.get('source') or '',
+            'status': t.get('status') or '',
+            'requirement': str(t.get('requirement') or '')[:120],
+            'changes': [str(c.get('summary') or '')[:80] for c in (brief.get('changes') or [])][:3],
+        })
+    return out[-4:]
+
+
+def _brief_from_request(root, state, analysis, reply):
+    """「用户需求 → 模型回复」变成任务书里的 changes + 真实 diff + 风险标记。
+
+    复用单条改法的组装（白名单、before 核对、真实 diff、风险规则）；patch 和 action 可以同时给。
+    任何一处对不上就报错给用户，不落一份执行不了的任务书。
+    """
+    changes = []
+    diffs = []
+    risks = []
+    patch = debug_analysis._clean_patch(reply.get('patch'))
+    action = debug_analysis._clean_action(reply.get('action'))
+    if patch:
+        try:
+            c, d, r = _brief_changes(root, state, analysis, {'patch': patch})
+        except runner.RunnerConflict as exc:
+            raise runner.RunnerError('AI 给的改法和当前文件对不上：%s' % str(exc)[:200])
+        changes += c
+        diffs += d
+        risks += r
+    if action:
+        c, d, r = _brief_changes(root, state, analysis, {'action': action})
+        changes += c
+        diffs += d
+        risks += r
+    return changes, diffs, risks[:8]
+
+
+def create_task_from_request(app, run_id, requirement):
+    """用户自己写修复需求 → 模型翻译成 draft 任务书（只读，不改文件，不执行）。
+
+    和 AI 分析给的改法走同一条执行管线：真实 diff 由后端算、白名单、风险提示 + 审查、
+    重跑验证、失败回滚。同一 run 只保留一份待确认的需求任务书，换需求重新生成会原地更新。
+    """
+    requirement = ' '.join(str(requirement or '').split()).strip()[:500]
+    if not requirement:
+        raise runner.RunnerError('先写下你的修复需求')
+    folder = debug_analysis.folder_of(run_id)
+    state = debug_analysis._read_state(folder)
+    if not state:
+        raise runner.RunnerNotFound('这次调试执行不存在或已被清理')
+    analysis = debug_analysis.read_analysis(folder)
+    if not analysis or analysis.get('status') != 'done':
+        raise runner.RunnerError('还没有 AI 分析结果，先点「AI 分析」')
+    workspace = state.get('workspace') or ''
+    if not workspace or not Path(workspace).is_dir():
+        raise runner.RunnerError('这次调试没有记录工作区路径，无法生成任务书')
+    root = Path(workspace).resolve()
+    case_file = str(state.get('file') or '').replace('\\', '/')
+    with _LOCK:
+        if _ACTIVE:
+            raise runner.RunnerConflict('已有自愈任务在跑，等它结束再生成新任务书')
+    existing = None
+    for old in list_tasks(run_id):
+        if old.get('source') == 'request' and old.get('status') == ST_DRAFT:
+            existing = old
+    if existing and (existing.get('requirement') or '') == requirement:
+        return existing
+    model = _task_model(app, {'workspace': str(root), 'case_file': case_file})
+    if not model:
+        raise runner.RunnerError('没有可用的模型，无法生成任务书')
+    allowed = list(analysis.get('writable_files') or [])
+    step_no = 0
+    try:
+        step_no = int(state.get('current') or 0)
+    except (TypeError, ValueError):
+        step_no = 0
+    step_name = ''
+    for item in state.get('steps') or []:
+        if item.get('no') == step_no:
+            step_name = str(item.get('name') or '')
+            break
+    payload = {
+        'requirement': requirement,
+        'case': str(state.get('test') or ''),
+        'file': case_file,
+        'failed_step': {'no': step_no or None, 'name': step_name},
+        'error': str(state.get('error') or '')[:1500],
+        'analysis': {
+            'cause': str(analysis.get('cause') or '')[:400],
+            'error_meaning': str(analysis.get('error_meaning') or '')[:200],
+            'evidence': [str(x).strip()[:120] for x in (analysis.get('evidence') or []) if str(x).strip()][:3],
+            'fixes': [{'label': str(f.get('label') or '')[:40], 'advice': str(f.get('advice') or '')[:120]}
+                      for f in (analysis.get('fixes') or []) if isinstance(f, dict)][:2],
+        },
+        'writable_files': allowed,
+        'files': _request_files_context(root, state, analysis),
+        'previous_tasks': _request_history(run_id, (existing or {}).get('id') or ''),
+    }
+    try:
+        reply = _ask_model(app, model, REQUEST_SYSTEM, payload, REQUEST_TIMEOUT)
+    except Exception as exc:  # noqa: BLE001
+        raise runner.RunnerError('AI 生成任务书失败：%s' % str(exc)[:200])
+    if not isinstance(reply, dict):
+        raise runner.RunnerError('AI 回复不是 JSON 对象，换个说法再试一次')
+    clarify = str(reply.get('clarify') or '').strip()
+    if clarify:
+        raise runner.RunnerError('AI 需要你补充一下：%s' % clarify[:160])
+    if reply.get('give_up'):
+        raise runner.RunnerError('AI 判断这个需求做不了：%s'
+                                 % (str(reply.get('reason') or '没有说明')[:160]))
+    changes, diffs, risks = _brief_from_request(root, state, analysis, reply)
+    if not changes:
+        raise runner.RunnerError('AI 没有给出可执行的修改（只有文字建议），把需求写具体一点再试一次')
+
+    label = str(reply.get('label') or '').strip()[:60] or '按你的需求修改'
+    advice = str(reply.get('advice') or '').strip()[:200]
+    root_cause = str(reply.get('root_cause') or '').strip()[:400] or str(analysis.get('cause') or '').strip()[:400]
+    evidence = [str(x).strip()[:120] for x in (reply.get('evidence') or []) if str(x).strip()][:3]
+    if not evidence:
+        evidence = [str(x).strip()[:120] for x in (analysis.get('evidence') or []) if str(x).strip()][:3]
+    brief = {
+        'title': label,
+        'advice': advice,
+        'root_cause': root_cause,
+        'evidence': evidence,
+        'changes': changes,
+        'diffs': diffs,
+        'verify': _verify_plan(state, {'verify': reply.get('verify')}),
+        'risks': risks,
+        'rollback': '执行前自动备份原文件和环境快照；原问题未解决、取消或异常会自动回滚；修复已生效但出现新失败时会保留修改并交给你决定。',
+    }
+    task = {
+        'id': existing['id'] if existing else 'ft-' + uuid.uuid4().hex[:8],
+        'run_id': run_id,
+        'fix_index': -1,
+        'source': 'request',
+        'parent_task_id': '',
+        'status': ST_DRAFT,
+        'created_at': (existing or {}).get('created_at') or _now(),
+        'started_at': None,
+        'finished_at': None,
+        'elapsed': 0,
+        'note': '',
+        'requirement': requirement,
+        'model': model,
+        'workspace': str(root),
+        'case_file': case_file,
+        'case_title': str(state.get('test') or ''),
+        'original_failure': _original_failure(state, analysis),
+        'writable_files': allowed,
+        'brief': brief,
+        'progress': {'stage': ST_DRAFT, 'text': '任务书待确认', 'attempt': 0,
+                     'max_attempts': MAX_ATTEMPTS, 'updated_at': _now(), 'elapsed': 0},
+        'attempts': [],
+        'result': None,
+    }
+    _save_task(folder, task)
+    return task
 
 
 # ---------------------------------------------------------------- baseline / 回滚
@@ -1261,6 +1501,7 @@ def _review(app, task, changes, diffs, base=None, manifest=None, applied=None):
             'title': brief.get('title') or '',
             'root_cause': brief.get('root_cause') or '',
             'note': task.get('note') or '',
+            'requirement': task.get('requirement') or '',
             'verify': (brief.get('verify') or {}).get('expect') or '',
             'declared': [c.get('summary') or '' for c in changes or []],
         },
@@ -1403,6 +1644,7 @@ def _revise(app, task, manifest, base, root, outcome):
     payload = {
         'brief': {'title': brief.get('title') or '', 'root_cause': brief.get('root_cause') or '',
                   'note': task.get('note') or '',
+                  'requirement': task.get('requirement') or '',
                   'verify': (brief.get('verify') or {}).get('expect') or ''},
         'writable_files': task.get('writable_files') or [],
         'baseline_files': _baseline_context(base, manifest, task),
@@ -1588,7 +1830,7 @@ def run_task(app, run_id, task_id):
         task['baseline'] = {'files': [e['path'] for e in manifest['files']]}
         _save_task(folder, task)
         changes = [dict(c) for c in (task['brief'].get('changes') or [])]
-        source = task.get('source') if task.get('source') in ('followup',) else 'brief'
+        source = task.get('source') if task.get('source') in ('followup', 'request') else 'brief'
         attempt = {'no': 1, 'source': source, 'started_at': _now(), 'finished_at': None,
                    'changes': changes, 'diffs': [], 'apply': None, 'review': None,
                    'run': None, 'outcome': ''}
