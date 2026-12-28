@@ -28,6 +28,10 @@ class RecordingGeneration(db.Model):
     reply = db.Column(db.Text)
     # 平台在任务书之外写入/复用的共享库（JSON 数组）：任务书里看不到，但目录里有。
     platform_files = db.Column(db.Text)
+    # 这次生成真正改动的文件（工作区相对路径 JSON 数组）：导出生成包时一起带走。
+    changed_files = db.Column(db.Text)
+    # 平台辅助文件（.autocase 定位资源/辅助库/滑块模型）生成前内容与生成后指纹（JSON）。
+    platform_backups = db.Column(db.Text)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

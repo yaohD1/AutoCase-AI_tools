@@ -824,6 +824,40 @@ def rf_row_scoped_specs(scope, key, inner):
     return out
 
 
+# recorder.js 的 cssPath() 产物只由「标签名 + 可选 :nth-of-type(n)」用 ` > ` 连成，
+# 这种结构路径可以逐段翻成等价 xpath。带 class / id / 属性 / 其他伪类的 css 选择器
+# 一律不认：转换做不到严格等价，宁可保持原样让上层标 TODO。
+_CSS_PATH_SEG = re.compile(r'^([a-z][a-z0-9-]*)(?::nth-of-type\((\d+)\))?$')
+CSS_PATH_MAX_SEGMENTS = 32
+
+
+def css_path_to_xpath(selector):
+    """把录制器生成的结构路径翻成等价 xpath 表达式；不是这种路径时返回 None。
+
+    例：`div > div:nth-of-type(3) > input` → `//div/div[3]/input`
+
+    CSS 的 `A > B:nth-of-type(n)` 与 XPath `//A/B[n]` 命中集合一致：
+    - 首段没有锚点，CSS 在整页找任意满足后续关系的元素，XPath 的 `//` 同理；
+    - `:nth-of-type(n)` 只在同标签兄弟里数序号，XPath 对同一步的 `tag[n]`
+      也只数该标签的子节点；
+    - 两者都按文档顺序返回。
+    """
+    text = str(selector or '').strip()
+    if not text:
+        return None
+    parts = [p.strip() for p in text.split('>')]
+    if not parts or len(parts) > CSS_PATH_MAX_SEGMENTS:
+        return None
+    segs = []
+    for part in parts:
+        match = _CSS_PATH_SEG.match(part)
+        if not match:
+            return None
+        tag, nth = match.group(1), match.group(2)
+        segs.append(tag + ('[%d]' % int(nth) if nth else ''))
+    return '//' + '/'.join(segs)
+
+
 def inline_nth(locator, index):
     """把「取第几个」直接写进 RF 定位表达式，返回 (locator, 是否已内联)。
 
@@ -833,18 +867,25 @@ def inline_nth(locator, index):
 
         xpath=//button[...]  →  xpath=(//button[...])[3]
 
-    只处理 xpath= 前缀：css= 没法在 Selenium 里加索引（css 选择器不能嵌进 xpath），
-    返回原样，由调用方降级成 TODO，而不是拼出一句语法上就不成立的定位。
+    xpath= 前缀直接内联；css= 前缀只有 recorder.js 生成的结构路径
+    （纯标签 + :nth-of-type，见 css_path_to_xpath）能翻成等价 xpath 再内联。
+    带 class / 属性的 css 选择器没法保证等价转换，返回原样，由调用方降级成 TODO，
+    而不是拼出一句语法上就不成立的定位。
     """
     if index is None or index < 0:
         return locator, False
     expr = (locator or '').strip()
-    if not expr.startswith('xpath='):
-        return locator, False
-    body = expr[6:].strip()
-    if not body:
-        return locator, False
-    return 'xpath=(%s)[%d]' % (body, index + 1), True
+    if expr.startswith('xpath='):
+        body = expr[6:].strip()
+        if not body:
+            return locator, False
+        return 'xpath=(%s)[%d]' % (body, index + 1), True
+    if expr.startswith('css='):
+        body = css_path_to_xpath(expr[4:])
+        if not body:
+            return locator, False
+        return 'xpath=(%s)[%d]' % (body, index + 1), True
+    return locator, False
 
 
 def hits_target(item):

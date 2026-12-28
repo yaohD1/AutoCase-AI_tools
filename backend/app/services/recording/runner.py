@@ -1178,7 +1178,11 @@ def debug_state(run_id):
     这时回一个 404 会让人以为记录丢了。"""
     dbg = rundebug.current(run_id)
     if dbg is not None:
-        return dbg.state()
+        state = dbg.state()
+        successor = rundebug.successor(run_id)
+        if successor:
+            state['successor_run_id'] = successor
+        return state
     dbg = rundebug.DebugRun(run_id, None, {}, Path(_artifacts_root()) / run_id)
     if not (dbg.dir / 'state.json').exists():
         raise RunnerError('这次调试执行不存在或已被清理')
@@ -1215,6 +1219,9 @@ def debug_state(run_id):
                 state = dbg.state()
                 if state.get('status') not in rundebug.TERMINAL_STATUSES:
                     state.update({'status': mapped, 'error': error, 'browser': 'closed'})
+    successor = rundebug.successor(run_id)
+    if successor:
+        state['successor_run_id'] = successor
     return state
 
 
@@ -1278,11 +1285,13 @@ def start(app, workspace, selection, framework=None, debug=None, driver_version=
         if not manual.is_file():
             raise RunnerError('所选驱动不存在：%s' % wanted_driver)
 
+    replaced_debug_id = ''
     with _ACTIVE_LOCK:
         if _ACTIVE:
             occupant = next(iter(_ACTIVE.values()))
             if occupant.debug is None:
                 raise RunnerError('已经有一次运行在进行中，等它结束再开始')
+            replaced_debug_id = occupant.run_id
             # 上一次调试还挂在闸门上。它多半是因为前端崩了、页面被强关、或者
             # 电脑合盖——没有人会再来点「继续」了。调试是交互式的，用户重新点
             # 「调试执行」就说明上一次不要了，直接收掉比让他去翻进程表合理。
@@ -1313,6 +1322,8 @@ def start(app, workspace, selection, framework=None, debug=None, driver_version=
                 run.id, root, known[picked[0]],
                 Path(_artifacts_root()) / run.id,
             ).prepare(mode=debug.get('mode') or 'pause'))
+            if replaced_debug_id:
+                rundebug.set_successor(replaced_debug_id, run.id)
         except Exception as exc:  # noqa: BLE001 - 准备失败不能让记录停在 running
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(run.id, None)

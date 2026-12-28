@@ -152,8 +152,17 @@ try {
 function _acDetail(el) {
   var rect = el.getBoundingClientRect();
   var style = window.getComputedStyle(el);
-  var visible = (rect.width > 0 || rect.height > 0)
-    && style.visibility !== 'hidden' && style.display !== 'none';
+  // 与 Selenium 的 is_displayed 同口径：宽高都要 > 0，display/visibility 正常，
+  // 且自身及祖先的 opacity 不为 0。Vuetify / MDC 的原生 checkbox/radio 就是
+  // opacity:0 隐藏的，Playwright 认它可见，Selenium 判不可见。
+  var opacity = 1;
+  for (var cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+    var os = window.getComputedStyle(cur).opacity;
+    if (os !== '') opacity *= parseFloat(os);
+    if (opacity === 0) break;
+  }
+  var visible = rect.width > 0 && rect.height > 0
+    && style.visibility !== 'hidden' && style.display !== 'none' && opacity !== 0;
   var covered = null;
   var coveredBy = '';
   if (visible) {
@@ -745,6 +754,18 @@ SELENIUM_LOCATOR_KEYWORDS = {
     'drag and drop',
 }
 
+# 启动准备阶段自动放行的库关键字：浏览器还没起来 / 还在建 options、开页面、设等待。
+# 这些步骤停住没有任何页面可看；生成脚本开头固定是这一串（中间可能夹下载目录等自定义库关键字）。
+STARTUP_KEYWORDS = {
+    'evaluate', 'call method', 'create dictionary', 'create list',
+    'ensure download dir',
+    'create webdriver', 'open browser',
+    'set selenium implicit wait', 'set selenium speed', 'set selenium timeout',
+    'maximize browser window', 'set window size', 'set window position',
+    'go to', 'go back', 'reload page',
+    'comment', 'no operation',
+}
+
 
 def _locator_from_error(message):
     """从 SeleniumLibrary 报错原文里取 locator（运行时解析后的真实值，最准）。
@@ -948,6 +969,14 @@ class RfDebugListener:
         # 对齐到当时正在执行的顶层步骤/关键字（toast 可能很快就消失，失败时已看不到）。
         self._timeline = []
         self._timeline_seq = 0
+        # 启动自动放行：prepare() 写的初始 pause（rev=1）不是用户按的暂停，
+        # 先把它消费掉，让浏览器/地址/登录这些准备步骤自动跑完，再停在第一个
+        # 真正的业务步骤前（见 _startup_step）。用户中途按了任何控制键都会关掉它。
+        ctrl = self._read_control()
+        self._startup = False
+        if int(ctrl.get('rev') or 0) == 1 and (ctrl.get('mode') or 'pause') == 'pause':
+            self.seen_rev = 1
+            self._startup = True
         self.state['status'] = 'running'
 
     # ---------- 文件协议 ----------
@@ -1739,12 +1768,33 @@ class RfDebugListener:
 
     # ---------- 闸门 ----------
 
+    def _startup_step(self, name):
+        """这一步是不是启动准备步骤（浏览器还没就绪时的初始化/登录）。
+
+        只认固定的一批库关键字和「登录 / 进入 / 打开」开头的用户关键字：生成脚本
+        开头固定是 Evaluate / Call Method / Create Webdriver / Set Selenium Implicit
+        Wait / Maximize Browser Window / Go To，然后第一个用户关键字通常是
+        「登录并进入xxx」。遇到第一个真正的业务关键字就结束自动放行。
+        """
+        low = _norm(name)
+        if low in STARTUP_KEYWORDS:
+            return True
+        raw = (name or '').strip()
+        if low.startswith(('登录', '进入', '打开', 'login', 'open ')):
+            return True
+        if '登录' in raw or 'login' in low or 'sign in' in low or 'signin' in low:
+            return True
+        return False
+
     def _apply_control(self, mode, frame=None):
         """把一条控制命令落到焦点和放行状态上。纯状态，不读文件，方便单测。
 
         焦点用帧 id：同一个关键字可能在循环里跑很多次，名字相同，只有 id 能区分
         「这一次」。`into` 钉在当前帧上，`out` 退回它的父帧，`run` 直接清空。
         """
+        # 用户一旦发出任何控制命令（暂停/走一步/继续/进入），启动自动放行就交还
+        # 给用户：之后按正常的单步/继续语义走，别再自动跳过步骤。
+        self._startup = False
         if mode == 'into':
             # 下钻一层：焦点落在当前这一帧上，它的第一个子关键字前就会停。
             self.focus = (frame or {}).get('id') or 0
@@ -1971,6 +2021,14 @@ class RfDebugListener:
         # 现在这一步还没执行，立刻上报：界面停在它前面时，「进入」按钮要能点亮。
         can_into = bool(frame.get('body'))
         self._save(inside=False, focus=0, can_into=can_into)
+        # 启动准备步骤（建浏览器、打开地址、登录）自动放行，别停在没页面可看的
+        # 第一步前；到第一个业务步骤再恢复单步暂停。
+        if self._startup:
+            if self._startup_step(name):
+                self.auto = True
+            else:
+                self._startup = False
+                self.auto = False
         # 断点：这一步在执行前要先停一下。把它当成一次「强制暂停」处理——
         # 不能只是把 auto 设成 False 就完事，那样用户点过一次「继续」之后
         # auto 又变 True，下一轮跑到同一个断点（循环里很常见）就悄悄溜过去了。

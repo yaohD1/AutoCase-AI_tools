@@ -19,6 +19,10 @@
   window.__pwSetPick = (v) => { applyPickMode(v); };
 
   const labelText = (el) => {
+    // label 自己不是「被 label 标注的控件」：树组件常用 <label> 当节点
+    // （如 label.mdc-tree-node__label），把自身文字当成 label 会生成
+    // get_by_label 这种只匹配表单控件的假候选。
+    if (el.tagName === 'LABEL') return null;
     if (el.id) {
       const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
       if (l) return l.innerText.trim();
@@ -285,6 +289,9 @@
       // 只读框（日期选择器、下拉筛选的载体）点它是要展开面板，不是聚焦输入：
       // 这类元素上的 click 和按键都要如实记录。
       readonly: !!(el.readOnly || el.getAttribute('readonly') !== null),
+      // 这个 label 是否真的关联了表单控件（for= 或内部包裹 input/select/textarea）。
+      // 没有关联的 label 就是普通可点元素（树节点常见），不能按表单 label 丢掉。
+      label_control: el.tagName === 'LABEL' ? !!el.control : false,
       css: cssPath(el),
       // 同一条选择器的「稳定版」：优先 id / class，验过唯一才给。滑块步骤拿它当 selector，
       // 空串表示这个元素实在没有可用特征，调用方退回 css。
@@ -1067,8 +1074,10 @@
   ensureHud();
   document.addEventListener('DOMContentLoaded', ensureHud);
 
-  // 这条点击会不会真的变成一步（文本框的点击由随后的 fill 表达、select/label 由 change 表达）。
+  // 这条点击会不会真的变成一步（文本框的点击由随后的 fill 表达、select 由 change 表达）。
   // 不会成步的元素不做预计数，省一次没用的扫描。判断口径要和 Python 的 click 过滤保持一致。
+  // label 只有真的关联了表单控件才丢：树组件常拿 <label> 当节点（label.mdc-tree-node__label），
+  // 点它没有后续 change/fill，丢了就整步消失。
   const clickDropped = (el) => {
     const tag = el.tagName.toLowerCase();
     if (tag === 'input') {
@@ -1077,7 +1086,8 @@
       return textLike && !el.readOnly;
     }
     if (tag === 'textarea') return !el.readOnly;
-    return tag === 'select' || tag === 'label';
+    if (tag === 'label') return !!el.control;
+    return tag === 'select';
   };
 
   // 按下鼠标时先让 Python 数一遍候选。下拉项、选中态、菜单按钮这类元素会被 click

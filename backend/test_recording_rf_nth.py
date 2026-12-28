@@ -8,7 +8,9 @@
    脚本是绿的，点的是第一行，比失败更难发现。
 
 现在序号在 `_locator_info` 里一次算进表达式，写手拿到的 locator 已经是
-`xpath=(...)[n]`，payload 用 nth_applied 标明「别再拼一次」。
+`xpath=(...)[n]`，payload 用 nth_applied 标明「别再拼一次」。录制器生成的
+css 结构路径（纯标签 + :nth-of-type）会先翻成等价 xpath 再内联序号；带 class /
+属性的 css 选择器仍按原样留给写手加 TODO。
 """
 import unittest
 
@@ -57,11 +59,29 @@ class InlineNthTest(unittest.TestCase):
         self.assertTrue(applied)
         self.assertEqual(locator, 'xpath=(//tr)[1]')
 
-    def test_css_is_left_alone(self):
-        # css 选择器没法嵌进 xpath，拼出来就是一句语法错误的定位。
-        locator, applied = inline_nth('css=div > button', 1)
+    def test_css_with_class_is_left_alone(self):
+        # 带 class 的 css 没法保证和 xpath 等价，保持原样交给上层标 TODO。
+        locator, applied = inline_nth('css=div > button.del', 1)
         self.assertFalse(applied)
-        self.assertEqual(locator, 'css=div > button')
+        self.assertEqual(locator, 'css=div > button.del')
+
+    def test_structural_css_path_is_converted_to_indexed_xpath(self):
+        # recorder.js 的 cssPath 只由标签名 + :nth-of-type 组成，可以逐段翻成 xpath。
+        locator, applied = inline_nth('css=div > div:nth-of-type(3) > input', 3)
+        self.assertTrue(applied)
+        self.assertEqual(locator, 'xpath=(//div/div[3]/input)[4]')
+
+    def test_structural_css_first_match_is_explicit(self):
+        locator, applied = inline_nth('css=div > button', 0)
+        self.assertTrue(applied)
+        self.assertEqual(locator, 'xpath=(//div/button)[1]')
+
+    def test_css_forms_that_cannot_be_converted_stay_put(self):
+        for selector in ('css=.row-del', 'css=div > button:nth-child(2)', 'css=#app > div',
+                         'css=div[role="row"] > button', 'css=div > span:first-of-type'):
+            locator, applied = inline_nth(selector, 1)
+            self.assertFalse(applied, selector)
+            self.assertEqual(locator, selector)
 
     def test_missing_index_is_not_inlined(self):
         for index in (None, -1):
@@ -76,7 +96,7 @@ class InlineNthTest(unittest.TestCase):
 
 
 class LocatorInfoTest(unittest.TestCase):
-    """内联只发生在「RF + 多匹配 + xpath」这一种组合上。"""
+    """内联只发生在「RF + 多匹配」上：xpath 直接内联，结构路径 css 先转 xpath。"""
 
     def test_rf_multi_match_xpath_is_inlined(self):
         info = emit._locator_info(
@@ -90,10 +110,29 @@ class LocatorInfoTest(unittest.TestCase):
 
     def test_rf_multi_match_css_is_not_inlined(self):
         info = emit._locator_info(
-            _target(_candidate('rf_css', 'css=div > button', 2, 1)), 'robot-selenium')
-        self.assertEqual(info['locator'], 'css=div > button')
+            _target(_candidate('rf_css', 'css=div > button.del', 2, 1)), 'robot-selenium')
+        self.assertEqual(info['locator'], 'css=div > button.del')
         self.assertEqual(info['nth'], 1)
         self.assertNotIn('nth_applied', info)
+
+    def test_rf_multi_match_structural_css_is_inlined(self):
+        info = emit._locator_info(
+            _target(_candidate('rf_css', 'css=div > div:nth-of-type(3) > input', 5, 3)),
+            'robot-selenium')
+        self.assertEqual(info['locator'], 'xpath=(//div/div[3]/input)[4]')
+        self.assertEqual(info['nth'], 3)
+        self.assertTrue(info['nth_applied'])
+
+    def test_chosen_structural_css_inlines_nth(self):
+        # 3389 用例：id 每次刷新都变，用户手选 css 结构路径 + 第几个。
+        css = 'css=div > div > div:nth-of-type(3) > div > div:nth-of-type(1) > div > div > div > div > div > div:nth-of-type(2) > input'
+        candidate = _candidate('rf_css', css, 5, 3)
+        info = emit._locator_info(
+            _target(candidate, chosen={'desc': candidate['desc'], 'index': 3}),
+            'robot-selenium')
+        self.assertEqual(info['mode'], 'chosen')
+        self.assertTrue(info['nth_applied'])
+        self.assertTrue(info['locator'].startswith('xpath=(//div/div/div[3]/div/div[1]/div/div/div/div/div/div[2]/input)[4]'))
 
     def test_unique_candidate_has_no_index(self):
         info = emit._locator_info(_target(_candidate('rf_xpath', 'xpath=//button', 1)),
@@ -213,6 +252,100 @@ class PromptTest(unittest.TestCase):
         out = emit._candidates_for_prompt(target, 'robot-selenium')
         self.assertEqual(out[0]['locator'], 'xpath=//button')
         self.assertNotIn('nth_applied', out[0])
+
+
+class StructuralCssPathOnRealPageTest(unittest.TestCase):
+    """结构路径翻出来的 xpath 和浏览器里 css 选择器命中的是同一个元素。"""
+
+    HTML = '''<!doctype html><html><head><meta charset="utf-8"></head><body>
+    <div id="root">
+      <section></section>
+      <div><input id="x1" type="checkbox"></div>
+      <div><input id="x2" type="checkbox"></div>
+      <div><input id="x3" type="checkbox"></div>
+    </div>
+    </body></html>'''
+
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+        cls._pw = sync_playwright().start()
+        cls._browser = cls._pw.chromium.launch()
+        cls._page = cls._browser.new_page()
+        cls._page.set_content(cls.HTML)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._browser.close()
+        cls._pw.stop()
+
+    def test_converted_xpath_matches_same_nth_as_css(self):
+        css = 'div > div > input'
+        for index in range(3):
+            xpath = inline_nth('css=' + css, index)[0]
+            css_id = self._page.locator('css=' + css).nth(index).get_attribute('id')
+            xp = self._page.locator(xpath)
+            self.assertEqual(xp.count(), 1, xpath)
+            self.assertEqual(xp.get_attribute('id'), css_id, 'index=%d' % index)
+
+    def test_nth_of_type_segment_matches_same_element(self):
+        css = 'div > div:nth-of-type(2) > input'
+        xpath = inline_nth('css=' + css, 0)[0]
+        self.assertEqual(self._page.locator('css=' + css).get_attribute('id'), 'x2')
+        self.assertEqual(self._page.locator(xpath).get_attribute('id'), 'x2')
+
+    def test_bare_css_and_converted_xpath_match_same_order(self):
+        css = 'div > div > input'
+        css_ids = self._page.locator('css=' + css).evaluate_all(
+            "els => els.map(e => e.id)")
+        xp_ids = self._page.locator('xpath=//div/div/input').evaluate_all(
+            "els => els.map(e => e.id)")
+        self.assertEqual(css_ids, ['x1', 'x2', 'x3'])
+        self.assertEqual(xp_ids, css_ids)
+
+
+class LocatorVarsMergeNthTest(unittest.TestCase):
+    """同一条 css 结构路径取不同序号时，不能合并成同一个变量。"""
+
+    def test_different_nth_gets_separate_vars(self):
+        import tempfile
+        from pathlib import Path
+        from app.services.recording import locator_vars
+
+        css = 'css=div > div:nth-of-type(3) > input'
+
+        def target(index, alias):
+            candidate = _candidate('rf_css', css, 5, index)
+            return {
+                'alias': alias, 'status': 'ambiguous',
+                'candidates': [candidate],
+                'primary': None, 'snap': {'tag': 'input', 'role': 'checkbox'},
+                'page': {'route': '/tab-index/settings'},
+                'chosen': {'desc': candidate['desc'], 'index': index},
+            }
+
+        steps = [
+            {'no': 1, 'type': 'click', 'target': target(3, '输入框#5')},
+            {'no': 2, 'type': 'click', 'target': target(3, '输入框#5')},
+            {'no': 3, 'type': 'click', 'target': target(1, '输入框')},
+            {'no': 4, 'type': 'click', 'target': target(4, '输入框#4')},
+        ]
+
+        def locator_of(t):
+            return emit._locator_info(t, 'robot-selenium')['locator']
+
+        target_path = '测试用例层/配置优化/网元配置/用例.robot'
+        with tempfile.TemporaryDirectory() as tmp:
+            built = locator_vars.build(steps, {}, target_path, tmp, locator_of)
+            vars_map = built['vars']
+            self.assertEqual(vars_map['1'], vars_map['2'])
+            self.assertEqual(len({vars_map['1'], vars_map['3'], vars_map['4']}), 3)
+            rel = locator_vars.file_rel(target_path)
+            text = (Path(tmp) / rel).read_text(encoding='utf-8')
+            self.assertIn('xpath=(//div/div[3]/input)[4]', text)
+            self.assertIn('xpath=(//div/div[3]/input)[2]', text)
+            self.assertIn('xpath=(//div/div[3]/input)[5]', text)
+            self.assertNotIn('css=div > div:nth-of-type(3) > input', text)
 
 
 if __name__ == '__main__':

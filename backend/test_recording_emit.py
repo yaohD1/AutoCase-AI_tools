@@ -498,8 +498,8 @@ class EmitTest(unittest.TestCase):
         """定位不唯一不再整体拒绝：降级成「最窄候选 + 录制序号」，并在提示词里给出 nth。"""
         bad = _rf_step()
         bad['no'] = 7
-        dup = {'kind': 'rf_css', 'desc': 'rf css:a', 'count': 2, 'index': 1,
-               'spec': {'kind': 'rf_css', 'method': 'locator', 'args': ['css=a'], 'kwargs': {}, 'desc': 'x'}}
+        dup = {'kind': 'rf_css', 'desc': 'rf css:a.row-del', 'count': 2, 'index': 1,
+               'spec': {'kind': 'rf_css', 'method': 'locator', 'args': ['css=a.row-del'], 'kwargs': {}, 'desc': 'x'}}
         bad['target']['candidates'] = [dup]
         bad['target']['primary'] = None
         runner = FakeRunner(write(TARGET, ROBOT()))
@@ -509,11 +509,29 @@ class EmitTest(unittest.TestCase):
         self.assertEqual(result['degraded'][0]['no'], 7)
         self.assertEqual(result['degraded'][0]['matches'], 2)
         self.assertEqual(result['degraded'][0]['nth'], 1)
-        # css 选择器带不了序号，nth 仍要告诉写手；定位本身已经是变量。
+        # 带 class 的 css 带不了序号，nth 仍要告诉写手；定位本身已经是变量。
         self.assertIn('"nth": 1', runner.prompts[0])
         self.assertIn('${tests用户名输入框-2}', runner.prompts[0])
         self.assertIn('"match_count": 2', runner.prompts[0])
         self.assertTrue((self.ws / TARGET).is_file())
+
+    def test_structural_css_ambiguous_step_inlines_nth_into_variable(self):
+        """结构路径（纯标签 + nth-of-type）能转成带序号的 xpath，写进资源文件。"""
+        bad = _rf_step()
+        bad['no'] = 7
+        css = 'css=div > div:nth-of-type(3) > input'
+        dup = {'kind': 'rf_css', 'desc': 'rf css:' + css, 'count': 5, 'index': 3,
+               'spec': {'kind': 'rf_css', 'method': 'locator', 'args': [css], 'kwargs': {}, 'desc': 'x'}}
+        bad['target']['candidates'] = [dup]
+        bad['target']['primary'] = None
+        runner = FakeRunner(write(TARGET, ROBOT()))
+        result = self._gen(runner, [(True, 'ok')], steps=[_rf_step(), bad])
+        self.assertTrue(result['validated'])
+        body = (self.ws / '.autocase/locators/login页面元素.resource').read_text(encoding='utf-8')
+        self.assertIn('xpath=(//div/div[3]/input)[4]', body)
+        self.assertNotIn(css, body)
+        # 序号已经写进定位，提示词里不应再让写手拼 nth。
+        self.assertNotIn('"nth": 3', runner.prompts[0])
 
     def test_rf_row_scoped_locator_reaches_the_resource_file(self):
         """行锚定的 RF 定位是一条自足的 xpath，原样进资源文件，不该再被 nth 改写。"""
@@ -1080,6 +1098,108 @@ class ReusableScopeTest(unittest.TestCase):
         # 正常说明原样保留：调用录制下来的动作是合法写法，不能误伤。
         self.assertEqual('点击一级菜单「终端管理」', out['steps'][2]['note'])
         self.assertEqual('调用已封装的动作「登录网管」', out['steps'][3]['note'])
+
+
+class HiddenControlWaitTest(unittest.TestCase):
+    """组件库 opacity:0 的原生勾选控件：Selenium 判不可见，Visible 等待必超时。"""
+
+    def _checkbox_step(self, no=3):
+        candidate = {'kind': 'rf_xpath', 'desc': "rf xpath://input[@type='checkbox']",
+                     'count': 1, 'relation': 'self',
+                     'spec': {'kind': 'rf_xpath', 'method': 'locator',
+                              'args': ["xpath=//input[@type='checkbox']"], 'kwargs': {}, 'desc': 'x'}}
+        return {
+            'no': no, 'type': 'click', 'text': '打开开关', 'settle': {'timeout': 5},
+            'target': {'alias': '开关', 'status': 'unique', 'candidates': [candidate],
+                       'primary': candidate,
+                       'snap': {'tag': 'input', 'type': 'checkbox'}},
+        }
+
+    def test_prompt_marks_hidden_control_only_for_rf_click(self):
+        step = self._checkbox_step()
+        item = emit._steps_for_prompt([step], emit.RF_FRAMEWORK,
+                                      locator_vars={'3': '${开关}'})[0]
+        self.assertTrue(item['target'].get('hidden_control'))
+        pw = emit._steps_for_prompt([step], emit.PW_FRAMEWORK)[0]
+        self.assertNotIn('hidden_control', pw['target'])
+
+    def test_settle_rules_explain_hidden_control_exception(self):
+        text = emit._settle_rules({
+            'framework': emit.RF_FRAMEWORK,
+            'steps': [{'no': 1, 'type': 'click', 'settle': {'timeout': 5},
+                       'target': {'hidden_control': True}}],
+        })
+        self.assertIn('hidden_control', text)
+        self.assertIn('Wait Until Element Is Enabled', text)
+
+    def test_fix_rewrites_only_hidden_control_locator(self):
+        text = ('    Wait Until Element Is Visible    ${开关}    5s\n'
+                '    Click Element    ${开关}\n'
+                '    Wait Until Element Is Visible    ${别的}    5s\n')
+        fixed, count = emit._fix_hidden_control_waits(text, {'${开关}'})
+        self.assertEqual(count, 1)
+        self.assertIn('Wait Until Element Is Enabled    ${开关}    5s', fixed)
+        self.assertIn('Wait Until Element Is Visible    ${别的}    5s', fixed)
+        # 幂等：再跑一次不该再改。
+        again, count2 = emit._fix_hidden_control_waits(fixed, {'${开关}'})
+        self.assertEqual(count2, 0)
+        self.assertEqual(again, fixed)
+
+    def test_hidden_control_locators_uses_variable_name(self):
+        step = self._checkbox_step()
+        locator = {'vars': {'3': '${开关}'}, 'action_vars': {}}
+        self.assertEqual(emit._hidden_control_locators([step], {}, locator), {'${开关}'})
+
+    def test_generate_rewrites_visible_wait_to_enabled(self):
+        ws = Path(tempfile.mkdtemp(prefix='emit-ws-'))
+        self.addCleanup(shutil.rmtree, str(ws), True)
+        (ws / 'README.md').write_text('seed', encoding='utf-8')
+        body = ('*** Test Cases ***\nLogin\n'
+                '    Wait Until Element Is Visible    ${tests开关}    5s\n'
+                '    Click Element    ${tests开关}\n')
+        runner = FakeRunner(write(TARGET, body))
+        with PATCH_KW, mock.patch.object(toolchain, 'dryrun', side_effect=[(True, 'ok')]):
+            result = emit.generate(runner, ws, 'p/m', [_rf_step(), self._checkbox_step()],
+                                   'robot-selenium', TARGET, 'Login', python=sys.executable)
+        self.assertTrue(result['validated'])
+        text = (ws / TARGET).read_text(encoding='utf-8')
+        self.assertIn('Wait Until Element Is Enabled    ${tests开关}    5s', text)
+        self.assertNotIn('Wait Until Element Is Visible    ${tests开关}', text)
+        self.assertIn('"hidden_control": true', runner.prompts[0])
+
+
+class PlatformBackupTest(unittest.TestCase):
+    """生成前拍快照，生成后只记录真正改过的平台文件，供撤销时一并回滚。"""
+
+    def test_rf_candidates_cover_locators_libraries_and_slider_model(self):
+        rels = emit._platform_candidates('测试用例层/配置优化/网元配置/用例.robot', 'robot-selenium')
+        self.assertIn('.autocase/libraries/SliderLibrary.py', rels)
+        self.assertIn('.autocase/libraries/TableLibrary.py', rels)
+        self.assertIn('.autocase/slider_model.resource', rels)
+        self.assertTrue(any(r.startswith('.autocase/locators/') for r in rels))
+        self.assertIn('.autocase/locators/公共/公共页面元素.resource', rels)
+
+    def test_playwright_candidates_are_next_to_the_target(self):
+        rels = emit._platform_candidates('tests/a.spec.ts', 'playwright')
+        self.assertIn('tests/utils/slider.ts', rels)
+        self.assertIn('tests/utils/table.ts', rels)
+
+    def test_backups_only_keep_changed_files(self):
+        ws = Path(tempfile.mkdtemp(prefix='emit-ws-'))
+        self.addCleanup(shutil.rmtree, str(ws), True)
+        (ws / '.autocase').mkdir()
+        (ws / '.autocase' / 'same.resource').write_bytes(b'same')
+        (ws / '.autocase' / 'changed.resource').write_bytes(b'old')
+        before = emit._capture_platform_files(ws, [
+            '.autocase/same.resource', '.autocase/changed.resource', '.autocase/created.resource'])
+        (ws / '.autocase' / 'changed.resource').write_bytes(b'new')
+        (ws / '.autocase' / 'created.resource').write_bytes(b'created')
+        backups = emit._platform_backups(ws, before)
+        self.assertNotIn('.autocase/same.resource', backups)
+        self.assertEqual(backups['.autocase/changed.resource']['before'], 'b2xk')
+        self.assertIsNotNone(backups['.autocase/changed.resource']['after'])
+        self.assertIsNone(backups['.autocase/created.resource']['before'])
+        self.assertIsNotNone(backups['.autocase/created.resource']['after'])
 
 
 if __name__ == '__main__':

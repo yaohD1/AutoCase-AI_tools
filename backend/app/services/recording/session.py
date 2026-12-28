@@ -301,7 +301,9 @@ COMMAND_TIMEOUT = 60
 CLOSE_TIMEOUT = 8
 # 「定位详情」最多带回多少个匹配元素：弹窗里再多人也没法一条条看，40 已经够判断了。
 LOCATE_MAX_ITEMS = 40
-PICK_OFF_TAGS = ('select', 'label')
+# select 的点击由 change 表达，一律不单独记 click；label 只在真的关联了表单控件时丢弃
+# （树组件常用 <label> 当节点，如 label.mdc-tree-node__label，那种点击必须录成步骤）。
+PICK_OFF_TAGS = ('select',)
 NON_TEXT_INPUT_TYPES = ('button', 'submit', 'reset', 'checkbox', 'radio')
 # 被录制页面里的浮层：只显示最近几步，避免面板过高挡住应用。
 HUD_RECENT_STEPS = 3
@@ -2788,6 +2790,38 @@ class RecordingSession(object):
         self._schedule_hud()
         return self.snapshot()
 
+    def insert_wait_before(self, no, seconds=1.0):
+        """在指定步骤前插一条固定等待（即时回放发现时序问题后的一键补等待）。
+
+        插的是普通 sleep 步骤，后续回放/生成完全按普通录制步骤处理，不引入任何自动等待。
+        """
+        st = getattr(self, '_replay', None)
+        if st and st.get('running'):
+            raise RecordingError('回放进行中，等这次回放结束再插入等待')
+        try:
+            checked = intent_mod.validate({'type': 'sleep', 'seconds': seconds}, self.aliases())
+        except intent_mod.IntentError as exc:
+            raise RecordingError(str(exc))
+        with self._lock:
+            idx = self._index_of(no)
+            target = self._steps[idx]
+            # 不能插进「点击 → 新标签页」之间：目标本身是 new_page 时插到触发它的点击前。
+            if target.get('type') == 'new_page' and idx > 0:
+                idx -= 1
+                target = self._steps[idx]
+            step = ir.make_step('sleep', no=0, source='manual',
+                                page_index=target.get('page_index') or 0)
+            step['intent'] = checked
+            # 插在分组里时跟着组走，免得把一个连续分组切成两段。
+            if target.get('group'):
+                step['group'] = target['group']
+            self._steps.insert(idx, step)
+            # 提示对应的是插入前那次回放，插完就摘掉，避免改完还挂着旧提示。
+            target.pop('replay_hint', None)
+            self._renumber()
+        self._schedule_hud()
+        return self.snapshot()
+
     def _insert_step(self, step, after_no):
         """插到 after_no 之后（None 表示跟着补录锚点，没有锚点才追加到末尾）。
         调用方需持有 self._lock。
@@ -3678,6 +3712,41 @@ class RecordingSession(object):
                     pass
         return origins
 
+    def _reset_browser_zoom(self):
+        """回放前把录制浏览器的页面缩放恢复默认（100%）。
+
+        调试时用户常用 Ctrl+滚轮 / Ctrl+加减 缩放页面看细节；录制浏览器只有一个，
+        点「即时回放」后会带着这个缩放跑，响应式断点和元素尺寸都跟录制时不一样。
+        Playwright / CDP 没有浏览器缩放接口，走 Win32 给主窗口发 Ctrl+0。
+        """
+        if getattr(self, '_headless', True) or not winwindows.available():
+            return False
+        panel = getattr(self, '_panel_hwnd', 0) or 0
+        hwnd = getattr(self, '_main_hwnd', 0) or 0
+        if not hwnd or hwnd == panel or not winwindows.is_visible(hwnd):
+            hwnd = 0
+            try:
+                pid = self._browser_pid()
+                for item in (winwindows.find_windows(pid) if pid else []):
+                    if item != panel:
+                        hwnd = item
+                        break
+            except Exception:
+                hwnd = 0
+            if hwnd:
+                self._main_hwnd = hwnd
+        if not hwnd:
+            return False
+        try:
+            ok = winwindows.reset_browser_zoom(hwnd)
+        except Exception:
+            logger.warning('回放前重置浏览器缩放失败', exc_info=True)
+            return False
+        if ok:
+            # 缩放变化由浏览器异步应用，等一下让布局按 100% 落定再跑第一步。
+            time.sleep(0.2)
+        return ok
+
     def _start_replay_now(self, from_no=None, fresh=False):
         if self._context is None or not self._context.pages:
             raise RecordingError('浏览器已关闭，没有可以回放的页面')
@@ -3705,6 +3774,9 @@ class RecordingSession(object):
                 # 实际跑的是第 1 步，用户会以为改的那一处没生效，白等一轮。
                 # 起点可能刚被删除，或者编号在插入/拖动后变了——直接说清楚。
                 raise RecordingError('找不到第 %s 步，可能刚被删除或编号变了' % from_no)
+        # 调试时可能缩放过录制页面：回放要按默认缩放跑，否则响应式断点和元素尺寸
+        # 会跟录制时不一致。失败不影响回放，照常继续。
+        self._reset_browser_zoom()
         # 回放期间必须停收步骤：系统自己的点击同样会走 expose_binding，
         # 不停的话就跑一步往列表里插一步。暂停态仍然允许拾取（见 _on_event），
         # 失败后改定位正好用得上。
@@ -3852,21 +3924,24 @@ class RecordingSession(object):
             st['probe'] = probe
         if upcoming and upcoming.get('type') == 'new_page':
             with self._context.expect_page() as info:
-                replay_mod._run_step(step, page, st['framework'],
-                                     workspace=st['workspace'], run_dir=st['run_dir'],
-                                     variables=st['vars'], should_stop=self._replay_should_stop,
-                                     pump=self._serve_ui_commands)
+                _chosen, _poll, hint = replay_mod.run_step_with_timing(
+                    step, page, st['framework'],
+                    workspace=st['workspace'], run_dir=st['run_dir'],
+                    variables=st['vars'], should_stop=self._replay_should_stop,
+                    pump=self._serve_ui_commands)
             info.value.wait_for_load_state()
             self._replay_arm_timeout(info.value)
             st['index'] = i + 2
             st['done'] = i + 2
             st['current'] = self._replay_origin_no(upcoming)
+            self._replay_mark_ok(step, hint)
             self._replay_clear_error(st)
             return
-        replay_mod._run_step(step, page, st['framework'],
-                             workspace=st['workspace'], run_dir=st['run_dir'],
-                             variables=st['vars'], should_stop=self._replay_should_stop,
-                             pump=self._serve_ui_commands)
+        _chosen, _poll, hint = replay_mod.run_step_with_timing(
+            step, page, st['framework'],
+            workspace=st['workspace'], run_dir=st['run_dir'],
+            variables=st['vars'], should_stop=self._replay_should_stop,
+            pump=self._serve_ui_commands)
         if step.get('type') == 'dialog' and probe and probe.get('no') == step.get('no'):
             if not probe.get('seen'):
                 raise RecordingError('这一步应该有弹窗，但实际没有弹出来（上一步可能没点中）')
@@ -3874,7 +3949,7 @@ class RecordingSession(object):
             st['probe'] = None
         st['index'] = i + 1
         st['done'] = i + 1
-        self._replay_clear_error(st)
+        self._replay_mark_ok(step, hint)
 
     def _replay_fail(self, st, exc):
         no = st.get('current')
@@ -3900,6 +3975,11 @@ class RecordingSession(object):
                     'message': message[:400],
                     'at': time.strftime('%Y-%m-%d %H:%M:%S'),
                 }
+            # 时序类失败（明确被提示条/遮罩挡住）也挂等待提示，界面可一键插入固定等待。
+            hint = getattr(exc, 'hint', None)
+            origin.pop('replay_hint', None)
+            if hint:
+                origin['replay_hint'] = hint
             # 锚点不在这里动：失败步只是「刚才跑到哪儿」，不是用户选的续录位置。
             # 以前自动把锚点切到失败步，用户明明选了第 74 步，插一步却落到 75 之后，
             # 界面上还看不出是谁改的。要在这里继续录，点红卡上的「从这里继续录制」。
@@ -3914,6 +3994,16 @@ class RecordingSession(object):
             return None
         return step.get('_action')
 
+    def _replay_mark_ok(self, step, hint=None):
+        """一步跑通：摘掉旧失败/旧等待提示；这次实测慢或重试过就挂上新提示。"""
+        origin = self._step_by_no(self._replay_origin_no(step))
+        if origin is None:
+            return
+        origin.pop('replay_error', None)
+        origin.pop('replay_hint', None)
+        if hint:
+            origin['replay_hint'] = hint
+
     def _replay_clear_error(self, st):
         """这一步跑通了，把上一轮留在它身上的失败标记摘掉。
 
@@ -3923,6 +4013,7 @@ class RecordingSession(object):
         origin = self._step_by_no(st.get('current'))
         if origin is not None:
             origin.pop('replay_error', None)
+            origin.pop('replay_hint', None)
 
 
     def _pump(self):
@@ -6585,6 +6676,8 @@ class RecordingSession(object):
         if kind == 'click' and snap['tag'] == 'textarea' and not snap.get('readonly'):
             return
         if kind == 'click' and snap['tag'] in PICK_OFF_TAGS:
+            return
+        if kind == 'click' and snap['tag'] == 'label' and snap.get('label_control'):
             return
 
         # 记录元素所在的 iframe（主框架为 None），回放时据此找到同一个框架。

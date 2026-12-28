@@ -1,9 +1,12 @@
 import base64
+import io
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
@@ -83,6 +86,68 @@ class RecordServiceTest(unittest.TestCase):
         records.revert(record)
         self.assertEqual((self.ws / TARGET).read_bytes(), OLD)
 
+    def _platform_backup(self, rel, before, after):
+        return {
+            rel: {
+                'before': base64.b64encode(before).decode('ascii') if before is not None else None,
+                'after': records._sha(after) if after is not None else None,
+            }
+        }
+
+    def test_revert_rolls_back_platform_files_created_and_updated(self):
+        """撤销写入时：这次新建的定位资源要删掉，改过的共享库要恢复生成前内容。"""
+        target = '测试用例层/用例.robot'
+        target_path = self.ws / target
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(NEW)
+        locator_rel = '.autocase/locators/配置优化/页面元素.resource'
+        locator_path = self.ws / locator_rel
+        locator_path.parent.mkdir(parents=True, exist_ok=True)
+        locator_after = b'${x}    xpath=//x\n'
+        locator_path.write_bytes(locator_after)
+        lib_rel = '.autocase/libraries/SliderLibrary.py'
+        lib_path = self.ws / lib_rel
+        lib_path.parent.mkdir(parents=True, exist_ok=True)
+        lib_old = b'# old slider\n'
+        lib_new = b'# new slider\n'
+        lib_path.write_bytes(lib_new)
+        backups = {}
+        backups.update(self._platform_backup(locator_rel, None, locator_after))
+        backups.update(self._platform_backup(lib_rel, lib_old, lib_new))
+        record = records.create(
+            self.ws, target, 'robot-selenium', '用例', 'p/m', None, NEW, [], 'ok',
+            platform_backups=backups)
+        records.revert(record)
+        self.assertFalse(target_path.exists())
+        self.assertFalse(locator_path.exists())
+        self.assertEqual(lib_path.read_bytes(), lib_old)
+        self.assertEqual(record._platform_revert['deleted'], [locator_rel])
+        self.assertEqual(record._platform_revert['restored'], [lib_rel])
+        self.assertEqual(record._platform_revert['skipped'], [])
+
+    def test_revert_skips_platform_file_changed_after_generation(self):
+        """平台文件生成后又被改过（别的生成/手工修改）：跳过，不覆盖新内容。"""
+        locator_rel = '.autocase/locators/公共/公共页面元素.resource'
+        locator_path = self.ws / locator_rel
+        locator_path.parent.mkdir(parents=True, exist_ok=True)
+        old = b'${old}    xpath=//old\n'
+        generated = b'${old}    xpath=//old\n${new}    xpath=//new\n'
+        newer = b'${old}    xpath=//old\n${new}    xpath=//new\n${other}    xpath=//other\n'
+        locator_path.write_bytes(newer)
+        backups = self._platform_backup(locator_rel, old, generated)
+        self._write(NEW)
+        record = records.create(
+            self.ws, TARGET, 'robot-selenium', 'Login', 'p/m', None, NEW, [], 'ok',
+            platform_backups=backups)
+        records.revert(record)
+        self.assertEqual(locator_path.read_bytes(), newer)
+        self.assertEqual(record._platform_revert['skipped'], [locator_rel])
+
+    def test_platform_backups_are_not_exposed_in_record_dict(self):
+        """备份里有文件内容 base64，不能原样发给前端。"""
+        record = self._record(None, NEW)
+        self.assertNotIn('platform_backups', record.to_dict())
+
     def test_file_changed_after_generation_blocks_commit_and_revert(self):
         record = self._record(None, NEW)
         self._write(b'someone edited this')
@@ -112,6 +177,64 @@ class RecordServiceTest(unittest.TestCase):
         records.revert(record)
         with self.assertRaises(records.RecordError):
             records.revert(record)
+
+    def test_export_package_contains_target_platform_and_changed_files(self):
+        """生成包按工作区相对路径打包：脚本 + 定位资源 + 辅助库 + 改动文件。"""
+        target = '测试用例层/配置优化/核心网配置/网元配置/用例.robot'
+        target_path = self.ws / target
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_bytes(NEW)
+        locator = self.ws / '.autocase/locators/配置优化/网元配置页面元素.resource'
+        locator.parent.mkdir(parents=True, exist_ok=True)
+        locator.write_text('${x}    xpath=//x\n', encoding='utf-8')
+        lib = self.ws / '.autocase/libraries/SliderLibrary.py'
+        lib.parent.mkdir(parents=True, exist_ok=True)
+        lib.write_text('# slider\n', encoding='utf-8')
+        helper = self.ws / 'tests/helper.py'
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.write_text('# helper\n', encoding='utf-8')
+        platform = [
+            {'path': '.autocase/locators/配置优化/网元配置页面元素.resource', 'state': 'updated'},
+            {'path': '../../../../.autocase/libraries/SliderLibrary.py', 'state': 'reused'},
+            {'path': '../../../../.autocase/libraries/Missing.py', 'state': 'reused'},
+            {'path': '../../../../../evil.txt'},
+            {'path': 'C:/Windows/win.ini'},
+        ]
+        record = records.create(
+            self.ws, target, 'robot-selenium', '登录', 'p/m', None, NEW, [], 'ok',
+            platform_files=platform, changed_files=[target, 'tests/helper.py'])
+        data, filename = records.export_package(record)
+        self.assertTrue(filename.endswith('.zip'))
+        self.assertIn('生成包', filename)
+        with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+            self.assertEqual(set(bundle.namelist()), {
+                target,
+                '.autocase/locators/配置优化/网元配置页面元素.resource',
+                '.autocase/libraries/SliderLibrary.py',
+                'tests/helper.py',
+                '.autocase/generation-package.json',
+            })
+            self.assertEqual(bundle.read(target), NEW)
+            manifest = json.loads(bundle.read('.autocase/generation-package.json').decode('utf-8'))
+            self.assertEqual(manifest['kind'], records.PACKAGE_KIND)
+            self.assertEqual(manifest['target_path'], target)
+            roles = {item['path']: item['role'] for item in manifest['files']}
+            self.assertEqual(roles[target], 'target')
+            self.assertEqual(roles['.autocase/locators/配置优化/网元配置页面元素.resource'], 'locator')
+            self.assertEqual(roles['.autocase/libraries/SliderLibrary.py'], 'platform')
+            self.assertEqual(roles['tests/helper.py'], 'changed')
+            self.assertEqual(manifest['missing'], ['.autocase/libraries/Missing.py'])
+
+    def test_export_package_rejects_failed_or_missing_target(self):
+        failed = records.create(self.ws, TARGET, 'robot-selenium', 'Login', 'p/m',
+                                OLD, None, [], '', status='failed')
+        with self.assertRaises(records.RecordError):
+            records.export_package(failed)
+        record = self._record(None, NEW)
+        (self.ws / TARGET).unlink()
+        with self.assertRaises(records.RecordError) as ctx:
+            records.export_package(record)
+        self.assertIn('目标文件不存在', str(ctx.exception))
 
     def test_recording_rows_are_separate_from_automation_generations(self):
         before = AutomationGeneration.query.count()
@@ -242,8 +365,56 @@ class RecordRouteTest(unittest.TestCase):
         self.assertEqual(reverted.status_code, 200, reverted.get_json())
         self.assertFalse((self.ws / 'tests' / 'route_b.robot').exists())
 
+    def test_export_generation_package_through_route(self):
+        generation_id = self._generate('tests/route_export.robot').get_json()['generation_id']
+        r = self.client.get('/api/automation/recording/generations/%s/export' % generation_id)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.mimetype, 'application/zip')
+        with zipfile.ZipFile(io.BytesIO(r.data)) as bundle:
+            self.assertIn('tests/route_export.robot', bundle.namelist())
+            self.assertIn('.autocase/generation-package.json', bundle.namelist())
+
+    def test_revert_through_route_rolls_back_platform_file_and_hides_backups(self):
+        target = 'tests/route_platform.robot'
+        locator_rel = '.autocase/locators/route/route.resource'
+        locator_path = self.ws / locator_rel
+        locator_path.parent.mkdir(parents=True, exist_ok=True)
+        locator_path.write_bytes(b'${x}    xpath=//x\n')
+        after_sha = records._sha(locator_path.read_bytes())
+
+        def generate(runner, workspace, model, steps, framework, target_path, title, python=None,
+                     overwrite=False, plan=None, plan_feedback=None, progress=None,
+                     storage_state=None, memory=None, session=None, write_scope='exact',
+                     actions=None, teardown=None, groups=None):
+            path = Path(workspace) / target_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(NEW)
+            return {'path': target_path, 'changed': [target_path], 'validated': True,
+                    'framework': framework, 'detected': framework, 'reply': 'ok',
+                    'platform_backups': {
+                        locator_rel: {'before': None, 'after': after_sha},
+                    }}
+
+        with mock.patch.object(emit, 'generate', side_effect=generate):
+            r = self.client.post('/api/automation/recording/generate', json={
+                'model': 'p/m', 'workspace_path': 'proj', 'framework': 'robot-selenium',
+                'target_path': target, 'title': 'Login', 'overwrite': False,
+                'plan': {'steps': [{'no': 1, 'action': 'write'}]},
+            })
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertNotIn('platform_backups', r.get_json())
+        generation_id = r.get_json()['generation_id']
+        detail = self.client.get('/api/automation/recording/generations/' + generation_id).get_json()
+        self.assertNotIn('platform_backups', detail)
+        reverted = self.client.post('/api/automation/recording/generations/%s/revert' % generation_id)
+        self.assertEqual(reverted.status_code, 200, reverted.get_json())
+        self.assertEqual(reverted.get_json()['platform_revert']['deleted'], [locator_rel])
+        self.assertFalse(locator_path.exists())
+        self.assertFalse((self.ws / target).exists())
+
     def test_unknown_generation_is_not_found(self):
         self.assertEqual(self.client.get('/api/automation/recording/generations/nope').status_code, 404)
+        self.assertEqual(self.client.get('/api/automation/recording/generations/nope/export').status_code, 404)
         self.assertEqual(self.client.post('/api/automation/recording/generations/nope/revert').status_code, 404)
 
     def test_failed_generation_without_touching_the_file_creates_no_record(self):

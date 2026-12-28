@@ -226,6 +226,54 @@
         "submit_plan": false,
         "skill": false
       }
+    },
+    "case-operator": {
+      "description": "Use this agent to execute one AutoCase test case on a real page with the native Playwright browser tools and report the result.",
+      "mode": "subagent",
+      "prompt": "{file:.opencode/prompts/case-operator.md}",
+      "permission": {
+        "edit": {
+          "*": "deny"
+        },
+        "write": {
+          "*": "deny"
+        },
+        "bash": {
+          "*": "deny"
+        },
+        "task": "deny"
+      },
+      "tools": {
+        "ls": false,
+        "glob": false,
+        "grep": false,
+        "read": false,
+        "edit": false,
+        "write": false,
+        "bash": false,
+        "task": false,
+        "webfetch": false,
+        "todowrite": false,
+        "apply_patch": false,
+        "submit_plan": false,
+        "skill": false,
+        "playwright_browser_navigate": true,
+        "playwright_browser_navigate_back": true,
+        "playwright_browser_click": true,
+        "playwright_browser_type": true,
+        "playwright_browser_select_option": true,
+        "playwright_browser_press_key": true,
+        "playwright_browser_hover": true,
+        "playwright_browser_snapshot": true,
+        "playwright_browser_wait_for": true,
+        "playwright_browser_take_screenshot": true,
+        "playwright_browser_handle_dialog": true,
+        "playwright_browser_evaluate": true,
+        "playwright_browser_console_messages": true,
+        "playwright_browser_network_requests": true,
+        "playwright_browser_file_upload": true,
+        "playwright_browser_close": true
+      }
     }
   }
 }

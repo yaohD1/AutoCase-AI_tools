@@ -14,9 +14,9 @@ from flask import Blueprint, Response, current_app, jsonify, request, send_file
 
 from app.services.automation_generator import AutomationScriptGenerator
 from app.services.opencode_runner import OpenCodeRunner
-from app.models import RecordingDraft, db
+from app.models import RecordingDraft, TestCase, db
 from app.models.recording_generation import RecordingGeneration
-from app.services.recording import assets, debug, detect, draft_io, drafts, emit, grouping, guard, naming, records, replay, runner
+from app.services.recording import ai_operator, assets, debug, detect, draft_io, drafts, emit, grouping, guard, naming, records, replay, runner
 from app.services.recording import emit_session, intent, memory, progress, table_probe, verify
 from app.services.recording.ask_pool import AskUnavailable
 from app.services.recording.session import RecordingBusy, RecordingError, RecordingSession
@@ -816,6 +816,16 @@ def add_recording_step():
         return _error(str(exc), 400)
 
 
+@recording_bp.route('/automation/recording/steps/<int:no>/insert-wait', methods=['POST'])
+def insert_recording_wait(no):
+    """即时回放发现时序问题后，在指定步骤前插一条固定等待（普通 sleep 步骤）。"""
+    body = request.get_json(silent=True) or {}
+    seconds = body.get('seconds')
+    if seconds is None:
+        seconds = 1.0
+    return _mutate(lambda session: session.insert_wait_before(no, seconds))
+
+
 @recording_bp.route('/automation/recording/capture', methods=['POST'])
 def add_recording_capture():
     """插入一步「取值」：把页面上的一处文字读出来存进变量。
@@ -1473,10 +1483,14 @@ def generate_recording():
             groups=ctx['groups'],
         )
         progress.mark('record')
+        # 平台文件备份含 base64 内容，只进库，不能原样发给前端。
+        platform_backups = result.pop('platform_backups', None)
         record = records.create(
             ctx['workspace'], target_path, ctx['framework'], ctx['title'], ctx['model'], original,
             target_abs.read_bytes(), steps, result.get('reply'),
             platform_files=result.get('platform_files'),
+            changed_files=result.get('changed'),
+            platform_backups=platform_backups,
         )
         result['generation_id'] = record.id
         # 前端要凭这两个字段把用户送到执行页，并提前勾好刚写出的脚本：
@@ -2103,6 +2117,23 @@ def get_recording_generation(generation_id):
     return jsonify({**record.to_dict(), **records.preview(record)}), 200
 
 
+@recording_bp.route('/automation/recording/generations/<generation_id>/export', methods=['GET'])
+def export_recording_generation(generation_id):
+    """把这次生成写出的文件打成 zip：脚本本体 + 定位资源 + 平台辅助库 + 其他改动。
+
+    目录结构按工作区相对路径镜像，解压到目标工作区根目录就能直接覆盖。
+    """
+    record = _record_or_404(generation_id)
+    if record is None:
+        return _error('没有这条录制生成记录', 404)
+    try:
+        data, filename = records.export_package(record)
+    except records.RecordError as exc:
+        return _error(str(exc), 409)
+    return send_file(io.BytesIO(data), mimetype='application/zip', as_attachment=True,
+                     download_name=filename)
+
+
 @recording_bp.route('/automation/recording/generations/<generation_id>/commit', methods=['POST'])
 def commit_recording_generation(generation_id):
     record = _record_or_404(generation_id)
@@ -2125,7 +2156,9 @@ def revert_recording_generation(generation_id):
         records.revert(record)
     except records.RecordError as exc:
         return _error(str(exc), 409)
-    return jsonify(record.to_dict()), 200
+    data = record.to_dict()
+    data['platform_revert'] = getattr(record, '_platform_revert', None)
+    return jsonify(data), 200
 
 
 @recording_bp.route('/automation/recording/detect', methods=['GET'])
@@ -2220,3 +2253,47 @@ def start_recording_replay():
 @recording_bp.route('/automation/recording/replay/stop', methods=['POST'])
 def stop_recording_replay():
     return _mutate(lambda session: session.stop_replay())
+
+
+# ---- AI 执行用例（试跑）：原生 Playwright 浏览器工具，不接录制工具集 ----
+
+@recording_bp.route('/automation/recording/ai-operator/start', methods=['POST'])
+def start_ai_case_operator():
+    body = request.get_json(silent=True) or {}
+    case_id = str(body.get('case_id') or '').strip()
+    if not case_id:
+        return _error('请选择一条用例', 400)
+    testcase = TestCase.query.get(case_id)
+    if not testcase:
+        return _error('用例不存在', 404)
+    base_url = str(body.get('base_url') or '').strip()
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        return _error('起始地址必须是 http 或 https 地址', 400)
+    model = str(body.get('model') or '').strip()
+    if not model:
+        return _error('请先在配置里选择模型', 400)
+    try:
+        data = ai_operator.start_case_run(
+            _opencode_config(), testcase.to_dict(), base_url, model)
+    except ai_operator.OperatorBusy as exc:
+        return _error(str(exc), 409)
+    except ValueError as exc:
+        return _error(str(exc), 400)
+    return jsonify(data), 202
+
+
+@recording_bp.route('/automation/recording/ai-operator/<run_id>', methods=['GET'])
+def get_ai_case_operator(run_id):
+    data = ai_operator.get_run(run_id)
+    if not data:
+        return _error('这次执行不存在或已过期', 404)
+    return jsonify(data), 200
+
+
+@recording_bp.route('/automation/recording/ai-operator/<run_id>/cancel', methods=['POST'])
+def cancel_ai_case_operator(run_id):
+    data = ai_operator.cancel_run(run_id)
+    if not data:
+        return _error('这次执行不存在或已过期', 404)
+    return jsonify(data), 200

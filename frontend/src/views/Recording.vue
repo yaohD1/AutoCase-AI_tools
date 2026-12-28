@@ -332,6 +332,7 @@
         <el-button :icon="Setting" :type="configReady ? 'default' : 'primary'" @click="configOpen = true">
           配置
         </el-button>
+        <el-button :icon="MagicStick" @click="openAiOperator">AI 执行用例</el-button>
         <el-button :icon="VideoPlay" :disabled="!config.workspace.trim()" @click="goTestRuns">执行测试</el-button>
         <el-button :icon="Tickets" @click="$router.push('/recording/records')">生成记录</el-button>
         <el-button @click="$router.push('/')">返回首页</el-button>
@@ -382,17 +383,41 @@
                 <span :class="['cfg-text', 'cfg-mono', { 'is-empty': !config.baseUrl }]">{{ config.baseUrl || '填写被测系统地址' }}</span>
                 <span class="cfg-hint">编辑</span>
               </div>
-              <el-input
-                v-else
-                :ref="el => setEditRef('baseUrl', el)"
-                v-model="config.baseUrl"
-                class="cfg-input"
-                placeholder="http://127.0.0.1:8080/login"
-                clearable
-                @blur="endEdit"
-                @keyup.enter="endEdit"
-                @keyup.esc="endEdit"
-              />
+              <div v-else class="cfg-url-edit">
+                <!-- 协议固定成 https / http 两选一，地址里只填域名和路径；粘贴完整 URL 时会自动拆出协议。
+                     用 mousedown.prevent 保住输入框焦点，切协议时不会触发 blur 把整行编辑态收掉。 -->
+                <div class="cfg-scheme-seg" role="group" aria-label="地址协议">
+                  <button
+                    type="button"
+                    :class="['cfg-scheme-btn', { 'is-on': baseUrlScheme === 'https' }]"
+                    @mousedown.prevent
+                    @click="baseUrlScheme = 'https'"
+                  >https://</button>
+                  <button
+                    type="button"
+                    :class="['cfg-scheme-btn', { 'is-on': baseUrlScheme === 'http' }]"
+                    @mousedown.prevent
+                    @click="baseUrlScheme = 'http'"
+                  >http://</button>
+                </div>
+                <el-autocomplete
+                  :ref="el => setEditRef('baseUrl', el)"
+                  v-model="baseUrlRest"
+                  class="cfg-input cfg-url-input"
+                  :fetch-suggestions="fetchBaseUrlSuggestions"
+                  :trigger-on-focus="recentUrls.length > 0"
+                  :suffix-icon="ArrowDown"
+                  :debounce="0"
+                  placeholder="192.168.123.135/login"
+                  clearable
+                  popper-class="cfg-url-popper"
+                  @focus="onBaseUrlFocus"
+                  @select="onPickRecentUrl"
+                  @blur="endEdit"
+                  @keyup.enter="endEdit"
+                  @keyup.esc="endEdit"
+                />
+              </div>
             </div>
 
             <!-- 工作区只能从根目录里挑：手填的路径写错，要到生成时才炸 -->
@@ -1262,6 +1287,29 @@
                       title="把接下来录到的步骤插到这一步后面"
                       @click="setInsertAnchor(step.no)"
                     >{{ insertAfterNo === step.no ? '已从这里继续' : '从这里继续录制' }}</el-button>
+                  </div>
+                </div>
+                <div v-if="step.replay_hint" class="step-replay-hint" @click.stop>
+                  <div class="srh-head">
+                    <span class="srh-badge">可能需要等待</span>
+                    <span class="srh-msg" :title="step.replay_hint.message">{{ shortError(step.replay_hint.message) }}</span>
+                    <span v-if="step.replay_hint.at" class="srh-at">{{ step.replay_hint.at }}</span>
+                  </div>
+                  <div class="srh-foot">
+                    <el-button
+                      text
+                      size="small"
+                      :loading="insertingWaitNo === step.no"
+                      :disabled="replayRunning || insertingWaitNo > 0"
+                      :title="`在第 ${step.no} 步前插入固定等待 ${hintSeconds(step)} 秒`"
+                      @click="insertWaitBefore(step)"
+                    >插入等待 {{ hintSeconds(step) }}s</el-button>
+                    <el-button
+                      text
+                      size="small"
+                      :disabled="replayRunning"
+                      @click="replayFrom(step.no)"
+                    >从这步再跑</el-button>
                   </div>
                 </div>
                 <div v-if="step.text" class="step-note">{{ step.text }}</div>
@@ -2360,7 +2408,20 @@
                 placeholder="文字或值"
                 maxlength="500"
               />
+              <el-button
+                v-if="canPickPageText"
+                size="small"
+                :type="draft.picking && draft.pickField === 'page_text' ? 'warning' : 'default'"
+                :plain="draft.picking && draft.pickField === 'page_text'"
+                :disabled="!canInspect"
+                :title="canInspect ? '在页面里点一下要断言的文字，自动填入输入框' : '浏览器已关闭，无法拾取页面文字'"
+                @click="pickForDraft('page_text')"
+              >{{ draft.picking && draft.pickField === 'page_text' ? '请点击…' : '拾取' }}</el-button>
             </div>
+          </div>
+          <div v-if="canPickPageText" class="field-hint">
+            <template v-if="draft.picking && draft.pickField === 'page_text'">请在页面里点一下要断言的文字，Esc 退出拾取</template>
+            <template v-else>点「拾取」后直接在页面上点那段文字，会自动填进输入框</template>
           </div>
 
           <!-- 两值比较：两侧都可以是「变量」或「页面元素 + 取第几个数字」。
@@ -2602,6 +2663,14 @@
                   maxlength="200"
                 />
                 <el-button
+                  size="small"
+                  :type="draft.picking && draft.pickField === 'row_text' && draft.rowPickKey === col.key ? 'warning' : 'default'"
+                  :plain="draft.picking && draft.pickField === 'row_text' && draft.rowPickKey === col.key"
+                  :disabled="!canInspect"
+                  :title="canInspect ? '在页面里点一下要断言的文字，自动填入这一列的期望值' : '浏览器已关闭，无法拾取页面文字'"
+                  @click="pickForDraft('row_text', col.key)"
+                >{{ draft.picking && draft.pickField === 'row_text' && draft.rowPickKey === col.key ? '请点击…' : '拾取' }}</el-button>
+                <el-button
                   text
                   :icon="Delete"
                   :disabled="draft.columns.length <= 1"
@@ -2619,6 +2688,10 @@
               <div class="field-hint">
                 同一行里这些条件要同时成立。值默认按「包含」比，写 <code>*</code> 或 <code>?</code> 按通配——
                 文件名带时间戳时用 <code>RF4039_REF_*</code>。
+              </div>
+              <div class="field-hint">
+                <template v-if="draft.picking && draft.pickField === 'row_text'">请在页面里点一下要断言的文字，Esc 退出拾取</template>
+                <template v-else>点某列右侧的「拾取」，再点页面上的文字（如表格单元格），会自动填入该列期望值</template>
               </div>
             </template>
             <div v-else class="field-hint">
@@ -2947,6 +3020,10 @@
             </div>
           </div>
           <div class="gen-result-actions">
+            <el-button size="small" :icon="Download" :loading="exportingPackage"
+                       :disabled="!shownResult.generation_id" @click="exportGenerationPackage(shownResult)">
+              导出生成包
+            </el-button>
             <el-button size="small" type="primary" plain @click="$router.push({ path: '/recording/records', query: { id: shownResult.generation_id } })">
               查看生成记录
             </el-button>
@@ -3982,6 +4059,163 @@
         </template>
       </el-dialog>
     </div>
+
+    <!-- AI 执行用例（最小试跑）：把一条用例交给模型，用原生 Playwright 浏览器工具实际走一遍。
+         这里只看操作过程和结论，不往录制步骤里写任何东西，也不改工作区文件。 -->
+    <el-dialog
+      v-model="aiOp.visible"
+      class="ai-op-dialog"
+      width="min(760px, calc(100vw - 24px))"
+      align-center
+      append-to-body
+      :close-on-click-modal="false"
+      @closed="onAiOpClosed"
+    >
+      <template #header>
+        <div class="aiop-head">
+          <span class="aiop-title">AI 执行用例</span>
+          <span class="aiop-sub">原生浏览器工具试跑 · 不写入录制步骤</span>
+        </div>
+      </template>
+
+      <div class="aiop-body">
+        <div class="aiop-form">
+          <div class="aiop-field">
+            <div class="aiop-label">测试用例</div>
+            <el-select
+              v-model="aiOp.caseId"
+              filterable
+              clearable
+              :loading="aiOp.loadingCases"
+              :disabled="aiOpRunning"
+              placeholder="搜索并选择一条用例"
+              class="aiop-select"
+            >
+              <el-option
+                v-for="item in aiOp.cases"
+                :key="item.id"
+                :label="aiOpCaseLabel(item)"
+                :value="item.id"
+              >
+                <div class="aiop-option">
+                  <span class="aiop-option-title">{{ item.title }}</span>
+                  <span class="aiop-option-meta">{{ item.module }}<template v-if="item.priority"> · {{ item.priority }}</template></span>
+                </div>
+              </el-option>
+            </el-select>
+            <div v-if="aiOp.casesError" class="aiop-error">{{ aiOp.casesError }}</div>
+          </div>
+
+          <div v-if="aiOpSelectedCase" class="aiop-case">
+            <div v-if="aiOpCasePre" class="aiop-case-row">
+              <span>前置</span><p>{{ aiOpCasePre }}</p>
+            </div>
+            <div class="aiop-case-row">
+              <span>步骤</span>
+              <ol v-if="aiOpCaseSteps.length">
+                <li v-for="(step, index) in aiOpCaseSteps" :key="index">{{ step }}</li>
+              </ol>
+              <p v-else>（这条用例没有提供步骤）</p>
+            </div>
+            <div v-if="aiOpCaseExpected" class="aiop-case-row">
+              <span>预期</span><p>{{ aiOpCaseExpected }}</p>
+            </div>
+          </div>
+
+          <div class="aiop-grid">
+            <div class="aiop-field">
+              <div class="aiop-label">起始地址</div>
+              <el-input
+                v-model="aiOp.baseUrl"
+                placeholder="http://127.0.0.1:8080/login"
+                :disabled="aiOpRunning"
+                clearable
+              />
+            </div>
+            <div class="aiop-field">
+              <div class="aiop-label">模型</div>
+              <div :class="['aiop-static', { 'is-empty': !config.model }]">
+                {{ config.model || '未选择（请先在配置里选择模型）' }}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="aiOp.error" class="aiop-error aiop-error-box">{{ aiOp.error }}</div>
+
+        <div v-if="aiOp.run" class="aiop-run">
+          <div class="aiop-run-head">
+            <div class="aiop-run-status">
+              <span :class="['aiop-dot', aiOpStatusTone]"></span>
+              <span>{{ aiOpStatusText }}</span>
+              <span class="aiop-run-meta">{{ aiOp.run.case?.title || '' }}</span>
+            </div>
+            <div class="aiop-run-actions">
+              <el-button v-if="aiOpRunning" size="small" :loading="aiOp.cancelling" @click="cancelAiOp">停止</el-button>
+            </div>
+          </div>
+
+          <div v-if="aiOpResult" class="aiop-result" :class="aiOpResult.ok ? 'is-ok' : 'is-bad'">
+            <div class="aiop-result-head">
+              <span class="aiop-result-mark">{{ aiOpResult.ok ? '✓' : '×' }}</span>
+              <span>{{ aiOpResult.ok ? 'AI 判断用例通过' : 'AI 判断用例未通过' }}</span>
+            </div>
+            <p v-if="aiOpResult.summary" class="aiop-result-summary">{{ aiOpResult.summary }}</p>
+            <p v-if="aiOpResult.error" class="aiop-result-error">{{ aiOpResult.error }}</p>
+            <div v-if="aiOpResultSteps.length" class="aiop-steps">
+              <div v-for="(step, index) in aiOpResultSteps" :key="index" class="aiop-step">
+                <span :class="['aiop-step-tag', 'is-' + step.status]">{{ aiOpStepStatus(step.status) }}</span>
+                <div class="aiop-step-main">
+                  <div class="aiop-step-text">{{ step.no }}. {{ step.text }}</div>
+                  <div v-if="step.actual" class="aiop-step-actual">{{ step.actual }}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div v-else-if="aiOp.run.final_text && !aiOpRunning" class="aiop-final">{{ aiOp.run.final_text }}</div>
+
+          <div class="aiop-timeline">
+            <div class="aiop-timeline-head">
+              <span>操作过程</span>
+              <span class="aiop-timeline-count">{{ aiOpEvents.length }} 条</span>
+            </div>
+            <div v-if="!aiOpEvents.length" class="aiop-empty">
+              {{ aiOpRunning ? 'AI 正在打开页面并观察…' : '这次执行没有可显示的操作记录' }}
+            </div>
+            <div v-else class="aiop-events">
+              <div v-for="(event, index) in aiOpEvents" :key="event.id || index" class="aiop-event">
+                <template v-if="event.kind === 'tool'">
+                  <div class="aiop-event-head">
+                    <span :class="['aiop-event-status', 'is-' + event.status]"></span>
+                    <span class="aiop-event-tool">{{ aiOpToolLabel(event.tool) }}</span>
+                    <span class="aiop-event-title">{{ event.title || '—' }}</span>
+                  </div>
+                  <div v-if="event.output" class="aiop-event-output">{{ event.output }}</div>
+                </template>
+                <div v-else class="aiop-event-text">{{ event.text }}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <template #footer>
+        <div class="aiop-foot">
+          <span class="aiop-foot-hint">会打开一个真实浏览器窗口，请留意页面上的 AI 操作。</span>
+          <div class="aiop-foot-actions">
+            <el-button size="small" @click="aiOp.visible = false">关闭</el-button>
+            <el-button
+              v-if="!aiOpRunning"
+              size="small"
+              type="primary"
+              :loading="aiOp.starting"
+              :disabled="!aiOpCanStart"
+              @click="startAiOp"
+            >{{ aiOp.run ? '重新执行' : '开始执行' }}</el-button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -3989,7 +4223,7 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Aim, ArrowDown, ArrowRight, ArrowUp, Box, CaretRight, CircleCheck, Clock, Close, Connection, Delete, Document, EditPen, Files, FolderOpened, Loading, MoreFilled, Plus, Pointer, Refresh, Search, Setting, Tickets, Timer, Unlock, VideoCamera, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { Aim, ArrowDown, ArrowRight, ArrowUp, Box, CaretRight, CircleCheck, Clock, Close, Connection, Delete, Document, Download, EditPen, Files, FolderOpened, Loading, MagicStick, MoreFilled, Plus, Pointer, Refresh, Search, Setting, Tickets, Timer, Unlock, VideoCamera, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 import Sortable from 'sortablejs'
 import api from '../api'
 import PathPickerDialog from '../components/PathPickerDialog.vue'
@@ -4080,6 +4314,113 @@ const VOLATILE_FLOOR = { 'robot-selenium': 'rf_num_wild', 'playwright-ts': 'clas
 
 const config = reactive(loadConfig())
 
+// ---- 录制起始地址：协议下拉 + 最近使用地址 ----
+// config.baseUrl 始终保存完整 URL（后端/生成链路都依赖它），编辑态拆成协议和地址两段。
+const RECENT_URL_KEY = 'autocase.recording.recentUrls'
+const MAX_RECENT_URLS = 8
+
+function parseBaseUrl(value) {
+  const text = String(value || '').trim()
+  const match = text.match(/^(https?):\/\/(.*)$/i)
+  if (match) return { scheme: match[1].toLowerCase(), rest: match[2] }
+  return { scheme: '', rest: text }
+}
+
+function loadRecentUrls() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RECENT_URL_KEY) || '[]')
+    if (!Array.isArray(raw)) return []
+    const seen = new Set()
+    const out = []
+    for (const item of raw) {
+      const url = String(item || '').trim()
+      if (!/^https?:\/\//i.test(url) || seen.has(url)) continue
+      seen.add(url)
+      out.push(url)
+      if (out.length >= MAX_RECENT_URLS) break
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+const recentUrls = ref(loadRecentUrls())
+const baseUrlSchemeFallback = ref('https')
+
+watch(() => config.baseUrl, (value) => {
+  const match = String(value || '').trim().match(/^(https?):\/\//i)
+  if (match) baseUrlSchemeFallback.value = match[1].toLowerCase()
+}, { immediate: true })
+
+const baseUrlScheme = computed({
+  get() {
+    return parseBaseUrl(config.baseUrl).scheme || baseUrlSchemeFallback.value
+  },
+  set(scheme) {
+    const next = scheme === 'http' ? 'http' : 'https'
+    baseUrlSchemeFallback.value = next
+    const { rest } = parseBaseUrl(config.baseUrl)
+    config.baseUrl = rest ? `${next}://${rest}` : ''
+  },
+})
+
+const baseUrlRest = computed({
+  get() {
+    return parseBaseUrl(config.baseUrl).rest
+  },
+  set(value) {
+    const text = String(value || '')
+    const match = text.trim().match(/^(https?):\/\/(.*)$/i)
+    const scheme = match ? match[1].toLowerCase() : baseUrlScheme.value
+    const rest = match ? match[2] : text
+    if (match) baseUrlSchemeFallback.value = scheme
+    config.baseUrl = rest.trim() ? `${scheme}://${rest.trim()}` : ''
+  },
+})
+
+function saveRecentUrls() {
+  try {
+    localStorage.setItem(RECENT_URL_KEY, JSON.stringify(recentUrls.value))
+  } catch {
+    // 隐私模式或存储被禁用时忽略，只影响地址下拉。
+  }
+}
+
+function rememberRecentUrl(value) {
+  const url = String(value || '').trim()
+  if (!/^https?:\/\//i.test(url)) return
+  const next = [url, ...recentUrls.value.filter(item => item !== url)].slice(0, MAX_RECENT_URLS)
+  if (next.length === recentUrls.value.length && next.every((item, index) => item === recentUrls.value[index])) return
+  recentUrls.value = next
+  saveRecentUrls()
+}
+
+// 刚聚焦时输入框里是当前地址，按它过滤会把其他历史地址全藏掉；这一次先列出全部，
+// 之后用户真正输入时再按关键字过滤。
+let baseUrlShowAllRecent = false
+
+function onBaseUrlFocus() {
+  baseUrlShowAllRecent = true
+}
+
+function fetchBaseUrlSuggestions(query, callback) {
+  const needle = baseUrlShowAllRecent ? '' : String(query || '').trim().toLowerCase()
+  baseUrlShowAllRecent = false
+  const items = recentUrls.value
+    .filter(url => !needle || url.toLowerCase().includes(needle))
+    .map(url => ({ value: url }))
+  callback(items)
+}
+
+function onPickRecentUrl(item) {
+  if (item && item.value) rememberRecentUrl(item.value)
+  endEdit()
+}
+
+// 首次打开时把当前配置里的地址也收进最近使用，避免刚上线时下拉是空的。
+rememberRecentUrl(config.baseUrl)
+
 // 配置不再常驻占一栏：页头一颗按钮打开右侧抽屉，字段一个没少。
 // 地址和工作区是开始录制的前提，缺一项就把按钮做成主色，先把人引过去。
 const configOpen = ref(false)
@@ -4102,6 +4443,7 @@ async function beginEdit(name) {
   cfgEditRefs[name]?.focus?.()
 }
 function endEdit() {
+  if (cfgEditing.value === 'baseUrl') rememberRecentUrl(config.baseUrl)
   cfgEditing.value = null
 }
 // 两种「围绕录制」的布局：
@@ -4399,6 +4741,8 @@ const genError = ref(null)
 const genResult = ref(null)
 // 正在还原的越界文件：单条时是路径，全部还原时是 '__all__'。
 const reverting = ref('')
+// 导出生成包（脚本 + 定位资源 + 辅助库）：zip 按工作区相对路径镜像，解压即可覆盖。
+const exportingPackage = ref(false)
 // 任务书：规划是独立的一次请求，结果留在页面上。写脚本必须从这里点「按此执行」，
 // 界面上不再提供「不规划直接写」的入口。
 const planState = ref(null)      // { result, sig, at }
@@ -4855,6 +5199,16 @@ const showTargetPicker = computed(() => {
   if (!current || !needsTarget(current.intentType)) return false
   return current.intentType !== 'values_match'
 })
+// 整页文字断言不需要目标元素，但「值」可以从页面上直接点一段文字取回来。
+const canPickPageText = computed(() => {
+  const current = draft.value
+  return !!current && current.kind === 'assert'
+    && ['page_text_contains', 'page_text_not_contains'].includes(current.intentType)
+})
+const canPickRowText = computed(() => {
+  const current = draft.value
+  return !!current && current.kind === 'assert' && current.intentType === 'row_match'
+})
 const picking = computed(() => !!session.value?.pick)
 const paused = computed(() => !!session.value?.paused)
 const pausing = ref(false)
@@ -4928,6 +5282,31 @@ function replayFrom(no) {
 
 function replayFresh() {
   return startReplay({ fresh: true })
+}
+
+// 回放提示的「一键插入固定等待」：插到这一步之前，秒数按回放实测值取整，插完可继续改。
+const insertingWaitNo = ref(0)
+function hintSeconds(step) {
+  const raw = Number(step?.replay_hint?.seconds)
+  return raw > 0 ? Math.round(raw * 10) / 10 : 1
+}
+
+async function insertWaitBefore(step) {
+  const no = Number(step?.no)
+  if (!no || insertingWaitNo.value) return
+  const seconds = hintSeconds(step)
+  insertingWaitNo.value = no
+  try {
+    const { data } = await api.insertRecordingWait(no, seconds)
+    applySession(data)
+    const landed = (data.steps || []).find((item) => item.type === 'sleep' && item.no === no)
+    if (landed) revealStep(landed.no)
+    ElMessage.success(`已在第 ${no} 步前插入固定等待 ${seconds}s`)
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    insertingWaitNo.value = 0
+  }
 }
 
 // 轮询看到 running=false，说明后端真停了，把「正在停止…」收掉。
@@ -5617,11 +5996,31 @@ function applySession(data) {
       // 行断言里这一格只是「认表」的锚点，不是断言目标：只拿它的别名回去读表头。
       draft.value.tableTarget = latest.target.alias
       loadTable(latest.target.alias)
+    } else if (draft.value.pickField === 'row_text') {
+      // 行断言某一列的期望值：点到的元素只用来取文字，不保存目标元素。
+      // 优先 innerText 口径（snap.text），和 table_probe 判单元格文字的口径一致。
+      const col = (draft.value.columns || []).find((c) => c.key === draft.value.rowPickKey)
+      const pickedText = pageTextFromPick(latest.target, { innerFirst: true, max: 200 })
+      if (!col) {
+        ElMessage.warning('这一列条件已经不在了，请重新点「拾取」')
+      } else if (pickedText) {
+        col.value = pickedText
+      } else {
+        ElMessage.warning('这个元素上没有可读取的文字，请重新拾取并点一段文字')
+      }
     } else if (draft.value.pickField === 'match_left') {
       // 两值比较的左侧另存一个字段：两侧都可能是元素，共用一个 target 会互相覆盖。
       draft.value.matchLeftTarget = latest.target.alias
       // 换了元素，上一次选的「第几个」可能已经超出这段文字的数字个数。
       draft.value.matchLeftPick = { mode: 'number', nth: 1 }
+    } else if (draft.value.pickField === 'page_text') {
+      // 整页文字断言：点到的元素只用来取它显示的文字，不保存目标元素。
+      const pickedText = pageTextFromPick(latest.target)
+      if (pickedText) {
+        draft.value.value = pickedText
+      } else {
+        ElMessage.warning('这个元素上没有可读取的文字，请重新拾取并点一段文字')
+      }
     } else {
       draft.value.target = latest.target.alias
       if (draft.value.intentType === 'values_match') {
@@ -5630,6 +6029,7 @@ function applySession(data) {
     }
     draft.value.picking = false
     draft.value.pickField = ''
+    draft.value.rowPickKey = null
     if (data.pick) togglePick(false, true)
     // 停止后浏览器还开着，拾取靠轮询拿结果；拿到就收，别一直在后台拉。
     if (data.status !== 'recording' && data.status !== 'starting') stopPolling()
@@ -6652,6 +7052,7 @@ async function startRecording(keepSteps = false) {
       keep_steps: keepSteps
     })
     draft.value = null
+    rememberRecentUrl(url)
     applySession(data)
     // 被测系统拒绝被 iframe 嵌入时后端会自动换成独立窗口，不说明白用户会以为弹错了窗。
     if (data.notice) {
@@ -9239,6 +9640,8 @@ function openDraft(kind, afterNo = null, editNo = null) {
     matchRightConst: '',
     // 两个拾取按钮共用一个 picking 状态，用它区分这次点的是哪个。
     pickField: '',
+    // 表格行断言里正在拾取的是哪一列条件（col.key）；其他拾取为 null。
+    rowPickKey: null,
     // 默认勾上「等到成立」10 秒。理由：断言失败最常见的原因是页面/查询还没回来，
     // 而不是真的不成立；10 秒正好等于脚本里 SeleniumLibrary 的 timeout，不会让任何
     // 现在能过的断言变严（填 5 秒反而更严）。条件一成立就立刻通过，不会白等满。
@@ -10459,14 +10862,28 @@ function sliderSelectorFrom(target) {
   return snap.css || ''
 }
 
-async function pickForDraft(field = '') {
+async function pickForDraft(field = '', rowKey = null) {
   draft.value.pickBaseline = (session.value?.picks || []).length
   draft.value.picking = true
   // 验证码有两个拾取入口，记住这次点的是哪个，结果回来才知道往哪填。
   draft.value.pickField = field
+  draft.value.rowPickKey = field === 'row_text' ? rowKey : null
   // 嵌入模式下停止后浏览器仍然开着，拾取结果只能靠轮询拿回来（录制中本来就在轮询）。
   startPolling()
   await togglePick(true)
+}
+
+// 整页文字断言拾取：优先用 text_flat（textContent 折叠空白），和 verify.py 里
+// 整页文字断言的取值口径一致，避免点到跨块元素时 innerText 多出空格导致匹配不上。
+function pageTextFromPick(target, opts = {}) {
+  const snap = (target && target.snap) || {}
+  // 整页文字断言按 textContent 折叠（verify.py 的口径）；表格单元格按 innerText
+  // （table_probe 的 clean(innerText) 口径），所以行断言传 innerFirst。
+  const order = opts.innerFirst
+    ? [snap.text, snap.text_flat, snap.name, snap.label]
+    : [snap.text_flat, snap.text, snap.name, snap.label]
+  const raw = order.find((v) => v) || ''
+  return String(raw || '').replace(/\s+/g, ' ').trim().slice(0, opts.max || 500)
 }
 
 // ---- 步骤展示 ----
@@ -11467,6 +11884,39 @@ async function executePlan(overwrite) {
   }
 }
 
+// 导出生成包：家里生成、公司覆盖，不用一条条找脚本和 .autocase 下的附属文件。
+async function exportGenerationPackage(result) {
+  if (!result || !result.generation_id || exportingPackage.value) return
+  exportingPackage.value = true
+  try {
+    const { data } = await api.exportRecordingGenerationPackage(result.generation_id)
+    const title = String(result.title || result.path || '生成包').replace(/[\\/:*?"<>|\r\n\t]+/g, '_').slice(0, 60)
+    saveBlob(data, `AutoCase-生成包-${title}-${dateStamp()}.zip`)
+    ElMessage.success('生成包已导出：解压覆盖到目标工作区根目录即可')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    exportingPackage.value = false
+  }
+}
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = name
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function dateStamp() {
+  const now = new Date()
+  const pad = value => String(value).padStart(2, '0')
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
+}
+
 // 越界改动不自动还原：模型确实可能需要写 helper，删掉不如让用户看一眼再决定。
 async function revertOutside(paths) {
   const result = shownResult.value
@@ -11565,6 +12015,228 @@ function errorText(error) {
   return (error && error.message) || '操作失败'
 }
 
+// ---- AI 执行用例（最小试跑）----
+// 只把选中的用例、起始地址和模型交给后端；后端让 OpenCode 用原生 Playwright
+// 浏览器工具去操作真实页面，这里轮询并展示工具调用时间线和最终结论。
+const AIOP_TOOL_LABELS = {
+  browser_navigate: '打开页面',
+  browser_navigate_back: '后退',
+  browser_snapshot: '读取页面',
+  browser_click: '点击',
+  browser_type: '输入',
+  browser_select_option: '选择',
+  browser_press_key: '按键',
+  browser_hover: '悬停',
+  browser_wait_for: '等待',
+  browser_take_screenshot: '截图',
+  browser_handle_dialog: '处理弹窗',
+  browser_evaluate: '执行脚本',
+  browser_console_messages: '读取控制台',
+  browser_network_requests: '读取网络请求',
+  browser_file_upload: '上传文件',
+  browser_close: '关闭页面',
+}
+const aiOp = reactive({
+  visible: false,
+  cases: [],
+  loadingCases: false,
+  casesError: '',
+  caseId: '',
+  baseUrl: '',
+  starting: false,
+  cancelling: false,
+  run: null,
+  runId: '',
+  error: '',
+})
+let aiOpTimer = null
+
+function stripAiOpLabel(value) {
+  return String(value || '').trim()
+    .replace(/^(?:前置条件|预期结果|预期|步骤\d*|步骤)[：:]\s*/, '')
+    .trim()
+}
+
+function parseAiOpSteps(raw) {
+  if (!raw) return []
+  let items = []
+  if (Array.isArray(raw)) {
+    items = raw
+  } else {
+    const text = String(raw).trim()
+    if (text.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(text)
+        if (Array.isArray(parsed)) items = parsed
+      } catch {
+        // 不是合法 JSON 就按普通多行文本处理。
+      }
+    }
+    if (!items.length) items = text.split('\n')
+  }
+  return items.map(stripAiOpLabel).filter(Boolean)
+}
+
+function aiOpCaseLabel(item) {
+  const title = item && item.title ? item.title : '未命名用例'
+  return item && item.module ? `${title} · ${item.module}` : title
+}
+
+const aiOpSelectedCase = computed(
+  () => aiOp.cases.find(item => item.id === aiOp.caseId) || null
+)
+const aiOpCaseSteps = computed(() => parseAiOpSteps(aiOpSelectedCase.value?.steps))
+const aiOpCasePre = computed(() => {
+  const raw = aiOpSelectedCase.value?.preconditions || ''
+  return raw.split('\n').map(stripAiOpLabel).filter(Boolean).join('；')
+})
+const aiOpCaseExpected = computed(() => {
+  const raw = aiOpSelectedCase.value?.expected || ''
+  return raw.split('\n').map(stripAiOpLabel).filter(Boolean).join('；')
+})
+const aiOpRunning = computed(
+  () => ['starting', 'running'].includes(aiOp.run && aiOp.run.status)
+)
+const aiOpResult = computed(() => {
+  const result = aiOp.run && aiOp.run.result
+  return result && typeof result === 'object' ? result : null
+})
+const aiOpResultSteps = computed(
+  () => (Array.isArray(aiOpResult.value && aiOpResult.value.steps) ? aiOpResult.value.steps : [])
+)
+const aiOpEvents = computed(
+  () => (aiOp.run && Array.isArray(aiOp.run.events) ? aiOp.run.events : [])
+)
+const aiOpCanStart = computed(() => (
+  !!aiOp.caseId
+  && !!String(aiOp.baseUrl || '').trim()
+  && !!String(config.model || '').trim()
+  && !aiOp.starting
+  && !aiOpRunning.value
+))
+const aiOpStatusText = computed(() => {
+  const status = aiOp.run && aiOp.run.status
+  if (status === 'starting') return '正在启动浏览器…'
+  if (status === 'running') return 'AI 正在操作页面…'
+  if (status === 'done') return aiOpResult.value ? '执行完成' : '模型已结束（未返回结构化结论）'
+  if (status === 'failed') return '执行失败'
+  if (status === 'cancelled') return '已取消'
+  return '等待开始'
+})
+const aiOpStatusTone = computed(() => {
+  const status = aiOp.run && aiOp.run.status
+  if (status === 'starting' || status === 'running') return 'is-run'
+  if (status === 'failed') return 'is-bad'
+  if (status === 'cancelled') return 'is-muted'
+  if (status === 'done') {
+    if (!aiOpResult.value) return 'is-muted'
+    return aiOpResult.value.ok ? 'is-ok' : 'is-bad'
+  }
+  return 'is-muted'
+})
+
+function aiOpToolLabel(tool) {
+  return AIOP_TOOL_LABELS[tool] || tool || '浏览器操作'
+}
+
+function aiOpStepStatus(status) {
+  if (status === 'passed') return '通过'
+  if (status === 'failed') return '失败'
+  if (status === 'skipped') return '跳过'
+  return status || '未知'
+}
+
+async function openAiOperator() {
+  aiOp.visible = true
+  aiOp.error = ''
+  if (!String(aiOp.baseUrl || '').trim()) aiOp.baseUrl = String(config.baseUrl || '').trim()
+  if (!aiOp.cases.length && !aiOp.loadingCases) await loadAiOpCases()
+  if (aiOp.runId && aiOpRunning.value) startAiOpPolling()
+}
+
+async function loadAiOpCases() {
+  aiOp.loadingCases = true
+  aiOp.casesError = ''
+  try {
+    const { data } = await api.getTestcases({})
+    aiOp.cases = (data && data.testcases) || []
+  } catch (error) {
+    aiOp.casesError = errorText(error) || '加载用例失败'
+  } finally {
+    aiOp.loadingCases = false
+  }
+}
+
+function stopAiOpPolling() {
+  if (aiOpTimer) {
+    clearInterval(aiOpTimer)
+    aiOpTimer = null
+  }
+}
+
+function startAiOpPolling() {
+  stopAiOpPolling()
+  if (!aiOp.runId) return
+  aiOpTimer = setInterval(pollAiOp, 1000)
+}
+
+async function pollAiOp() {
+  if (!aiOp.runId) {
+    stopAiOpPolling()
+    return
+  }
+  try {
+    const { data } = await api.getAiCaseOperator(aiOp.runId)
+    aiOp.run = data
+    if (!['starting', 'running'].includes(data.status)) stopAiOpPolling()
+  } catch (error) {
+    // 任务已过期就从轮询里退出；网络抖动留给下一次轮询重试。
+    if (error && error.response && error.response.status === 404) {
+      stopAiOpPolling()
+      aiOp.error = errorText(error)
+    }
+  }
+}
+
+async function startAiOp() {
+  if (!aiOpCanStart.value) return
+  aiOp.error = ''
+  aiOp.starting = true
+  try {
+    const { data } = await api.startAiCaseOperator({
+      case_id: aiOp.caseId,
+      base_url: String(aiOp.baseUrl || '').trim(),
+      model: String(config.model || '').trim(),
+    })
+    aiOp.run = data
+    aiOp.runId = data.id
+    aiOp.cancelling = false
+    startAiOpPolling()
+  } catch (error) {
+    aiOp.error = errorText(error)
+  } finally {
+    aiOp.starting = false
+  }
+}
+
+async function cancelAiOp() {
+  if (!aiOp.runId || aiOp.cancelling) return
+  aiOp.cancelling = true
+  try {
+    const { data } = await api.cancelAiCaseOperator(aiOp.runId)
+    aiOp.run = data
+  } catch (error) {
+    aiOp.error = errorText(error)
+  } finally {
+    aiOp.cancelling = false
+  }
+}
+
+function onAiOpClosed() {
+  // 关闭弹窗只暂停界面轮询；后台任务继续跑，重新打开会接着显示。
+  stopAiOpPolling()
+}
+
 // ---- 生命周期 ----
 // 窗口变窄（多屏切换、退出全屏）时收一下面板，别把被测页面挤没。
 function clampPanelWidth() {
@@ -11618,6 +12290,7 @@ onDeactivated(() => {
 onUnmounted(() => {
   stopPolling()
   stopEventStream()
+  stopAiOpPolling()
   clearTimeout(stopDialogTimer)
   clearTimeout(memoryTimer)
   clearInterval(tickTimer)
@@ -11975,6 +12648,22 @@ h1 { margin:0; color:var(--ink); font-size:22px; font-weight:600; letter-spacing
 .cfg-select :deep(.el-select__wrapper) {
   min-height:32px; height:32px; padding:0 0 5px; background:transparent; box-shadow:none; border-radius:0;
   border-bottom:1.5px solid var(--cfg-accent);
+}
+/* 起始地址编辑态：协议分段按钮占固定宽度，地址输入占满剩余宽度 */
+.cfg-url-edit { display:flex; align-items:center; gap:8px; min-width:0; }
+.cfg-scheme-seg { flex:none; display:inline-flex; gap:2px; padding:2px; border-radius:8px; background:var(--bg-sunken); }
+.cfg-scheme-btn {
+  border:0; background:transparent; padding:0 7px; height:24px; border-radius:6px;
+  font-family:var(--cfg-mono); font-size:11.5px; color:var(--muted); cursor:pointer;
+  transition:background .14s ease, color .14s ease;
+}
+.cfg-scheme-btn:hover { color:var(--cfg-ink); }
+.cfg-scheme-btn.is-on { background:var(--bg-card); color:var(--cfg-ink); box-shadow:0 1px 2px rgba(16,24,40,.09); }
+.cfg-url-input { flex:1; min-width:0; }
+/* 最近地址下拉：完整 URL 用等宽字，长地址单行省略，悬停看全称 */
+:global(.cfg-url-popper .el-autocomplete-suggestion__list li) {
+  font-family:var(--cfg-mono); font-size:12px; line-height:28px;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
 }
 
 /* 框架：只有两个取值，分段控制器比下拉少一次点击，也让「当前用哪套」一直可见 */
@@ -12367,6 +13056,16 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .sre-at { flex:none; font-size:10.5px; color:var(--muted); }
 .sre-foot { display:flex; align-items:center; gap:2px; margin-top:2px; }
 .sre-foot :deep(.el-button.is-text) { height:auto; padding:0 4px; color:var(--danger); font-size:11.5px; }
+/* 时序提示：和失败红卡区分开，用暖色；一键插入固定等待是这里的主要操作。 */
+.step-replay-hint { margin-top:6px; padding:6px 8px; border-radius:7px;
+  border:1px solid var(--warn-line); background:var(--warn-soft); }
+.srh-head { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.srh-badge { flex:none; font-size:10.5px; font-weight:600; color:#fff; background:var(--warn);
+  padding:1px 5px; border-radius:4px; }
+.srh-msg { flex:1; min-width:0; font-size:12px; color:var(--warn); word-break:break-word; }
+.srh-at { flex:none; font-size:10.5px; color:var(--muted); }
+.srh-foot { display:flex; align-items:center; gap:2px; margin-top:2px; }
+.srh-foot :deep(.el-button.is-text) { height:auto; padding:0 4px; color:var(--warn); font-size:11.5px; }
 /* 回放正跑到的这一行：左边框染色 + 淡底。左边那 3px 是所有行都占住的透明边，
    改颜色不会让序号列跳动，比整行加粗更省地方。 */
 .step.is-replay-current {
@@ -13928,6 +14627,85 @@ button.call-arg { border:0; font-family:inherit; text-align:left; color:inherit;
 .stop-foot { font-size:12px; color:var(--faint); text-align:right; }
 
 @keyframes closing-spin { to { transform:rotate(360deg); } }
+
+/* AI 执行用例弹窗 */
+:global(.ai-op-dialog) {
+  border-radius:12px;
+  border:1px solid var(--line-ctl);
+  box-shadow:0 18px 48px rgba(0, 0, 0, .28);
+}
+:global(.ai-op-dialog .el-dialog__header) { padding:16px 20px 0; margin-right:0; }
+:global(.ai-op-dialog .el-dialog__body) { padding:14px 20px 4px; }
+:global(.ai-op-dialog .el-dialog__footer) { padding:0 20px 16px; }
+.aiop-head { display:flex; align-items:baseline; gap:10px; }
+.aiop-title { font-size:16px; font-weight:600; color:var(--ink); }
+.aiop-sub { font-size:11.5px; color:var(--faint); }
+.aiop-body { display:flex; flex-direction:column; gap:12px; }
+.aiop-form { display:flex; flex-direction:column; gap:10px; }
+.aiop-field { display:flex; flex-direction:column; gap:5px; min-width:0; }
+.aiop-label { font-size:12px; color:var(--muted); font-weight:600; }
+.aiop-select { width:100%; }
+.aiop-option { display:flex; flex-direction:column; gap:2px; line-height:1.35; padding:2px 0; }
+.aiop-option-title { font-size:13px; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:520px; }
+.aiop-option-meta { font-size:11px; color:var(--faint); }
+.aiop-case { padding:10px 12px; border:1px solid var(--line-soft); border-radius:10px; background:var(--bg-sunken); display:flex; flex-direction:column; gap:6px; max-height:190px; overflow:auto; }
+.aiop-case-row { display:grid; grid-template-columns:34px 1fr; gap:8px; font-size:12px; line-height:1.6; color:var(--ink-2); }
+.aiop-case-row > span { color:var(--faint); font-weight:600; }
+.aiop-case-row p { margin:0; white-space:pre-wrap; }
+.aiop-case-row ol { margin:0; padding-left:18px; display:flex; flex-direction:column; gap:2px; }
+.aiop-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+.aiop-static { min-height:32px; display:flex; align-items:center; padding:0 10px; border:1px solid var(--line-soft); border-radius:8px; background:var(--bg-sunken); font-size:12.5px; color:var(--ink-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.aiop-static.is-empty { color:var(--muted); }
+.aiop-error { font-size:12px; color:#dc2626; line-height:1.5; }
+.aiop-error-box { padding:8px 10px; border:1px solid rgba(220,38,38,.3); border-radius:8px; background:rgba(220,38,38,.06); }
+.aiop-run { border:1px solid var(--line-soft); border-radius:10px; overflow:hidden; background:var(--bg-card); }
+.aiop-run-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 12px; border-bottom:1px solid var(--line-soft); background:var(--bg-sunken); }
+.aiop-run-status { display:flex; align-items:center; gap:7px; font-size:12.5px; font-weight:600; color:var(--ink); min-width:0; }
+.aiop-run-meta { font-weight:400; color:var(--faint); font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.aiop-dot { width:8px; height:8px; border-radius:50%; flex:none; background:var(--muted); }
+.aiop-dot.is-run { background:#f59e0b; box-shadow:0 0 0 3px rgba(245,158,11,.16); animation:aiop-pulse 1.1s ease-in-out infinite; }
+.aiop-dot.is-ok { background:#16a34a; }
+.aiop-dot.is-bad { background:#dc2626; }
+.aiop-dot.is-muted { background:var(--faint); }
+@keyframes aiop-pulse { 50% { opacity:.35; } }
+.aiop-result { margin:12px 12px 0; padding:10px 12px; border:1px solid var(--line-soft); border-radius:9px; background:var(--bg-sunken); }
+.aiop-result.is-ok { border-color:rgba(22,163,74,.32); background:rgba(22,163,74,.07); }
+.aiop-result.is-bad { border-color:rgba(220,38,38,.3); background:rgba(220,38,38,.05); }
+.aiop-result-head { display:flex; align-items:center; gap:7px; font-size:13px; font-weight:600; color:var(--ink); }
+.aiop-result-mark { display:inline-flex; align-items:center; justify-content:center; width:18px; height:18px; border-radius:50%; color:#fff; background:#16a34a; font-size:12px; font-weight:700; flex:none; }
+.aiop-result.is-bad .aiop-result-mark { background:#dc2626; }
+.aiop-result-summary { margin:6px 0 0; font-size:12.5px; line-height:1.65; color:var(--ink-2); white-space:pre-wrap; }
+.aiop-result-error { margin:5px 0 0; font-size:12px; line-height:1.6; color:#b91c1c; white-space:pre-wrap; }
+.aiop-steps { margin-top:9px; display:flex; flex-direction:column; gap:6px; }
+.aiop-step { display:flex; align-items:flex-start; gap:7px; padding-top:6px; border-top:1px dashed var(--line-soft); }
+.aiop-step:first-child { border-top:0; padding-top:0; }
+.aiop-step-tag { flex:none; font-size:10.5px; line-height:17px; padding:0 6px; border-radius:4px; border:1px solid var(--line-soft); color:var(--muted); background:var(--bg-card); white-space:nowrap; }
+.aiop-step-tag.is-passed { color:#15803d; border-color:rgba(22,163,74,.35); background:rgba(22,163,74,.08); }
+.aiop-step-tag.is-failed { color:#b91c1c; border-color:rgba(220,38,38,.35); background:rgba(220,38,38,.07); }
+.aiop-step-tag.is-skipped { color:#b45309; border-color:rgba(245,158,11,.35); background:rgba(245,158,11,.08); }
+.aiop-step-main { min-width:0; font-size:12px; line-height:1.55; }
+.aiop-step-text { color:var(--ink-2); }
+.aiop-step-actual { color:var(--muted); font-size:11.5px; margin-top:2px; white-space:pre-wrap; }
+.aiop-final { margin:12px 12px 0; padding:10px 12px; border:1px solid var(--line-soft); border-radius:9px; background:var(--bg-sunken); font-size:12px; line-height:1.6; color:var(--ink-2); white-space:pre-wrap; max-height:180px; overflow:auto; }
+.aiop-timeline { margin-top:12px; }
+.aiop-timeline-head { display:flex; justify-content:space-between; align-items:center; padding:0 12px 6px; font-size:12px; font-weight:600; color:var(--muted); }
+.aiop-timeline-count { font-weight:400; color:var(--faint); font-size:11.5px; }
+.aiop-events { max-height:300px; overflow:auto; border-top:1px solid var(--line-soft); padding:6px 12px 10px; display:flex; flex-direction:column; gap:5px; }
+.aiop-empty { padding:4px 12px 12px; font-size:12px; color:var(--muted); }
+.aiop-event { font-size:12px; line-height:1.55; }
+.aiop-event-head { display:flex; align-items:center; gap:6px; min-width:0; }
+.aiop-event-status { width:6px; height:6px; border-radius:50%; flex:none; background:var(--faint); }
+.aiop-event-status.is-running { background:#f59e0b; animation:aiop-pulse 1.1s ease-in-out infinite; }
+.aiop-event-status.is-completed { background:#16a34a; }
+.aiop-event-status.is-error { background:#dc2626; }
+.aiop-event-tool { flex:none; font-size:11px; color:var(--ink-2); background:var(--bg-sunken); border:1px solid var(--line-soft); border-radius:4px; padding:0 5px; line-height:17px; }
+.aiop-event-title { color:var(--ink-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.aiop-event-output { margin:3px 0 0 12px; padding:5px 7px; border-left:2px solid var(--line-soft); color:var(--faint); font-size:11px; line-height:1.5; white-space:pre-wrap; word-break:break-word; max-height:80px; overflow:auto; }
+.aiop-event-text { margin:2px 0; padding:5px 8px; border-radius:6px; background:var(--bg-sunken); color:var(--ink-2); white-space:pre-wrap; }
+.aiop-foot { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.aiop-foot-hint { font-size:11.5px; color:var(--faint); }
+.aiop-foot-actions { display:flex; gap:8px; flex:none; }
+@media (max-width: 560px) { .aiop-grid { grid-template-columns:1fr; } }
 </style>
 
 <style>

@@ -108,6 +108,10 @@ def migrate_db(app: Flask):
             cols = [r[1] for r in cur.fetchall()]
             if 'platform_files' not in cols:
                 cur.execute("ALTER TABLE recording_generations ADD COLUMN platform_files TEXT")
+            if 'changed_files' not in cols:
+                cur.execute("ALTER TABLE recording_generations ADD COLUMN changed_files TEXT")
+            if 'platform_backups' not in cols:
+                cur.execute("ALTER TABLE recording_generations ADD COLUMN platform_backups TEXT")
         # 模型配置改由 opencode.models.json 提供，旧的纯 API 配置表直接丢掉。
         # 里面的数据是早期手填的、早已失效；留着只会让「到底哪份在生效」更难判断。
         cur.execute("DROP TABLE IF EXISTS ai_configs")

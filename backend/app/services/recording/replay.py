@@ -7,6 +7,8 @@
 用 Playwright 的 xpath= / css= 在浏览器里数出来的，换一套候选即可，不需要 Selenium。
 """
 import json
+import math
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -28,6 +30,29 @@ POLL_CHECK_MS = 1000
 PW_FRAMEWORK = 'playwright-ts'
 RF_FRAMEWORK = 'robot-selenium'
 
+# 即时回放里用来暴露「需要等待」的阈值：动作步骤执行耗时超过它就记提示；
+# 失败后先短重试几次，重试期间把单次动作等待压短，避免失败步骤一拖十几秒。
+TIMING_ACTION_TYPES = ('click', 'fill', 'select', 'press')
+SLOW_ACTION_MS = 1000
+TIMING_RETRY_DELAYS_MS = (300, 500)
+TIMING_RETRY_TIMEOUT_MS = 1500
+TIMING_HINT_MAX_SECONDS = 30.0
+
+# Playwright 的时序类异常文案（定位错/语法错不在此列，重试也救不回来）。
+_TIMING_MARKERS = (
+    'intercepts pointer events',
+    'element is not visible',
+    'element is not enabled',
+    'element is not stable',
+    'element is not attached',
+    'waiting for locator',
+    'waiting for element',
+    'not clickable',
+    'not visible',
+    'not enabled',
+    'not stable',
+)
+
 
 class ReplayError(Exception):
     def __init__(self, message, step_no=None, step_type=None):
@@ -42,6 +67,13 @@ class ReplayStopped(Exception):
     和 ReplayError 分开：这不是「这一步失败」，不该往步骤上写红标，
     也不该让调用方以为定位失效。它只是「人不看了」。
     """
+
+
+class ReplayTimingError(Exception):
+    """重试后仍失败，且现场明确是遮挡/时序类问题：带一份等待提示给界面。"""
+    def __init__(self, message, hint=None):
+        super().__init__(message)
+        self.hint = hint
 
 
 def _page_for(context, step):
@@ -130,6 +162,138 @@ def _locator(page, target, framework=PW_FRAMEWORK):
     if index is not None and chosen.get('count', 1) > 1:
         locator = locator.nth(index)
     return locator, chosen
+
+
+def _act(method, *args, timeout_ms=None):
+    if timeout_ms:
+        return method(*args, timeout=timeout_ms)
+    return method(*args)
+
+
+def _is_timing_error(exc):
+    """是不是「等一等就能过」的时序类失败。"""
+    low = str(exc or '').lower()
+    if any(marker in low for marker in _TIMING_MARKERS):
+        return True
+    # Playwright 动作超时（locator.click: Timeout 10000ms exceeded...）
+    return 'timeout' in low and ('locator.' in low or 'waiting for' in low)
+
+
+def _blocker_desc(exc):
+    """从 Playwright 的遮挡报错里认出挡住操作的浮层；认不出返回空串。"""
+    msg = str(exc or '')
+    if 'intercepts pointer events' not in msg.lower():
+        return ''
+    for line in msg.splitlines():
+        if 'intercepts pointer events' not in line.lower():
+            continue
+        classes = ' '.join(re.findall(r'class="([^"]*)"', line)).lower()
+        if any(k in classes for k in ('snackbar', 'toast', 'notification', 'message', 'alert')):
+            return '提示条'
+        if any(k in classes for k in ('loading', 'spinner', 'progress')):
+            return '加载层'
+        if any(k in classes for k in ('overlay', 'mask', 'modal', 'dialog', 'drawer')):
+            return '弹窗/遮罩'
+        return '页面浮层'
+    return '页面浮层'
+
+
+def _suggest_wait_seconds(elapsed):
+    """实测等待时间向上取到 0.5 秒，至少 1 秒；别让用户猜该填多少。"""
+    value = max(1.0, math.ceil(max(0.0, elapsed) * 2) / 2.0)
+    return round(min(TIMING_HINT_MAX_SECONDS, value), 1)
+
+
+def _hint_now():
+    return time.strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _success_hint(step, elapsed, attempts, last_exc):
+    """动作成功时，慢/重试过就记一条提示；正常步骤返回 None。"""
+    if attempts > 1:
+        cause = _blocker_desc(last_exc) if last_exc is not None else ''
+        reason = ('被%s挡住，重试后通过' % cause) if cause else '元素出现较慢，重试后通过'
+        return {
+            'kind': 'retry',
+            'message': '回放时这一步重试 %d 次才成功（%s）' % (attempts - 1, reason),
+            'seconds': _suggest_wait_seconds(elapsed),
+            'elapsed': round(elapsed, 1),
+            'attempts': attempts,
+            'at': _hint_now(),
+        }
+    # 点击触发导航时耗时会包含等页面加载，不代表点之前需要等待；有 nav_to 的跳过。
+    if elapsed * 1000 >= SLOW_ACTION_MS and not step.get('nav_to'):
+        return {
+            'kind': 'slow',
+            'message': '回放时这一步耗时 %.1f 秒才完成，可能元素出现较慢或被遮挡' % elapsed,
+            'seconds': _suggest_wait_seconds(elapsed),
+            'elapsed': round(elapsed, 1),
+            'attempts': attempts,
+            'at': _hint_now(),
+        }
+    return None
+
+
+def _failure_hint(exc, attempts, elapsed):
+    """失败时只有明确识别到遮挡物才提示等待；定位错不误导。"""
+    cause = _blocker_desc(exc)
+    if not cause:
+        return None
+    return {
+        'kind': 'blocked',
+        'message': '被%s挡住，重试后仍无法操作' % cause,
+        'seconds': _suggest_wait_seconds(elapsed),
+        'elapsed': round(elapsed, 1),
+        'attempts': attempts,
+        'at': _hint_now(),
+    }
+
+
+def run_step_with_timing(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None,
+                         variables=None, should_stop=None, pump=None):
+    """执行一步并顺带探测时序问题，返回 (chosen, poll, hint)。
+
+    正常步骤只多一次计时，不改变行为。动作步骤：
+    - 成功但耗时超过阈值 → 给「此处可能需要等待」提示（Playwright 自动等过去了，
+      RF/Selenium 不会自动等，所以必须在这里把问题暴露出来）；
+    - 时序类失败 → 短重试；重试成功记提示，仍失败时若识别到遮挡物再带提示。
+    """
+    is_action = (step.get('type') or '') in TIMING_ACTION_TYPES
+    started = time.monotonic()
+    attempts = 0
+    last_exc = None
+    while True:
+        attempts += 1
+        kwargs = {}
+        if attempts > 1:
+            kwargs['timeout_ms'] = TIMING_RETRY_TIMEOUT_MS
+        try:
+            result = _run_step(
+                step, page, framework, workspace=workspace, run_dir=run_dir,
+                variables=variables, should_stop=should_stop, pump=pump, **kwargs)
+            if isinstance(result, tuple) and len(result) >= 2:
+                chosen, poll = result[0], result[1]
+            else:
+                chosen, poll = None, None
+            elapsed = time.monotonic() - started
+            hint = _success_hint(step, elapsed, attempts, last_exc) if is_action else None
+            return chosen, poll, hint
+        except ReplayStopped:
+            raise
+        except Exception as exc:
+            if not is_action or not _is_timing_error(exc):
+                raise
+            last_exc = exc
+            if attempts > len(TIMING_RETRY_DELAYS_MS):
+                elapsed = time.monotonic() - started
+                hint = _failure_hint(exc, attempts, elapsed)
+                if hint:
+                    raise ReplayTimingError(str(exc), hint) from exc
+                raise
+            if should_stop:
+                should_stop()
+            delay = TIMING_RETRY_DELAYS_MS[attempts - 1]
+            yieldpoint.sleep(page, delay, stop=should_stop, pump=pump)
 
 
 def _assert(intent, target, page, framework=PW_FRAMEWORK, variables=None, should_stop=None,
@@ -755,10 +919,11 @@ def _do_download(step, page, framework, run_dir, variables=None):
 
 
 def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None, variables=None,
-              should_stop=None, pump=None):
+              should_stop=None, pump=None, timeout_ms=None):
     """执行一步，返回 (这一步实际用到的定位候选, 附加信息)。
 
     附加信息目前只有轮询等待用得上（试了几次、刷了几轮），没有的话是 None。
+    timeout_ms 只在时序重试时传入，把单次动作等待压短，别让失败步骤一拖十几秒。
     """
     kind = step['type']
     if kind == 'capture':
@@ -790,19 +955,19 @@ def _run_step(step, page, framework=PW_FRAMEWORK, workspace=None, run_dir=None, 
         return None, None
     if kind == 'click':
         loc, chosen = _locator(page, step['target'], framework)
-        loc.click()
+        _act(loc.click, timeout_ms=timeout_ms)
         return chosen, None
     if kind == 'fill':
         loc, chosen = _locator(page, step['target'], framework)
-        loc.fill(step.get('value') or '')
+        _act(loc.fill, step.get('value') or '', timeout_ms=timeout_ms)
         return chosen, None
     if kind == 'select':
         loc, chosen = _locator(page, step['target'], framework)
-        loc.select_option(step.get('value'))
+        _act(loc.select_option, step.get('value'), timeout_ms=timeout_ms)
         return chosen, None
     if kind == 'press':
         loc, chosen = _locator(page, step['target'], framework)
-        loc.press(step.get('value'))
+        _act(loc.press, step.get('value'), timeout_ms=timeout_ms)
         return chosen, None
     if kind == 'dialog':
         # accept / dismiss 在触发它的前一步之前就注册好了（见 _run）。
@@ -883,7 +1048,7 @@ def _step_label(step):
     return None
 
 
-def _entry(step, chosen, ok, error=None, poll=None):
+def _entry(step, chosen, ok, error=None, poll=None, hint=None):
     """回放报告里的一行：这一步行不行、用哪条定位、命中几个、取第几个。"""
     target = step.get('target') or {}
     # 滑块把结果放在 poll 里带出来，这里拆出去（见下面的字段说明）。
@@ -934,6 +1099,8 @@ def _entry(step, chosen, ok, error=None, poll=None):
         'file': file_detail,
         # 接口步骤的结果：方法、地址、实际状态码、取到了哪些变量。
         'request': request_detail,
+        # 时序提示（需要等待）：即时回放用来显示「一键插入固定等待」。
+        'hint': hint,
     }
 
 
@@ -965,19 +1132,21 @@ def _run(steps, framework, headless, on_step, workspace=None):
                     if upcoming and upcoming['type'] == 'new_page':
                         # 录制时这一步打开了新标签页，回放时同样要接住它，并等它加载完。
                         with context.expect_page() as info:
-                            chosen, poll = _run_step(step, _page_for(context, step), framework,
-                                                     workspace=workspace, run_dir=run_dir,
-                                                     variables=variables)
+                            chosen, poll, hint = run_step_with_timing(
+                                step, _page_for(context, step), framework,
+                                workspace=workspace, run_dir=run_dir,
+                                variables=variables)
                         info.value.wait_for_load_state()
                         if on_step:
-                            on_step(_entry(step, chosen, True, poll=poll))
+                            on_step(_entry(step, chosen, True, poll=poll, hint=hint))
                             on_step(_entry(upcoming, None, True))
                         i += 2
                         done += 2
                         continue
-                    chosen, poll = _run_step(step, _page_for(context, step), framework,
-                                             workspace=workspace, run_dir=run_dir,
-                                             variables=variables)
+                    chosen, poll, hint = run_step_with_timing(
+                        step, _page_for(context, step), framework,
+                        workspace=workspace, run_dir=run_dir,
+                        variables=variables)
                     if step['type'] == 'dialog' and probe and probe.get('no') == step.get('no'):
                         # 弹窗没出现就别装作成功：多半是上一步没点中，或者页面改成了自定义弹层。
                         if not probe['seen']:
@@ -988,11 +1157,12 @@ def _run(steps, framework, headless, on_step, workspace=None):
                     _disarm_dialog(probe)
                     probe = None
                     if on_step:
-                        on_step(_entry(step, None, False, str(exc)))
+                        on_step(_entry(step, None, False, str(exc),
+                                       hint=getattr(exc, 'hint', None)))
                     raise ReplayError('第 %s 步（%s）失败：%s' % (step.get('no'), step.get('type'), exc),
                                       step_no=step.get('no'), step_type=step.get('type'))
                 if on_step:
-                    on_step(_entry(step, chosen, True, poll=poll))
+                    on_step(_entry(step, chosen, True, poll=poll, hint=hint))
                 i += 1
                 done += 1
         finally:

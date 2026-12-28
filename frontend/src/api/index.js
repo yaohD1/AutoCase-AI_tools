@@ -479,6 +479,16 @@ batchDeleteTestcases(ids) {
   stopRecordingReplay() {
     return api.post('/automation/recording/replay/stop')
   },
+  // AI 执行用例（最小试跑）：只让模型用原生 Playwright 浏览器工具操作页面，不写录制步骤。
+  startAiCaseOperator(payload) {
+    return api.post('/automation/recording/ai-operator/start', payload)
+  },
+  getAiCaseOperator(runId) {
+    return api.get(`/automation/recording/ai-operator/${runId}`)
+  },
+  cancelAiCaseOperator(runId) {
+    return api.post(`/automation/recording/ai-operator/${runId}/cancel`)
+  },
   // 封装：把连续的几步换成一个具名动作，原位置变成一次调用。
   // params 每项 {step, key, label, field}，不传就是不参数化。
   // intoLibrary=false 表示只收拢步骤：动作只在本次会话里，不写动作库。
@@ -542,6 +552,10 @@ batchDeleteTestcases(ids) {
   },
   addRecordingStep(payload) {
     return api.post('/automation/recording/steps', payload)
+  },
+  // 即时回放提示「此处需要等待」后一键在这步之前插入固定等待步骤。
+  insertRecordingWait(no, seconds = 1) {
+    return api.post(`/automation/recording/steps/${no}/insert-wait`, { seconds })
   },
   // 刷新页面要后端点一次浏览器（录制中会真的刷），所以有独立接口，超时给宽一点。
   addRecordingReload(afterNo = null) {
@@ -717,6 +731,10 @@ batchDeleteTestcases(ids) {
   },
   getRecordingGeneration(id) {
     return api.get(`/automation/recording/generations/${id}`)
+  },
+  // 导出这次生成写出的文件（脚本本体 + 定位资源 + 辅助库），按工作区相对路径打成 zip。
+  exportRecordingGenerationPackage(id) {
+    return api.get(`/automation/recording/generations/${id}/export`, { responseType: 'blob', timeout: 60000 })
   },
   commitRecordingGeneration(id, message) {
     return api.post(`/automation/recording/generations/${id}/commit`, { message })

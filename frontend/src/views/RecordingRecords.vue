@@ -150,6 +150,12 @@
               </template>
               <template v-else>
                 <span :class="['chip', recordStatusTone(selected.status)]">{{ recordStatusLabel(selected.status) }}</span>
+                <el-button
+                  v-if="selected.status !== 'reverted' && selected.file_exists !== false"
+                  :icon="Download"
+                  :loading="exportingPackage"
+                  @click="exportSelectedPackage"
+                >导出生成包</el-button>
                 <!-- 和任务书里那颗「去执行」同一条路：带上工作区 + 文件跳到执行页，
                      由执行页定位并勾选这个文件。不在这里直接开跑，登录态还得人看一眼。 -->
                 <el-button
@@ -382,6 +388,7 @@ const commitMessage = ref('')
 const committing = ref(false)
 const reverting = ref(false)
 const resuming = ref(false)
+const exportingPackage = ref(false)
 // 只载入步骤（不开浏览器）：按钮转圈用，和「继续录制」分开，两边可以独立点。
 const loadingDraft = ref(false)
 const deletingDraft = ref(false)
@@ -806,11 +813,27 @@ async function commitSelected() {
   }
 }
 
+// 导出生成包：脚本本体 + 定位资源 + 平台辅助库，按工作区相对路径打包，解压即可覆盖。
+async function exportSelectedPackage() {
+  const record = selected.value
+  if (!record || record.kind !== 'generation' || exportingPackage.value) return
+  exportingPackage.value = true
+  try {
+    const { data } = await api.exportRecordingGenerationPackage(record.id)
+    saveBlob(data, `AutoCase-生成包-${safeFileName(record.title || baseName(record.target_path))}-${dateStamp()}.zip`)
+    ElMessage.success('生成包已导出：解压覆盖到目标工作区根目录即可')
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    exportingPackage.value = false
+  }
+}
+
 async function revertSelected() {
   const committed = selected.value.status === 'committed'
   try {
     await ElMessageBox.confirm(
-      committed ? '将生成一个回滚提交，撤销这次录制生成的文件。确定吗？' : '将删除新写入的文件，或恢复生成前的原内容。确定吗？',
+      committed ? '将生成一个回滚提交，撤销这次录制生成的文件（含脚本本体和本次写入的平台辅助文件）。确定吗？' : '将删除新写入的文件，或恢复生成前的原内容（含脚本本体和本次写入的平台辅助文件）。确定吗？',
       committed ? '回滚提交' : '撤销写入',
       { confirmButtonText: '确定', cancelButtonText: '取消', type: 'warning' }
     )
@@ -819,8 +842,14 @@ async function revertSelected() {
   }
   reverting.value = true
   try {
-    await api.revertRecordingGeneration(selected.value.id)
-    ElMessage.success('已撤销')
+    const { data } = await api.revertRecordingGeneration(selected.value.id)
+    const skipped = (data && data.platform_revert && data.platform_revert.skipped) || []
+    if (skipped.length) {
+      const names = skipped.slice(0, 3).join('、') + (skipped.length > 3 ? ` 等 ${skipped.length} 个` : '')
+      ElMessage.warning(`脚本已撤销；平台文件生成后被改动过，未回滚：${names}`)
+    } else {
+      ElMessage.success('已撤销')
+    }
     await openRecord({ kind: 'generation', id: selected.value.id })
     await load()
   } catch (error) {

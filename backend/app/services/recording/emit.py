@@ -8,6 +8,8 @@
 事后确认，只报告、不回滚——回滚会把用户在这期间自己的编辑一起抹掉。
 失败时不删文件，只把「已经写了什么、写在哪」告诉用户。
 """
+import base64
+import hashlib
 import json
 import logging
 import re
@@ -67,7 +69,8 @@ LOCATOR_RULES = (
     '    原样使用。不要再写 .nth()，也不要再包一层 (...)[n]——那会变成「第 3 个里的第 3 个」，\n'
     '    一个都匹配不到。target.nth 只用来写注释，不要拼进定位。\n'
     '  · 没有 nth_applied、给了 target.nth（下标从 0 开始）：playwright-ts 写 locator.nth(n)。\n'
-    '  · 没有 nth_applied、locator 又是 css= 前缀：css 选择器没法带序号，按 locator 原样写，\n'
+    '  · 没有 nth_applied、locator 又是 css= 前缀：这条 css 选择器带 class / 属性等写法，'
+    '没法安全转成带序号的 xpath，按 locator 原样写，\n'
     '    并在该行上方加一行 TODO，说明「本应取第 n+1 个，需要改成 xpath，或让页面提供稳定属性」。\n'
     '  · 既没有 nth_applied 也没有 nth，就取第一个，并在该行上方加一行注释：匹配 N 个元素，取第 1 个，请确认。\n'
     '  · 给了 target.matches 时，把这几个匹配分别是什么写进同一行注释里，例如：\n'
@@ -92,6 +95,10 @@ FRAMEWORK_RULES = {
         '- 打开页面 Go To；点击 Click Element；输入 Input Text / Input Password；'
         '下拉用 Select From List By Label（或 By Value），不要用 Click Element 点原生 select。\n'
         '- 任何交互前先 Wait Until Element Is Visible（超时 10s）。\n'
+        '- 例外：target.hidden_control 为 true 的点击步骤（组件库把原生 checkbox / radio '
+        '设成 opacity:0 隐藏，Selenium 认为不可见但 Click Element 仍能点中），'
+        '不要写 Wait Until Element Is Visible——它永远等不到；改成 Wait Until Element Is Enabled'
+        '（同样会等元素出现），再 Click Element。\n'
         '- 输入框（Input Text / Input Password）还要多等一行 Wait Until Element Is Enabled：'
         '「看得见」不等于「能输入」——弹窗刚打开时输入框已经渲染出来，但表单还在等选项/详情接口，'
         '这时字段是 disabled，Input Text 会直接抛 '
@@ -674,6 +681,79 @@ def _ensure_input_waits(text, timeout=INPUT_WAIT_TIMEOUT):
     return merged, added
 
 
+def _hidden_control_target(step):
+    """RF 下这一步点的是不是被组件库用 opacity:0 隐藏的原生勾选控件。
+
+    Vuetify / Element Plus / MDC / MUI 的 switch、checkbox、radio 会把真正的
+    <input type="checkbox|radio"> 设成 opacity:0，视觉上是旁边的样式元素。
+    Playwright 把 opacity:0 当可见（录制、回放都正常），Selenium 的 is_displayed
+    返回 false：Wait Until Element Is Visible 永远等不到，但 Click Element 直接调
+    element.click() 仍能点中。快照里没有透明度字段，按原生勾选控件的点击目标兜底。
+    """
+    if (step.get('type') or '') != 'click':
+        return False
+    snap = (step.get('target') or {}).get('snap') or {}
+    return (str(snap.get('tag') or '').lower() == 'input'
+            and str(snap.get('type') or '').lower() in ('checkbox', 'radio'))
+
+
+def _hidden_control_locators(steps, actions, locator, teardown=None):
+    """这些隐藏勾选控件在脚本里用的定位（变量名或裸定位），给生成后兜底替换用。"""
+    vars_by_no = (locator or {}).get('vars') or {}
+    action_vars = (locator or {}).get('action_vars') or {}
+    all_actions = dict(actions or {})
+    td_action = (teardown or {}).get('action') or {}
+    if td_action.get('id'):
+        all_actions[td_action['id']] = td_action
+    found = set()
+
+    def collect(items, mapping):
+        mapping = mapping or {}
+        for step in items or []:
+            if not _hidden_control_target(step):
+                continue
+            var = mapping.get(str(step.get('no')))
+            if var:
+                found.add(var)
+                continue
+            info = _locator_info(step.get('target') or {}, RF_FRAMEWORK)
+            if info and info.get('locator'):
+                found.add(info['locator'])
+
+    collect(steps, vars_by_no)
+    for action_id, action in all_actions.items():
+        collect((action or {}).get('steps'), action_vars.get(action_id))
+    return found
+
+
+def _fix_hidden_control_waits(text, locators):
+    """把隐藏勾选控件前的 Wait Until Element Is Visible 换成 Enabled。
+
+    Selenium 的 is_displayed 对 opacity:0 的原生 checkbox/radio 恒为 false，
+    Visible 等待只会超时；Enabled 等待既等元素出现又不要求「看得见」，随后
+    Click Element 仍能点中。写手偶尔会照惯性写 Visible，这里按定位精确兜底。
+    """
+    targets = [x for x in (locators or []) if x]
+    if not targets:
+        return text, 0
+    pattern = re.compile(
+        r'^(\s*)Wait Until Element Is Visible(\s+)(%s)(\s+.*)?$' % '|'.join(
+            re.escape(x) for x in sorted(set(targets), key=len, reverse=True)),
+        re.IGNORECASE)
+    out, fixed = [], 0
+    for line in text.splitlines():
+        match = pattern.match(line)
+        if match:
+            line = '%sWait Until Element Is Enabled%s%s%s' % (
+                match.group(1), match.group(2), match.group(3), match.group(4) or '')
+            fixed += 1
+        out.append(line)
+    body = '\n'.join(out)
+    if text.endswith('\n') and not body.endswith('\n'):
+        body += '\n'
+    return body, fixed
+
+
 def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_vars=None,
                       groups=None):
     """把 IR 整理成 agent 能直接用的形式：每一步只带需要的定位与意图，不带内部字段。
@@ -801,9 +881,9 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
                 item['target'] = {'locator_var': var}
                 if target.get('alias'):
                     item['target']['alias'] = target['alias']
-                # 但「实际用第几个」这条信息不能丢：css 选择器带不了序号，nth 没能
-                # 内联进定位，变量名里也看不出「这是第 2 个匹配」。不告诉写手，
-                # 它会以为变量指向唯一元素，页面上一改就点错。
+                # 但「实际用第几个」这条信息不能丢：带 class / 属性的 css 选择器没法
+                # 转成带序号的 xpath，nth 没能内联进定位，变量名里也看不出「这是第 2 个匹配」。
+                # 不告诉写手，它会以为变量指向唯一元素，页面上一改就点错。
                 info = _locator_info(target, framework)
                 if info and info.get('nth') is not None and not info.get('nth_applied'):
                     item['target']['nth'] = info['nth']
@@ -835,6 +915,10 @@ def _steps_for_prompt(steps, framework, actions=None, locator_vars=None, aux_var
             # 这条和变量无关：变量只解决「定位写在哪」，切框架仍要写在正文里。
             if snap.get('frame_url') or snap.get('frame_name'):
                 item['target']['frame'] = {'url': snap.get('frame_url'), 'name': snap.get('frame_name')}
+            # 组件库用 opacity:0 隐藏的原生勾选控件：Selenium 判它不可见，
+            # 提示写手别写 Wait Until Element Is Visible，改用 Enabled 等待。
+            if framework == RF_FRAMEWORK and _hidden_control_target(step):
+                item['target']['hidden_control'] = True
         # 「允许重试」：只对点击生效，而且只有 RF 有对应的关键字。
         # PW 的 click 本身就带可操作性重试，再套一层只会把超时叠起来。
         retry = _retry_of(step) if step.get('type') == 'click' else None
@@ -1916,6 +2000,65 @@ def _write_shared_library(path, content):
     return 'created' if existing is None else 'updated'
 
 
+def _platform_candidates(target_path, framework):
+    """本次生成可能写到的平台文件（工作区相对路径）。
+
+    必须在平台写入之前拍快照，生成结束后才知道哪些真的被改了——用于撤销时
+    把 .autocase 下的定位资源、辅助库、滑块模型一并恢复，避免留下一堆无用变量/文件。
+    """
+    if framework == RF_FRAMEWORK:
+        rels = [
+            locator_vars.file_rel(target_path),
+            locator_vars.common_rel(),
+            '.autocase/libraries/SliderLibrary.py',
+            '.autocase/libraries/FilesLibrary.py',
+            '.autocase/libraries/TableLibrary.py',
+            '.autocase/slider_model.resource',
+        ]
+    else:
+        parent = Path(str(target_path or '').replace('\\', '/')).parent
+        rels = [(parent / 'utils' / name).as_posix()
+                for name in ('slider.ts', 'captcha.ts', 'files.ts', 'table.ts')]
+    out = []
+    for rel in rels:
+        rel = str(rel or '').replace('\\', '/')
+        if rel and rel not in out:
+            out.append(rel)
+    return out
+
+
+def _capture_platform_files(root, rels):
+    """记录平台文件在生成前的内容；不存在记 None。"""
+    base = Path(root)
+    out = {}
+    for rel in rels:
+        path = base / rel
+        try:
+            out[rel] = path.read_bytes() if path.is_file() else None
+        except OSError:
+            out[rel] = None
+    return out
+
+
+def _platform_backups(root, before):
+    """生成后对比：只保留真正被改过的平台文件，记生成前内容与生成后指纹。"""
+    base = Path(root)
+    out = {}
+    for rel, old in (before or {}).items():
+        path = base / rel
+        try:
+            new = path.read_bytes() if path.is_file() else None
+        except OSError:
+            new = None
+        if new == old:
+            continue
+        out[rel] = {
+            'before': base64.b64encode(old).decode('ascii') if old is not None else None,
+            'after': hashlib.sha256(new).hexdigest() if new is not None else None,
+        }
+    return out
+
+
 def _note_platform_file(notes, rel, state, note=None):
     """把「平台自己写的文件」记下来，随生成结果返回给界面。
 
@@ -2333,7 +2476,7 @@ def _fix_evaluate_index(text):
 def _normalize_rf_script(root, target_path, steps, actions=None,
                          slider_lib=None, files_lib=None, teardown=None,
                          locator_lib=None, locator_libs=None, table_lib=None,
-                         model_vars=None, retry_map=None):
+                         model_vars=None, retry_map=None, hidden_locators=None):
     """把 agent 写的 .robot 改成「平台头 + 模型正文」，返回被替换掉的行。
 
     只保留 Test Cases / Keywords / Variables 三段，Settings 整段重写：
@@ -2477,6 +2620,10 @@ def _normalize_rf_script(root, target_path, steps, actions=None,
     text, input_fixed = _ensure_input_waits(text)
     if input_fixed:
         notes.append('补上输入前等待 %d 行' % input_fixed)
+    # opacity:0 的原生勾选控件 Selenium 判不可见：Visible 等待换 Enabled。
+    text, hidden_fixed = _fix_hidden_control_waits(text, hidden_locators)
+    if hidden_fixed:
+        notes.append('隐藏勾选控件等待改为 Enabled %d 处' % hidden_fixed)
     if text == raw:
         return notes
     path.write_text(text, encoding='utf-8')
@@ -2669,6 +2816,8 @@ def _settle_rules(payload):
             '- 对带 settle 的步骤：**先写一行等待，紧接着写这一步的动作**，'
             '等待的元素就是这一步自己的 target.locator：\n'
             '  `Wait Until Element Is Visible    <这一步 target.locator>    <settle.timeout>s`\n'
+            '  如果这一步的 target.hidden_control 为 true，改用 `Wait Until Element Is Enabled`'
+            '（原因见框架写法里的例外）。\n'
             '  不要等下一步的元素，不要改超时，不要调整这两行的先后。\n'
             '- **没有 settle 的步骤一律不要加 Wait Until / Sleep**，一行写完就结束；'
             '元素出现这件事由平台设置的隐式等待负责，不要再抄一遍。\n'
@@ -3134,6 +3283,10 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
     # 验证码或滑块，按顶层 steps 扫会漏掉，生成出来的文件就少一个 Library。
     teardown_steps = list(((teardown or {}).get('action') or {}).get('steps') or [])
     all_steps = list(steps or []) + teardown_steps
+    # 平台辅助文件在 guard.snapshot 之前落盘，不进 changed；先拍一份生成前内容，
+    # 撤销写入时才能把 .autocase 下的定位资源/辅助库一起恢复。
+    platform_before = _capture_platform_files(
+        root, _platform_candidates(target_path, framework))
     # 有滑块 / 验证码步骤时先把工具文件落到项目里（在快照之前，见函数注释）。
     platform_files = []
     slider_utils = _ensure_slider_utils(root, target_path, all_steps, framework, actions,
@@ -3201,13 +3354,15 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
         # 遮掉了，所以「怎么打开浏览器」这件事在 IR 里根本不存在，只能由平台保证。
         retry_map = _retry_call_map(steps, (locator or {}).get('vars'), actions,
                                     (locator or {}).get('action_vars'))
+        hidden_locators = _hidden_control_locators(steps, actions, locator, teardown)
         if framework == RF_FRAMEWORK:
             replaced = _normalize_rf_script(root, target_path, steps, actions,
                                             slider_utils, files_utils, teardown,
                                             locator_libs=(locator or {}).get('libs'),
                                             table_lib=table_utils,
                                             model_vars=slider_model,
-                                            retry_map=retry_map)
+                                            retry_map=retry_map,
+                                            hidden_locators=hidden_locators)
             if replaced:
                 logger.info('录制生成：头部已由平台重写，替换 %s 行：%s',
                             len(replaced), ' / '.join(replaced[:4]))
@@ -3225,7 +3380,8 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
                                      locator_libs=(locator or {}).get('libs'),
                                      table_lib=table_utils,
                                      model_vars=slider_model,
-                                     retry_map=retry_map)
+                                     retry_map=retry_map,
+                                     hidden_locators=hidden_locators)
             elif framework == PW_FRAMEWORK:
                 _normalize_pw_script(root, target_path)
 
@@ -3303,6 +3459,8 @@ def generate(runner, workspace, model, steps, framework, target_path, title, pyt
         'locator': locator_report,
         # 接口步骤的明文凭据提醒。不拦生成（拦了就没法写脚本），只是说清楚。
         'warnings': _request_secrets_warning(steps),
+        # 平台文件的生成前内容与生成后指纹：路由落库，撤销时用来一起回滚。
+        'platform_backups': _platform_backups(root, platform_before),
     }
 
 

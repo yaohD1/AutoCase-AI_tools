@@ -205,6 +205,143 @@ class ReplayHereTest(unittest.TestCase):
         self.assertIsNone(s.replay_snapshot())
 
 
+class TimingProbeTest(unittest.TestCase):
+    """回放时暴露时序问题：慢/重试过给提示，定位错不误报。"""
+
+    def test_slow_action_success_returns_hint(self):
+        page = FakePage()
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)), \
+             mock.patch.object(replay_mod.time, 'monotonic', side_effect=[10.0, 11.4]):
+            chosen, poll, hint = replay_mod.run_step_with_timing(_step(1), page)
+        self.assertIsNotNone(hint)
+        self.assertEqual(hint['kind'], 'slow')
+        self.assertEqual(hint['seconds'], 1.5)
+        self.assertIn('1.4', hint['message'])
+
+    def test_fast_action_success_has_no_hint(self):
+        page = FakePage()
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)), \
+             mock.patch.object(replay_mod.time, 'monotonic', side_effect=[10.0, 10.2]):
+            _chosen, _poll, hint = replay_mod.run_step_with_timing(_step(1), page)
+        self.assertIsNone(hint)
+
+    def test_nav_click_slow_is_not_flagged(self):
+        """点击触发跳转时耗时包含页面加载，不代表点之前需要等待。"""
+        page = FakePage()
+        step = _step(1, nav_to='https://a.example/next')
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)), \
+             mock.patch.object(replay_mod.time, 'monotonic', side_effect=[10.0, 13.0]):
+            _chosen, _poll, hint = replay_mod.run_step_with_timing(step, page)
+        self.assertIsNone(hint)
+
+    def test_timing_failure_retries_then_returns_hint(self):
+        page = FakePage()
+        calls = []
+
+        def fake(step, page, framework=None, **kw):
+            calls.append(kw)
+            if len(calls) == 1:
+                raise RuntimeError(
+                    'locator.click: Timeout 10000ms exceeded.\n'
+                    '  - <div class="v-snackbar__content">…</div> intercepts pointer events')
+            return None, None
+
+        with mock.patch.object(replay_mod, '_run_step', side_effect=fake), \
+             mock.patch.object(replay_mod.time, 'monotonic', side_effect=[0.0, 2.0]):
+            chosen, poll, hint = replay_mod.run_step_with_timing(_step(1), page)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1].get('timeout_ms'), replay_mod.TIMING_RETRY_TIMEOUT_MS)
+        self.assertEqual(hint['kind'], 'retry')
+        self.assertIn('提示条', hint['message'])
+        self.assertEqual(hint['seconds'], 2.0)
+
+    def test_blocked_failure_after_retries_carries_hint(self):
+        page = FakePage()
+        err = ('locator.click: Timeout 10000ms exceeded.\n'
+               '  - <div class="v-snackbar__content">…</div> intercepts pointer events')
+
+        with mock.patch.object(replay_mod, '_run_step', side_effect=RuntimeError(err)) as run, \
+             mock.patch.object(replay_mod.time, 'monotonic', side_effect=[0.0, 12.0]):
+            with self.assertRaises(replay_mod.ReplayTimingError) as ctx:
+                replay_mod.run_step_with_timing(_step(1), page)
+        self.assertEqual(run.call_count, 3)
+        hint = ctx.exception.hint
+        self.assertEqual(hint['kind'], 'blocked')
+        self.assertIn('提示条', hint['message'])
+        self.assertEqual(hint['seconds'], 12.0)
+
+    def test_locator_failure_is_not_retried_or_hinted(self):
+        page = FakePage()
+        with mock.patch.object(replay_mod, '_run_step',
+                               side_effect=RuntimeError('strict mode violation')) as run:
+            with self.assertRaises(RuntimeError):
+                replay_mod.run_step_with_timing(_step(1), page)
+        self.assertEqual(run.call_count, 1)
+
+
+class WaitInsertAndHintTest(unittest.TestCase):
+    def test_slow_success_attaches_hint_and_next_pass_clears_it(self):
+        s = _session([_step(1)])
+        hint = {'kind': 'slow', 'message': '慢了', 'seconds': 1.5, 'at': '2026-12-28 18:00:00'}
+        with mock.patch.object(replay_mod, 'run_step_with_timing',
+                               return_value=(None, None, hint)):
+            s._start_replay_now()
+            s._replay_tick()
+        self.assertEqual(s._steps[0]['replay_hint']['seconds'], 1.5)
+        self.assertEqual(s.replay_snapshot()['status'], 'done')
+        with mock.patch.object(replay_mod, 'run_step_with_timing',
+                               return_value=(None, None, None)):
+            s._start_replay_now(from_no=1)
+            s._replay_tick()
+        self.assertNotIn('replay_hint', s._steps[0])
+
+    def test_blocked_failure_records_error_and_hint(self):
+        s = _session([_step(1)])
+        err = replay_mod.ReplayTimingError(
+            '被挡住', hint={'kind': 'blocked', 'message': '被提示条挡住', 'seconds': 2.0})
+        with mock.patch.object(replay_mod, 'run_step_with_timing', side_effect=err):
+            s._start_replay_now()
+            s._replay_tick()
+        step = s._steps[0]
+        self.assertIn('被挡住', step['replay_error']['message'])
+        self.assertEqual(step['replay_hint']['kind'], 'blocked')
+
+    def test_insert_wait_before_step_clears_hint(self):
+        s = _session([_step(1), _step(2)])
+        s._picks = []
+        s._steps[1]['replay_hint'] = {'kind': 'slow', 'seconds': 2}
+        s.insert_wait_before(2, 2.5)
+        self.assertEqual([x['no'] for x in s._steps], [1, 2, 3])
+        sleep = s._steps[1]
+        self.assertEqual(sleep['type'], 'sleep')
+        self.assertEqual(sleep['intent']['seconds'], 2.5)
+        self.assertEqual(s._steps[2]['type'], 'click')
+        self.assertNotIn('replay_hint', s._steps[2])
+
+    def test_insert_wait_before_first_step(self):
+        s = _session([_step(1)])
+        s._picks = []
+        s.insert_wait_before(1, 1)
+        self.assertEqual([x['no'] for x in s._steps], [1, 2])
+        self.assertEqual(s._steps[0]['type'], 'sleep')
+        self.assertEqual(s._steps[1]['type'], 'click')
+
+    def test_insert_wait_inherits_group(self):
+        s = _session([_step(1), _step(2)])
+        s._picks = []
+        s._groups = {'g1': {'name': '组'}}
+        s._steps[1]['group'] = 'g1'
+        s.insert_wait_before(2, 1)
+        self.assertEqual(s._steps[1]['group'], 'g1')
+        self.assertEqual(s._steps[2]['group'], 'g1')
+
+    def test_insert_wait_before_new_page_goes_before_its_click(self):
+        s = _session([_step(1), _step(2, 'new_page')])
+        s._picks = []
+        s.insert_wait_before(2, 1)
+        self.assertEqual([x['type'] for x in s._steps], ['sleep', 'click', 'new_page'])
+
+
 class StopHookTest(unittest.TestCase):
     """长循环里的停止检查：要真的能提前退出，而且不能被轮询的宽 catch 吞掉。"""
 

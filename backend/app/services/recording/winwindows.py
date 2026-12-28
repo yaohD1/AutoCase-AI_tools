@@ -257,6 +257,39 @@ def activate(hwnd):
         return False
 
 
+def reset_browser_zoom(hwnd, timeout=0.4):
+    """给 Chromium 窗口发 Ctrl+0，把浏览器页面缩放恢复默认（100%）。
+
+    Playwright / CDP 没有设置浏览器缩放级别的接口（实测 page.keyboard.press
+    的 Control+0 不会改变浏览器缩放），只能在 Windows 上模拟系统快捷键。
+    缩放是浏览器按 origin 记的状态，快捷键必须落在窗口焦点上，所以先激活窗口，
+    并确认它真的到了前台再发，避免把 Ctrl+0 发到别的程序里。
+    """
+    if not _IS_WIN or not hwnd:
+        return False
+    if not activate(hwnd):
+        return False
+    deadline = time.time() + timeout
+    while not is_foreground(hwnd) and time.time() < deadline:
+        time.sleep(0.02)
+    if not is_foreground(hwnd):
+        return False
+    VK_CONTROL = 0x11
+    VK_0 = 0x30
+    KEYEVENTF_KEYUP = 0x0002
+    try:
+        _user32.keybd_event(VK_CONTROL, 0, 0, 0)
+        time.sleep(0.02)
+        _user32.keybd_event(VK_0, 0, 0, 0)
+        time.sleep(0.02)
+        _user32.keybd_event(VK_0, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.02)
+        _user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+    except Exception:
+        return False
+    return True
+
+
 def is_visible(hwnd):
     if not _IS_WIN or not hwnd:
         return False

@@ -3660,10 +3660,10 @@ const pauseHint = computed(() => {
   if (currentStep.value && currentStep.value.status === 'running') {
     return '点「继续」跑完这一步再停；点「走一步」等它结束后停在下一步。'
   }
-  // 登录写在 Suite Setup 里，不占步骤号：它跑完才轮到第 1 步，
-  // 所以「刚登录完就停了」是单步模式的正常表现，不是脚本出问题。
-  return '调试按单步启动，每一步执行前都会停一次。登录属于套件前置，不占步骤号，'
-    + '所以它跑完才停在这里。点「继续」连续执行到下一个断点或结束。'
+  // 启动准备（建浏览器 / 打开地址 / 登录）自动跑完，停在第一个业务步骤前；
+  // 老脚本登录在 Suite Setup 里也是先跑完，表现一致。
+  return '调试按单步启动，每一步执行前都会停一次。打开浏览器、打开地址、登录这类'
+    + '启动准备步骤会自动跑完，再停在这里。点「继续」连续执行到下一个断点或结束。'
 })
 
 // 关键字体内部的执行位置。后端给的是「哪一行 + 这个关键字在哪个文件的第几行到第几行」。
@@ -3879,6 +3879,7 @@ function resetRunView() {
   loadingRunId = ''
   loadedRunId = ''
   stopPoll()
+  stopSuccessorWatch()
   stopTaskPoll()
   state.value = { ...EMPTY }
   codeLines.value = []
@@ -3946,6 +3947,7 @@ async function syncRun(id = runId.value, options = {}) {
   // 窄屏的步骤条是横向滚动的：切到新 run 后把当前步滚进可视区。
   scrollToCurrent()
   if (!finished.value) startPoll()
+  else startSuccessorWatch()
   if (handleDock && isDockWindow.value) {
     dockArmed = true
     // 刷新时如果脚本正在跑，先按运行态收起；其余状态默认展开。
@@ -3970,6 +3972,12 @@ async function refresh(targetRunId = runId.value) {
     // 新快照，否则 status 会来回抖（调试栏收起/展开，被测窗口跟着忽宽忽窄）。
     if (seq < refreshAppliedSeq) return null
     refreshAppliedSeq = seq
+    // 另一窗口（调试栏/主窗口）点了「重新开始」：旧 run 被收掉，后端记了 successor。
+    // 本页不能停在旧 run 的「已停止」报告上，直接切到新一轮。
+    if (data && data.successor_run_id && data.successor_run_id !== id) {
+      followSuccessor(data.successor_run_id)
+      return null
+    }
     apply(data)
     maybeCloseFinishedDock()
     guardDock()
@@ -3982,12 +3990,56 @@ async function refresh(targetRunId = runId.value) {
 }
 
 let pollTimer = null
+let successorTimer = null
+
+async function followSuccessor(nextId) {
+  const target = String(nextId || '')
+  if (!target || target === runId.value || loadingRunId === target) return
+  skipWatcherRunId = target
+  try {
+    await router.replace({ path: route.path, query: { ...route.query, run: target } })
+  } catch (error) {
+    if (skipWatcherRunId === target) skipWatcherRunId = ''
+    return
+  }
+  await syncRun(target, { reset: true })
+}
+
+// 旧 run 已经终态时本页早停了 300ms 轮询；另一窗口重新开始不会通知到这里，
+// 留一个低频哨兵检查 successor_run_id，发现后切到新一轮。
+function startSuccessorWatch() {
+  stopSuccessorWatch()
+  if (isDockWindow.value || !runId.value) return
+  successorTimer = setInterval(async () => {
+    const id = runId.value
+    if (!id || !pageActive || loadingRunId) return
+    try {
+      const { data } = await api.getDebugRun(id)
+      if (runId.value !== id) return
+      if (data && data.successor_run_id && data.successor_run_id !== id) {
+        await followSuccessor(data.successor_run_id)
+      }
+    } catch {
+      // 旧 run 被清理/网络抖动：下个周期再试
+    }
+  }, 2000)
+}
+
+function stopSuccessorWatch() {
+  if (successorTimer) {
+    clearInterval(successorTimer)
+    successorTimer = null
+  }
+}
 
 function startPoll() {
   stopPoll()
   pollTimer = setInterval(async () => {
     const data = await refresh()
-    if (data && finished.value) stopPoll()
+    if (data && finished.value) {
+      stopPoll()
+      startSuccessorWatch()
+    }
   }, 300)
 }
 
@@ -4526,7 +4578,9 @@ onActivated(() => {
     return
   }
   refresh().then(() => {
-    if (runId.value === id && !finished.value) startPoll()
+    if (runId.value !== id) return
+    if (!finished.value) startPoll()
+    else startSuccessorWatch()
   })
   loadTasks()
 })
@@ -4536,6 +4590,7 @@ onDeactivated(() => {
   cancelDockCollapse()
   stopDockResize()
   stopPoll()
+  stopSuccessorWatch()
   stopTaskPoll()
   leavePreview()
 })
@@ -4552,6 +4607,7 @@ onBeforeUnmount(() => {
   endAiDrag()
   stopDockResize()
   stopPoll()
+  stopSuccessorWatch()
   syncAnalysisClock(false)
   stopTaskPoll()
   // 调试栏只是一个展示窗口：关掉它不该把还在跑的调试一起掐死，主界面那边还要继续

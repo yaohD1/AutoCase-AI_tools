@@ -911,6 +911,9 @@ class DebugRun:
 
 _registry = {}
 _registry_lock = threading.Lock()
+# 「重新开始」会把旧 run 收掉、起一个新 run；主窗口和调试栏窗口是两个页面，
+# 记下旧 -> 新的对应关系，旧窗口轮询到 successor_run_id 后自己切过去。
+_successors = {}
 
 
 def _parse_started(value):
@@ -984,3 +987,12 @@ def current(run_id):
 def drop(run_id):
     with _registry_lock:
         _registry.pop(run_id, None)
+
+
+def set_successor(old_id, new_id):
+    if old_id and new_id and old_id != new_id:
+        _successors[str(old_id)] = str(new_id)
+
+
+def successor(run_id):
+    return _successors.get(str(run_id or ''))
