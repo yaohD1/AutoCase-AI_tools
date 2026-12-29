@@ -553,9 +553,9 @@ batchDeleteTestcases(ids) {
   addRecordingStep(payload) {
     return api.post('/automation/recording/steps', payload)
   },
-  // 即时回放提示「此处需要等待」后一键在这步之前插入固定等待步骤。
-  insertRecordingWait(no, seconds = 1) {
-    return api.post(`/automation/recording/steps/${no}/insert-wait`, { seconds })
+  // 录制/回放提示「此处需要等待」后一键在这步之前或之后插入固定等待步骤。
+  insertRecordingWait(no, seconds = 1, position = 'before') {
+    return api.post(`/automation/recording/steps/${no}/insert-wait`, { seconds, position })
   },
   // 刷新页面要后端点一次浏览器（录制中会真的刷），所以有独立接口，超时给宽一点。
   addRecordingReload(afterNo = null) {

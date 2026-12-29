@@ -657,6 +657,43 @@ class LocalActionRoutesTest(unittest.TestCase):
         self.assertEqual([[1, 2, 3, 4]], calls)
         self.assertEqual([(1, 4)], [(g['from'], g['to']) for g in r.get_json()['groups']])
 
+    def test_plan_skips_grouped_steps(self):
+        """AI 分组只把未分组步骤交给模型，已有分组原样保留。"""
+        from app.routes import recording as recording_routes
+        session = self._session()
+        session.steps_for_grouping = lambda nos=None: [
+            {'no': 1, 'type': 'click', 'group': 'g1'},
+            {'no': 2, 'type': 'click', 'group': 'g1'},
+            {'no': 3, 'type': 'click'},
+            {'no': 4, 'type': 'click'},
+            {'no': 5, 'type': 'click'},
+        ]
+        calls = []
+
+        def fake_plan(steps, pool=None, model=None):
+            calls.append([s['no'] for s in steps])
+            return [{'from': steps[0]['no'], 'to': steps[-1]['no'],
+                     'count': len(steps), 'name': '甲段', 'desc': ''}]
+
+        with mock.patch.object(recording_routes.grouping, 'plan', side_effect=fake_plan):
+            r = self.client.post('/api/automation/recording/groups/plan', json={})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual([[3, 4, 5]], calls)
+        data = r.get_json()
+        self.assertEqual([(3, 5)], [(g['from'], g['to']) for g in data['groups']])
+        self.assertEqual(3, data['steps'])
+        self.assertEqual(2, data['skipped'])
+
+    def test_plan_rejects_when_all_grouped(self):
+        session = self._session()
+        session.steps_for_grouping = lambda nos=None: [
+            {'no': 1, 'type': 'click', 'group': 'g1'},
+            {'no': 2, 'type': 'click', 'group': 'g1'},
+        ]
+        r = self.client.post('/api/automation/recording/groups/plan', json={})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('已分过组', r.get_json()['error'])
+
     def test_plan_maps_model_failure_to_409(self):
         from app.routes import recording as recording_routes
         self._session()
@@ -714,6 +751,20 @@ class LocalActionRoutesTest(unittest.TestCase):
         self._session()
         r = self.client.post('/api/automation/recording/groups/apply', json={})
         self.assertEqual(r.status_code, 400)
+
+    def test_apply_rejects_overwriting_existing_group(self):
+        session = self._session()
+        session.steps_for_grouping = lambda nos=None: [
+            {'no': 1, 'type': 'click', 'group': 'g1'},
+            {'no': 2, 'type': 'click', 'group': 'g1'},
+            {'no': 3, 'type': 'click'},
+            {'no': 4, 'type': 'click'},
+        ]
+        r = self.client.post('/api/automation/recording/groups/apply',
+                             json={'groups': [{'from': 2, 'to': 4, 'name': '覆盖'}]})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn('已经分过组', r.get_json()['error'])
+        self.assertNotIn('applied', session.seen)
 
     def test_suggest_name_maps_failure_to_409(self):
         from app.routes import recording as recording_routes

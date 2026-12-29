@@ -341,6 +341,22 @@ class WaitInsertAndHintTest(unittest.TestCase):
         s.insert_wait_before(2, 1)
         self.assertEqual([x['type'] for x in s._steps], ['sleep', 'click', 'new_page'])
 
+    def test_insert_wait_after_step_clears_risk_hint(self):
+        s = _session([_step(1), _step(2)])
+        s._picks = []
+        s._steps[0]['risk_hint'] = {
+            'kind': 'record_after', 'placement': 'after', 'message': '提示', 'seconds': 1}
+        s.insert_wait(1, 1.5, 'after')
+        self.assertEqual([x['type'] for x in s._steps], ['click', 'sleep', 'click'])
+        self.assertEqual(s._steps[1]['intent']['seconds'], 1.5)
+        self.assertNotIn('risk_hint', s._steps[0])
+
+    def test_insert_wait_after_click_skips_new_page_pair(self):
+        s = _session([_step(1), _step(2, 'new_page')])
+        s._picks = []
+        s.insert_wait(1, 1, 'after')
+        self.assertEqual([x['type'] for x in s._steps], ['click', 'new_page', 'sleep'])
+
 
 class StopHookTest(unittest.TestCase):
     """长循环里的停止检查：要真的能提前退出，而且不能被轮询的宽 catch 吞掉。"""

@@ -325,6 +325,75 @@
     try { window.__pwEmit(JSON.stringify(payload)); } catch (e) { /* binding not ready */ }
   };
 
+  // ---- 录制期 UI 风险探测 ----
+  // A（操作时上下文）：点下去时页面上是否已有提示条/加载层/浮层，或元素是否在弹窗内。
+  // B（操作后变化）：点击/选择/按键后 300~900ms 看有没有新冒出提示条/加载层/弹窗。
+  // 只认常见组件库的可见浮层，给用户提前提示「这里可能要加等待」，不参与生成。
+  const RISK_SELECTORS = {
+    toast: '.v-snackbar, .v-snackbar__content, .el-message, .el-notification, '
+      + '.ant-message-notice, .ant-notification-notice, [class*="toast"], [class*="snackbar"]',
+    loading: '.el-loading-mask, .ant-spin-spinning, .v-progress-circular, '
+      + '[aria-busy="true"], [class*="loading-mask"]',
+    dialog: '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .el-dialog, '
+      + '.el-message-box, .ant-modal, .v-dialog, .modal-dialog, .modal-content',
+  };
+  const RISK_LABEL = { toast: '提示条', loading: '加载层', dialog: '弹窗' };
+  const DIALOG_SELECTOR = RISK_SELECTORS.dialog;
+  const isRiskVisible = (el) => {
+    try {
+      if (!el || el.nodeType !== 1) return false;
+      if (el.closest && el.closest('#__autocase_hud')) return false;
+      const rect = el.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+      if (parseFloat(style.opacity || '1') === 0) return false;
+      return true;
+    } catch (e) { return false; }
+  };
+  const riskCounts = () => {
+    const out = { toast: 0, loading: 0, dialog: 0 };
+    for (const kind of Object.keys(RISK_SELECTORS)) {
+      let nodes = [];
+      try { nodes = document.querySelectorAll(RISK_SELECTORS[kind]); } catch (e) { nodes = []; }
+      for (const el of nodes) {
+        if (isRiskVisible(el)) out[kind] += 1;
+      }
+    }
+    return out;
+  };
+  const actionUiContext = (el) => {
+    let inDialog = false;
+    try {
+      inDialog = !!(el && el.closest && el.closest(DIALOG_SELECTOR));
+    } catch (e) { inDialog = false; }
+    const counts = riskCounts();
+    const present = [];
+    if (counts.toast > 0) present.push(RISK_LABEL.toast);
+    if (counts.loading > 0) present.push(RISK_LABEL.loading);
+    if (!inDialog && counts.dialog > 0) present.push(RISK_LABEL.dialog);
+    return { in_dialog: inDialog, present: present, counts: counts };
+  };
+  const newActionToken = () => 'act' + Date.now().toString(36)
+    + Math.random().toString(36).slice(2, 7);
+  const scheduleRiskProbe = (token, baseline) => {
+    const probe = () => {
+      const after = riskCounts();
+      const kinds = [];
+      if (after.toast > baseline.toast) kinds.push(RISK_LABEL.toast);
+      if (after.loading > baseline.loading) kinds.push(RISK_LABEL.loading);
+      if (after.dialog > baseline.dialog) kinds.push(RISK_LABEL.dialog);
+      if (!kinds.length) return false;
+      emit({ type: 'ui_risk', action_id: token, kinds: kinds });
+      return true;
+    };
+    setTimeout(() => {
+      if (probe()) return;
+      // 弹窗/loading 可能晚一点才渲染出来，再补一次探测。
+      setTimeout(probe, 600);
+    }, 300);
+  };
+
   // ---- 按键 ----
   // 只录「有语义的键」：文字输入本身已经由 fill 覆盖，如果把 keydown 全录下来，
   // 打一个词就会变成十几个步骤。Playwright 的键名和 KeyboardEvent.key 基本一致，
@@ -401,7 +470,11 @@
     if (isTextEntry(el) && TEXT_EDIT_KEYS.has(base)) return;
     lastPoint = { x: e.clientX || 0, y: e.clientY || 0 };
     lastEl = el;
-    emit({ type: 'press', snap: snap(el), key: combo.join('+') });
+    const ctx = actionUiContext(el);
+    const token = newActionToken();
+    emit({ type: 'press', snap: snap(el), key: combo.join('+'),
+           action_id: token, ui_context: ctx });
+    scheduleRiskProbe(token, ctx.counts);
   }, true);
 
   // ---- 录制浮层：常驻面板（只在顶层文档）+ 即时徽标（每个 frame 各自一份）----
@@ -1133,7 +1206,11 @@
     lastPoint = { x: e.clientX, y: e.clientY };
     lastEl = picked.el;
     if (state.paused) return;
-    emit({ type: 'click', snap: snap(picked.el, picked.liftedFrom) });
+    const ctx = actionUiContext(picked.el);
+    const token = newActionToken();
+    emit({ type: 'click', snap: snap(picked.el, picked.liftedFrom),
+           action_id: token, ui_context: ctx });
+    if (!clickDropped(picked.el)) scheduleRiskProbe(token, ctx.counts);
   }, true);
 
   // 「用户真的碰过这个框」的记录。
@@ -1171,7 +1248,8 @@
     if (!touched || Date.now() - touched > TOUCH_TTL) return;
     lastPoint = { x: e.clientX, y: e.clientY };
     lastEl = el;
-    emit({ type: 'fill', snap: snap(el), value: el.value });
+    emit({ type: 'fill', snap: snap(el), value: el.value,
+           action_id: newActionToken(), ui_context: actionUiContext(el) });
   }, true);
 
   document.addEventListener('change', (e) => {
@@ -1182,7 +1260,11 @@
     const opt = el.options[el.selectedIndex];
     lastPoint = { x: e.clientX, y: e.clientY };
     lastEl = el;
-    emit({ type: 'select', snap: snap(el), value: el.value, label: opt ? opt.text : null });
+    const ctx = actionUiContext(el);
+    const token = newActionToken();
+    emit({ type: 'select', snap: snap(el), value: el.value, label: opt ? opt.text : null,
+           action_id: token, ui_context: ctx });
+    scheduleRiskProbe(token, ctx.counts);
   }, true);
 })();
 

@@ -536,12 +536,21 @@ def plan_recording_groups():
     steps = session.steps_for_grouping(nos)
     if len(steps) < grouping.MIN_SIZE:
         return _error('至少要 %d 步才能分组' % grouping.MIN_SIZE, 400)
-    if len(steps) > MAX_GROUPING_STEPS:
+    # 已经分过组的步骤原样保留：只在未分组的连续段上让模型切分，
+    # 分组边界就是 AI 不能越过的墙。
+    skipped = sum(1 for step in steps if step.get('group'))
+    runs = [run for run in grouping.ungrouped_runs(steps)
+            if len(run) >= grouping.MIN_SIZE]
+    if not runs:
+        if skipped:
+            return _error('没有可自动分组的步骤：已分过组的 %d 步会保留不动，'
+                          '未分组部分至少需要连续 %d 步' % (skipped, grouping.MIN_SIZE), 400)
+        return _error('这些步骤里没有可以分组的连续段（至少需要连续 %d 步）'
+                      % grouping.MIN_SIZE, 400)
+    planned = sum(len(run) for run in runs)
+    if planned > MAX_GROUPING_STEPS:
         return _error('一次最多给 %d 步分组，再多容易超时；请分几段来' % MAX_GROUPING_STEPS, 400)
     # 新的标签页不能和打开它的点击分开，先在本地断好，模型只管分剩下的连续段。
-    runs = [run for run in grouping.segment_runs(steps) if len(run) >= grouping.MIN_SIZE]
-    if not runs:
-        return _error('这些步骤里没有可以分组的连续段', 400)
     groups = []
     for run in runs:
         try:
@@ -550,7 +559,7 @@ def plan_recording_groups():
             return _error(str(exc), 409)
     if not groups:
         return _error('AI 没有给出可用的分组', 409)
-    return jsonify({'groups': groups, 'steps': len(steps)}), 200
+    return jsonify({'groups': groups, 'steps': planned, 'skipped': skipped}), 200
 
 
 @recording_bp.route('/automation/recording/groups/apply', methods=['POST'])
@@ -823,7 +832,8 @@ def insert_recording_wait(no):
     seconds = body.get('seconds')
     if seconds is None:
         seconds = 1.0
-    return _mutate(lambda session: session.insert_wait_before(no, seconds))
+    position = 'after' if str(body.get('position') or '') == 'after' else 'before'
+    return _mutate(lambda session: session.insert_wait(no, seconds, position))
 
 
 @recording_bp.route('/automation/recording/capture', methods=['POST'])

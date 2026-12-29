@@ -72,6 +72,41 @@ def segment_runs(steps):
     return runs
 
 
+def ungrouped_runs(steps):
+    """把「还没分过组的步骤」切成可交给模型切分的连续段。
+
+    用户手动分过的段原样保留：带 `group` 的步骤把未分组步骤隔开，模型既看不到
+    也改不到它们。`new_page` 仍然跟着前一步——前一步已分组就一起跳过，
+    前一步未分组就留在同一段里收尾（和 `segment_runs` 的边界语义一致）。
+    """
+    runs = []
+    current = []
+    prev_grouped = False
+    for step in steps or []:
+        grouped = bool(step.get('group'))
+        is_new_page = step.get('type') == 'new_page'
+        if is_new_page and prev_grouped:
+            grouped = True
+        if grouped:
+            if is_new_page and current:
+                # 新标签页自己已分组时，打开它的那一步也不能再被 AI 圈走：
+                # 否则 AI 的段会停在 new_page 前面，落不了地。
+                current.pop()
+            if current:
+                runs.append(current)
+                current = []
+            prev_grouped = True
+            continue
+        current.append(step)
+        prev_grouped = False
+        if is_new_page:
+            runs.append(current)
+            current = []
+    if current:
+        runs.append(current)
+    return runs
+
+
 def digest(steps):
     """给模型看的步骤清单。两处刻意的处理：
 
@@ -253,6 +288,9 @@ def check_groups(groups, steps):
         if i <= prev_end:
             raise NamingError('分组之间有重叠：第 %s 步被用了两次' % a)
         prev_end = j
+        if any(steps[k].get('group') for k in range(i, j + 1)):
+            raise NamingError('第 %s~%s 步里有已经分过组的步骤，AI 分组不会改动已有分组'
+                              % (a, b))
         name = naming.clean_name(group.get('name') or '')
         if not name:
             raise NamingError('第 %s~%s 步还没有名字' % (a, b))

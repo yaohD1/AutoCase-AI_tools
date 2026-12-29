@@ -1552,6 +1552,13 @@ class RecordingSession(object):
         if not items:
             raise RecordingError('没有要分组的内容')
         with self._lock:
+            # AI 方案只覆盖未分组的步骤：计划出来之后用户又手动分了组，
+            # 这里整批拒绝，绝不覆盖用户自己的分组。
+            for a, b, _name, _desc in items:
+                if any(s.get('group') for s in self._steps if a <= s['no'] <= b):
+                    raise RecordingError(
+                        '第 %d~%d 步里有已经分过组的步骤，AI 分组不会改动已有分组'
+                        '（可能刚手动分过组，请重新生成方案）' % (a, b))
             for a, b, name, desc in items:
                 gid = self._next_group_id()
                 self._groups[gid] = {'name': name, 'desc': desc}
@@ -2790,8 +2797,8 @@ class RecordingSession(object):
         self._schedule_hud()
         return self.snapshot()
 
-    def insert_wait_before(self, no, seconds=1.0):
-        """在指定步骤前插一条固定等待（即时回放发现时序问题后的一键补等待）。
+    def insert_wait(self, no, seconds=1.0, position='before'):
+        """在指定步骤前/后插一条固定等待（录制风险提示 / 即时回放提示的一键补等待）。
 
         插的是普通 sleep 步骤，后续回放/生成完全按普通录制步骤处理，不引入任何自动等待。
         """
@@ -2802,25 +2809,42 @@ class RecordingSession(object):
             checked = intent_mod.validate({'type': 'sleep', 'seconds': seconds}, self.aliases())
         except intent_mod.IntentError as exc:
             raise RecordingError(str(exc))
+        after = str(position or 'before') == 'after'
         with self._lock:
             idx = self._index_of(no)
             target = self._steps[idx]
-            # 不能插进「点击 → 新标签页」之间：目标本身是 new_page 时插到触发它的点击前。
-            if target.get('type') == 'new_page' and idx > 0:
-                idx -= 1
-                target = self._steps[idx]
-            step = ir.make_step('sleep', no=0, source='manual',
-                                page_index=target.get('page_index') or 0)
-            step['intent'] = checked
-            # 插在分组里时跟着组走，免得把一个连续分组切成两段。
-            if target.get('group'):
-                step['group'] = target['group']
-            self._steps.insert(idx, step)
-            # 提示对应的是插入前那次回放，插完就摘掉，避免改完还挂着旧提示。
+            if after:
+                at = idx
+                # 不能拆开「点击 → 新标签页」：要插在点击后时落到 new_page 后面。
+                if at + 1 < len(self._steps) and self._steps[at + 1].get('type') == 'new_page':
+                    at += 1
+                step = ir.make_step('sleep', no=0, source='manual',
+                                    page_index=target.get('page_index') or 0)
+                step['intent'] = checked
+                if target.get('group'):
+                    step['group'] = target['group']
+                self._steps.insert(at + 1, step)
+            else:
+                # 不能插进「点击 → 新标签页」之间：目标本身是 new_page 时插到触发它的点击前。
+                if target.get('type') == 'new_page' and idx > 0:
+                    idx -= 1
+                    target = self._steps[idx]
+                step = ir.make_step('sleep', no=0, source='manual',
+                                    page_index=target.get('page_index') or 0)
+                step['intent'] = checked
+                # 插在分组里时跟着组走，免得把一个连续分组切成两段。
+                if target.get('group'):
+                    step['group'] = target['group']
+                self._steps.insert(idx, step)
+            # 提示对应的是插入前那次风险/回放，插完就摘掉，避免改完还挂着旧提示。
             target.pop('replay_hint', None)
+            target.pop('risk_hint', None)
             self._renumber()
         self._schedule_hud()
         return self.snapshot()
+
+    def insert_wait_before(self, no, seconds=1.0):
+        return self.insert_wait(no, seconds, 'before')
 
     def _insert_step(self, step, after_no):
         """插到 after_no 之后（None 表示跟着补录锚点，没有锚点才追加到末尾）。
@@ -6642,6 +6666,57 @@ class RecordingSession(object):
             target['degraded'] = True
         return self.snapshot()
 
+    def _apply_record_ui_context(self, step, ctx):
+        """录制期 A：把操作当时的浮层上下文挂到步骤上（只提示，不改生成）。"""
+        if not isinstance(ctx, dict):
+            return
+        if ctx.get('in_dialog'):
+            step['ui_context'] = {'in_dialog': True}
+        present = []
+        for item in (ctx.get('present') or []):
+            text = str(item or '').strip()
+            if text and text not in present:
+                present.append(text)
+        if not present or step.get('risk_hint'):
+            return
+        step['risk_hint'] = {
+            'kind': 'record_before',
+            'placement': 'before',
+            'source': 'record',
+            'message': '操作时已有%s' % '、'.join(present),
+            'seconds': 1.0,
+            'at': time.strftime('%Y-%m-%d %H:%M:%S'),
+        }
+
+    def _handle_ui_risk(self, data):
+        """录制期 B：操作后冒出新浮层/提示条/加载层，给触发它的那一步挂等待提示。"""
+        action_id = str(data.get('action_id') or '')
+        kinds = []
+        for item in (data.get('kinds') or []):
+            text = str(item or '').strip()
+            if text and text not in kinds:
+                kinds.append(text)
+        if not action_id or not kinds:
+            return
+        with self._lock:
+            step = None
+            for item in reversed(self._steps):
+                if item.get('_action_id') == action_id:
+                    step = item
+                    break
+            if step is None or step.get('risk_hint'):
+                return
+            step['risk_hint'] = {
+                'kind': 'record_after',
+                'placement': 'after',
+                'source': 'record',
+                'message': '操作后出现%s' % '、'.join(kinds),
+                'seconds': 1.0,
+                'at': time.strftime('%Y-%m-%d %H:%M:%S'),
+            }
+        self._touch()
+        self._schedule_hud()
+
     def _on_event(self, source, raw):
         # binding 回调：只入队。
         self._inbox.put(lambda: self._handle_event(source, raw))
@@ -6654,6 +6729,13 @@ class RecordingSession(object):
         if kind == 'panel_expand':
             self._set_panel_mode_now(False)
             return
+        # 操作后延迟到达的 UI 风险探测：只给已录步骤补提示，不产生新步骤。
+        # 用户可能刚好暂停/停止，但这一步是刚才录下的，仍要挂上去。
+        if kind == 'ui_risk':
+            st = getattr(self, '_replay', None)
+            if not (st and st.get('running')):
+                self._handle_ui_risk(data)
+            return
         # 停止后浏览器还开着：拾取仍要做（断言要用），但不能再记操作步骤。
         # 暂停期间同理，拾取是显式动作，仍然允许。
         if kind != 'pick' and (self._paused or self.status != 'recording'):
@@ -6661,6 +6743,8 @@ class RecordingSession(object):
         snap = data['snap']
         frame = source['frame']
         page = source['page']
+        action_id = str(data.get('action_id') or '')
+        ui_context = data.get('ui_context')
         self._touch()
 
         # 按下鼠标时先数一遍候选：只存缓存，不落库。随后的 click 会按 mark 取走。
@@ -6797,6 +6881,9 @@ class RecordingSession(object):
                 prev['target'] = target
                 prev['_frame'] = frame
                 prev['_doc'] = doc
+                if action_id:
+                    prev['_action_id'] = action_id
+                self._apply_record_ui_context(prev, ui_context)
                 self._schedule_hud()
                 return
 
@@ -6813,6 +6900,9 @@ class RecordingSession(object):
             step['_key'] = key
             step['_frame'] = frame
             step['_doc'] = doc
+            if action_id:
+                step['_action_id'] = action_id
+            self._apply_record_ui_context(step, ui_context)
             self._append_recorded(step)
             if kind in ('click', 'press'):
                 # 记下时刻而不是「上一步是点击」：只有紧跟着的这次导航才算它引起的，

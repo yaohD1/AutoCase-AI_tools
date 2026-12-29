@@ -212,10 +212,10 @@ def _success_hint(step, elapsed, attempts, last_exc):
     """动作成功时，慢/重试过就记一条提示；正常步骤返回 None。"""
     if attempts > 1:
         cause = _blocker_desc(last_exc) if last_exc is not None else ''
-        reason = ('被%s挡住，重试后通过' % cause) if cause else '元素出现较慢，重试后通过'
+        reason = ('被%s挡住' % cause) if cause else '元素出现较慢'
         return {
             'kind': 'retry',
-            'message': '回放时这一步重试 %d 次才成功（%s）' % (attempts - 1, reason),
+            'message': '重试 %d 次后通过：%s' % (attempts - 1, reason),
             'seconds': _suggest_wait_seconds(elapsed),
             'elapsed': round(elapsed, 1),
             'attempts': attempts,
@@ -225,7 +225,7 @@ def _success_hint(step, elapsed, attempts, last_exc):
     if elapsed * 1000 >= SLOW_ACTION_MS and not step.get('nav_to'):
         return {
             'kind': 'slow',
-            'message': '回放时这一步耗时 %.1f 秒才完成，可能元素出现较慢或被遮挡' % elapsed,
+            'message': '这一步耗时 %.1f 秒才完成' % elapsed,
             'seconds': _suggest_wait_seconds(elapsed),
             'elapsed': round(elapsed, 1),
             'attempts': attempts,
@@ -241,7 +241,7 @@ def _failure_hint(exc, attempts, elapsed):
         return None
     return {
         'kind': 'blocked',
-        'message': '被%s挡住，重试后仍无法操作' % cause,
+        'message': '被%s挡住' % cause,
         'seconds': _suggest_wait_seconds(elapsed),
         'elapsed': round(elapsed, 1),
         'attempts': attempts,

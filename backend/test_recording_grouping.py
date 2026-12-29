@@ -87,6 +87,44 @@ class SegmentRunsTest(unittest.TestCase):
         self.assertEqual([[1], [2]], [[s['no'] for s in r] for r in runs])
 
 
+class UngroupedRunsTest(unittest.TestCase):
+    """AI 自动分组只能碰没分过组的步骤：已有分组把未分组步骤隔开。"""
+
+    def test_all_ungrouped(self):
+        runs = grouping.ungrouped_runs(STEPS)
+        self.assertEqual([[1, 2, 3, 4, 5, 6]], [[s['no'] for s in r] for r in runs])
+
+    def test_grouped_steps_split_runs(self):
+        steps = [dict(s) for s in STEPS]
+        steps[1]['group'] = 'g1'
+        steps[2]['group'] = 'g1'
+        runs = grouping.ungrouped_runs(steps)
+        self.assertEqual([[1], [4, 5, 6]], [[s['no'] for s in r] for r in runs])
+
+    def test_fully_grouped_returns_nothing(self):
+        steps = [dict(s, group='g1') for s in STEPS]
+        self.assertEqual([], grouping.ungrouped_runs(steps))
+
+    def test_new_page_stays_with_ungrouped_previous(self):
+        steps = [step(1), step(2), step(3, 'new_page'), step(4), step(5)]
+        runs = grouping.ungrouped_runs(steps)
+        self.assertEqual([[1, 2, 3], [4, 5]], [[s['no'] for s in r] for r in runs])
+
+    def test_new_page_after_grouped_step_is_skipped_too(self):
+        """前一步已经分组时，它的 new_page 也不能留给 AI。"""
+        steps = [step(1), step(2), step(3, 'new_page'), step(4), step(5)]
+        steps[1]['group'] = 'g1'
+        runs = grouping.ungrouped_runs(steps)
+        self.assertEqual([[1], [4, 5]], [[s['no'] for s in r] for r in runs])
+
+    def test_grouped_new_page_excludes_its_opener(self):
+        """异常数据兜底：new_page 自己有分组时，打开它的那一步也不能被 AI 圈走。"""
+        steps = [step(1), step(2), step(3, 'new_page'), step(4), step(5)]
+        steps[2]['group'] = 'g1'
+        runs = grouping.ungrouped_runs(steps)
+        self.assertEqual([[1], [4, 5]], [[s['no'] for s in r] for r in runs])
+
+
 class NormalizeTest(unittest.TestCase):
     def test_adjacent_groups_are_not_merged(self):
         """回归：曾经把「首尾相接」也当成重叠合并，10 段被并成 1 段 30 步。"""
@@ -175,6 +213,16 @@ class CheckGroupsTest(unittest.TestCase):
         with self.assertRaises(grouping.NamingError):
             grouping.check_groups(groups_of(STEPS, (1, 2, '甲'), (5, 99, '乙')), STEPS)
 
+    def test_existing_group_rejected(self):
+        steps = [dict(s) for s in STEPS]
+        steps[1]['group'] = 'g1'
+        steps[2]['group'] = 'g1'
+        with self.assertRaises(grouping.NamingError) as ctx:
+            grouping.check_groups(groups_of(STEPS, (1, 3, '甲')), steps)
+        self.assertIn('已经分过组', str(ctx.exception))
+        out = grouping.check_groups(groups_of(STEPS, (4, 6, '查询')), steps)
+        self.assertEqual([(4, 6)], [(g['from'], g['to']) for g in out])
+
 
 class ApplyTest(unittest.TestCase):
     def test_marks_steps_without_touching_them(self):
@@ -207,6 +255,28 @@ class ApplyTest(unittest.TestCase):
         session = make_session()
         with self.assertRaises(RecordingError):
             session.mark_groups([{'from': 1, 'to': 9, 'name': '越界'}])
+
+    def test_mark_groups_keeps_existing_groups(self):
+        """AI 分组只给未分组步骤打标记，用户手动分的组原样保留。"""
+        session = make_session()
+        session.mark_group([1, 2], '登录')
+        data = session.mark_groups(groups_of(STEPS, (3, 4, '查询'), (5, 6, '导出')))
+        self.assertEqual([(1, 2, '登录'), (3, 4, '查询'), (5, 6, '导出')],
+                         [(g['from'], g['to'], g['name']) for g in data['groups']])
+        self.assertEqual(['g1', 'g1', 'g2', 'g2', 'g3', 'g3'],
+                         [s.get('group') for s in data['steps']])
+
+    def test_mark_groups_rejects_overwriting_existing_group(self):
+        """方案生成后用户又手动分了组：整批拒绝，已有分组和步骤一步不动。"""
+        session = make_session()
+        session.mark_group([1, 2], '登录')
+        with self.assertRaises(RecordingError) as ctx:
+            session.mark_groups(groups_of(STEPS, (2, 4, '查询'), (5, 6, '导出')))
+        self.assertIn('已经分过组', str(ctx.exception))
+        self.assertEqual([(1, 2, '登录')],
+                         [(g['from'], g['to'], g['name']) for g in session.groups_snapshot()])
+        self.assertEqual(['g1', 'g1', None, None, None, None],
+                         [s.get('group') for s in session.snapshot()['steps']])
 
     def test_rejects_non_contiguous(self):
         session = make_session()

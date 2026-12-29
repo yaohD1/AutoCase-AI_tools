@@ -1210,6 +1210,7 @@
                   </span>
                   <span class="step-text" :title="stepDescription(step)">{{ compactMode ? panelStepText(step) : stepDescription(step) }}</span>
                   <span v-if="step.no < 0" class="draft-out-tag" title="从动作里拖出来，保存后正式成为流程步骤">从动作移出</span>
+                  <span v-if="step.ui_context && step.ui_context.in_dialog" class="ui-ctx-tag" title="这一步是在弹窗/浮层内操作的">弹窗内</span>
                 </div>
                 <!-- 面板窄：goto 的地址单独一行等宽小字。挤在同一行时它会被省略成「打开 https:」，
                      而地址恰恰是这一步最该看清的东西。 -->
@@ -1289,27 +1290,28 @@
                     >{{ insertAfterNo === step.no ? '已从这里继续' : '从这里继续录制' }}</el-button>
                   </div>
                 </div>
-                <div v-if="step.replay_hint" class="step-replay-hint" @click.stop>
+                <div v-if="stepWaitHint(step)" class="step-replay-hint" @click.stop>
                   <div class="srh-head">
                     <span class="srh-badge">可能需要等待</span>
-                    <span class="srh-msg" :title="step.replay_hint.message">{{ shortError(step.replay_hint.message) }}</span>
-                    <span v-if="step.replay_hint.at" class="srh-at">{{ step.replay_hint.at }}</span>
+                    <span class="srh-msg" :title="stepWaitHint(step).message + (stepWaitHint(step).at ? ' · ' + stepWaitHint(step).at : '')">{{ shortError(stepWaitHint(step).message) }}</span>
                   </div>
                   <div class="srh-foot">
                     <el-button
-                      text
-                      size="small"
-                      :loading="insertingWaitNo === step.no"
-                      :disabled="replayRunning || insertingWaitNo > 0"
-                      :title="`在第 ${step.no} 步前插入固定等待 ${hintSeconds(step)} 秒`"
-                      @click="insertWaitBefore(step)"
-                    >插入等待 {{ hintSeconds(step) }}s</el-button>
-                    <el-button
+                      v-if="step.replay_hint"
                       text
                       size="small"
                       :disabled="replayRunning"
                       @click="replayFrom(step.no)"
                     >从这步再跑</el-button>
+                    <el-button
+                      class="srh-insert"
+                      size="small"
+                      :icon="Plus"
+                      :loading="insertingWaitNo === step.no"
+                      :disabled="replayRunning || insertingWaitNo > 0"
+                      :title="`在这步${hintPlacement(step) === 'after' ? '之后' : '之前'}插入固定等待 ${hintSeconds(step)} 秒`"
+                      @click="insertWaitAround(step)"
+                    >{{ hintButtonText(step) }}</el-button>
                   </div>
                 </div>
                 <div v-if="step.text" class="step-note">{{ step.text }}</div>
@@ -3862,13 +3864,13 @@
             <el-icon class="is-loading" :size="20"><Loading /></el-icon>
             <div>
               <div class="ag-loading-text">AI 正在把 {{ aiGroup.total }} 步按业务逻辑切分…</div>
-              <div class="ag-loading-hint">通常 10~60 秒，步骤越多越久。它只出方案，不会动你的流程。</div>
+              <div class="ag-loading-hint">通常 10~60 秒，步骤越多越久。它只出方案，不会动你的流程。<template v-if="aiGroup.skipped">已分组的 {{ aiGroup.skipped }} 步保持不动。</template></div>
             </div>
           </div>
           <template v-else-if="aiGroup.groups.length">
             <div class="ag-head">
               <span>{{ aiGroup.groups.length }} 段 · 覆盖 {{ aiGroup.total }} 步</span>
-              <span class="ag-sub">名字可以直接改；取消勾选的段不折，步骤原样留在流程里</span>
+              <span class="ag-sub">名字可以直接改；取消勾选的段不折，步骤原样留在流程里<template v-if="aiGroup.skipped">；已分组的 {{ aiGroup.skipped }} 步保持不动</template></span>
             </div>
             <div class="ag-list">
               <div v-for="(g, i) in aiGroup.groups" :key="i" :class="['ag-row', { 'is-off': !g.on }]">
@@ -3882,7 +3884,7 @@
                       title="和另一段重名：生成时会是两个同名函数，建议改一个">重名</span>
               </div>
             </div>
-            <div class="ag-note">分组只折叠列表，不动任何一步；段名会作为生成脚本里的
+            <div class="ag-note">已分组的段不会被改动；分组只折叠列表，不动任何一步；段名会作为生成脚本里的
               关键字 / 函数名，重名会被标出来。</div>
           </template>
           <div v-else class="ag-empty">{{ aiGroup.error || 'AI 没有给出可用的分组' }}</div>
@@ -5284,24 +5286,37 @@ function replayFresh() {
   return startReplay({ fresh: true })
 }
 
-// 回放提示的「一键插入固定等待」：插到这一步之前，秒数按回放实测值取整，插完可继续改。
+// 录制风险/回放提示的「一键插入固定等待」：默认插在这步之前，操作后风险插在这步之后。
 const insertingWaitNo = ref(0)
+function stepWaitHint(step) {
+  return step?.replay_hint || step?.risk_hint || null
+}
 function hintSeconds(step) {
-  const raw = Number(step?.replay_hint?.seconds)
+  const raw = Number(stepWaitHint(step)?.seconds)
   return raw > 0 ? Math.round(raw * 10) / 10 : 1
 }
+function hintPlacement(step) {
+  return stepWaitHint(step)?.placement === 'after' ? 'after' : 'before'
+}
+function hintButtonText(step) {
+  const seconds = hintSeconds(step)
+  return hintPlacement(step) === 'after' ? `后面插入 ${seconds}s` : `前面插入 ${seconds}s`
+}
 
-async function insertWaitBefore(step) {
+async function insertWaitAround(step) {
   const no = Number(step?.no)
   if (!no || insertingWaitNo.value) return
   const seconds = hintSeconds(step)
+  const position = hintPlacement(step)
   insertingWaitNo.value = no
   try {
-    const { data } = await api.insertRecordingWait(no, seconds)
+    const { data } = await api.insertRecordingWait(no, seconds, position)
     applySession(data)
-    const landed = (data.steps || []).find((item) => item.type === 'sleep' && item.no === no)
+    const list = data.steps || []
+    const landed = list.find((item) => item.type === 'sleep'
+      && item.no >= no - 1 && item.no <= no + 2)
     if (landed) revealStep(landed.no)
-    ElMessage.success(`已在第 ${no} 步前插入固定等待 ${seconds}s`)
+    ElMessage.success(`已在这步${position === 'after' ? '之后' : '之前'}插入固定等待 ${seconds}s`)
   } catch (error) {
     ElMessage.error(errorText(error))
   } finally {
@@ -7475,7 +7490,7 @@ const groupDialog = reactive({ visible: false, busy: false, name: '', desc: '', 
 // AI 自动分组：选中的一段（或整条流程）交给模型切分 + 命名，出的是方案，
 // 用户勾选、改名之后才落到流程里。token 用来作废「关掉弹窗后才回来的结果」。
 const aiGroup = reactive({ visible: false, loading: false, busy: false, groups: [],
-  total: 0, error: '', token: 0 })
+  total: 0, skipped: 0, error: '', token: 0 })
 
 // ---- 分组（只折叠，不封装）----
 // collapsed：哪些段现在是收起的。只在内存里，不进 localStorage——
@@ -7698,9 +7713,19 @@ async function startAiGroup() {
     ElMessage.warning('选中的步骤中间断开了，AI 分组只处理连续的一段')
     return
   }
-  const total = picked ? picked.length : steps.value.length
-  if (total < 2) {
+  const scope = picked
+    ? picked.map((no) => steps.value.find((s) => s.no === no)).filter(Boolean)
+    : steps.value
+  if (scope.length < 2) {
     ElMessage.warning('至少要两步才能分组')
+    return
+  }
+  // 已经分过组的步骤不动：只把未分组的步骤交给 AI。
+  const todo = scope.filter((s) => !s.group)
+  if (todo.length < 2) {
+    ElMessage.warning(todo.length === 0
+      ? '选中的步骤都已经分过组了，AI 只会处理未分组的步骤'
+      : '未分组的步骤不足两步，AI 分组至少需要连续 2 步')
     return
   }
   const token = ++aiGroup.token
@@ -7709,11 +7734,14 @@ async function startAiGroup() {
   aiGroup.busy = false
   aiGroup.groups = []
   aiGroup.error = ''
-  aiGroup.total = total
+  aiGroup.total = todo.length
+  aiGroup.skipped = scope.length - todo.length
   try {
     const { data } = await api.planRecordingGroups(picked)
     if (token !== aiGroup.token) return
     aiGroup.groups = (data.groups || []).map((g) => ({ ...g, on: true }))
+    if (typeof data.steps === 'number') aiGroup.total = data.steps
+    if (typeof data.skipped === 'number') aiGroup.skipped = data.skipped
   } catch (error) {
     if (token !== aiGroup.token) return
     aiGroup.error = errorText(error) || 'AI 分组失败了'
@@ -7749,6 +7777,7 @@ function onAiGroupClosed() {
   aiGroup.token += 1
   aiGroup.groups = []
   aiGroup.loading = false
+  aiGroup.skipped = 0
   aiGroup.error = ''
 }
 const argsDialog = reactive({ visible: false, busy: false, kind: 'call', no: 0, name: '', rows: [] })
@@ -7847,8 +7876,8 @@ function pickAllSteps() {
 // 工具提示要跟着作用范围变：常驻之后用户分不清它到底会分哪一段。
 const aiGroupScopeHint = computed(() => {
   const picked = selectMode.value && pickedNos.value.length ? pickedSorted.value.length : 0
-  if (picked) return `让 AI 把选中的 ${picked} 步按业务逻辑切成几段并命名；先出方案再应用`
-  return '让 AI 把整条流程按业务逻辑切成几段并命名；先出方案再应用'
+  if (picked) return `让 AI 把选中的 ${picked} 步里未分组的步骤按业务逻辑切成几段并命名；已分组的段保持不动`
+  return '让 AI 把整条流程里未分组的步骤按业务逻辑切成几段并命名；已分组的段保持不动'
 })
 
 const pickContiguous = computed(() => {
@@ -13064,8 +13093,17 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
   padding:1px 5px; border-radius:4px; }
 .srh-msg { flex:1; min-width:0; font-size:12px; color:var(--warn); word-break:break-word; }
 .srh-at { flex:none; font-size:10.5px; color:var(--muted); }
-.srh-foot { display:flex; align-items:center; gap:2px; margin-top:2px; }
+.srh-foot { display:flex; align-items:center; justify-content:flex-end; gap:6px; margin-top:6px; }
 .srh-foot :deep(.el-button.is-text) { height:auto; padding:0 4px; color:var(--warn); font-size:11.5px; }
+.srh-insert.el-button {
+  height:24px; padding:0 9px; border-radius:6px;
+  border:1px solid var(--warn-line); background:color-mix(in srgb, var(--warn) 14%, transparent);
+  color:var(--warn); font-size:11.5px; font-weight:600;
+}
+.srh-insert.el-button:hover {
+  border-color:var(--warn); background:color-mix(in srgb, var(--warn) 24%, transparent); color:var(--warn);
+}
+.srh-insert.el-button :deep(.el-icon) { margin-right:3px; }
 /* 回放正跑到的这一行：左边框染色 + 淡底。左边那 3px 是所有行都占住的透明边，
    改颜色不会让序号列跳动，比整行加粗更省地方。 */
 .step.is-replay-current {
@@ -14473,6 +14511,10 @@ button.call-arg { border:0; font-family:inherit; text-align:left; color:inherit;
   border:1px solid var(--warn-line);
 }
 .step.is-draft-out { outline:1px dashed var(--warn-line); outline-offset:-1px; }
+.ui-ctx-tag {
+  flex:none; font-size:10.5px; line-height:1.6; padding:0 5px; border-radius:4px;
+  color:var(--muted); background:var(--bg-sunken); border:1px solid var(--line-soft);
+}
 .step.is-tied-step .step-no { cursor:not-allowed; }
 .action-editor {
   margin-top:8px; padding:8px 9px 9px;
