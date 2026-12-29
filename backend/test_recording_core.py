@@ -22,16 +22,26 @@ class LocatorRankingTest(unittest.TestCase):
         self.assertEqual(kinds, ['role', 'text', 'css', 'rf_xpath', 'rf_css'])
         self.assertNotIn('el-id-749-6', ' '.join(s['desc'] for s in build_specs(snap)))
 
-    def test_first_unique_candidate_wins_and_ambiguous_is_reported(self):
+    def test_unique_css_does_not_beat_semantic_multi(self):
+        """有可用语义候选时，唯一 css 不自动当主定位；css 仍留在候选列表里。"""
         counted = [
             {'kind': 'role', 'desc': "getByRole('button', name='保存')", 'count': 2},
             {'kind': 'text', 'desc': "getByText('保存')", 'count': 2},
             {'kind': 'css', 'desc': "locator('html > body > button:nth-of-type(3)')", 'count': 1},
         ]
         primary, ordered = rank(counted)
-        self.assertEqual(primary['kind'], 'css')
+        self.assertIsNone(primary)
         self.assertEqual([c['kind'] for c in ordered], ['role', 'text', 'css'])
+
+    def test_unique_css_is_primary_when_semantic_unusable(self):
+        counted = [
+            {'kind': 'role', 'desc': "getByRole('button', name='保存')", 'count': 0},
+            {'kind': 'css', 'desc': "locator('html > body > button:nth-of-type(3)')", 'count': 1},
+        ]
+        primary, ordered = rank(counted)
+        self.assertEqual(primary['kind'], 'css')
         self.assertEqual(status_of(primary), 'fragile')
+        self.assertEqual([c['kind'] for c in ordered], ['role', 'css'])
 
     def test_semantic_unique_is_not_fragile(self):
         counted = [{'kind': 'role', 'desc': "getByRole('button', name='提交')", 'count': 1}]

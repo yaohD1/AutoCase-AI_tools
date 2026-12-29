@@ -25,17 +25,18 @@ PW_SEMANTIC_KINDS = ('role', 'label', 'placeholder', 'role_bare', 'text', 'testi
 # 否则 div 按钮、菜单项、图标按钮只能掉到 rf_css（详见 test_recording_locator_parity）。
 # rf_row_scoped 排在 rf_xpath 之后：它本身是用文本 xpath 组出来的，
 # 只有在「文本在页面上不唯一」时才比裸文本强，所以绝不能压过一条本来就唯一的语义定位。
-# rf_id_loose 排在语义文本（rf_xpath / rf_text_leaf）之后：这类 id 含数字，可能是业务键
-# （order-20261028-001），也可能是框架每次渲染都重算的序号（input-v-673）。字符串上分不出
-# 这两种，而 placeholder / 文本 xpath 是用户看得见、改版时也跟着改的东西——不像自增序号那样
-# 静默失效。真实故障：Element Plus 的 input-v-673 压在唯一的 placeholder 之前被选中，
-# 弹窗一重开 id 就变，回放 fill 等 10 秒超时。真要按 id 定位，用户在「定位详情」里手选即可。
-# rf_class_part 排在 rf_row_scoped 之后、rf_css 之前：class 名字是「标记语言里的命名」，
-# 比文本 xpath 弱（文本是用户看到的东西），但比 css 结构路径强得多——它不依赖元素在第几个位置。
-# rf_num_wild 排在 rf_class_part 之后、rf_css 之前：它是「文本定位把数字换成通配」的版本，
+# rf_class_part 排在 rf_row_scoped 之后、rf_num_wild / rf_id_loose 之前：class 名字是
+# 「标记语言里的命名」，比文本 xpath 弱（文本是用户看到的东西），但比 css 结构路径强得多
+# ——它不依赖元素在第几个位置。
+# rf_num_wild 排在 rf_class_part 之后：它是「文本定位把数字换成通配」的版本，
 # 比原样的文本稳（数字不变它也能命中），但仍不如 class 名字直接，所以让 class 先出。
+# rf_id_loose 排在语义文本 / row_scoped / class_part / num_wild 之后，只比结构 css 优先：
+# 这类 id 含数字，可能是业务键（order-20261028-001），也可能是自增序号（btn-1234）。
+# 字符串上分不出这两种，刷新就可能失效，不能压过行锚定、语义 class 和通配文本。
+# 框架明确的动态 id（Element Plus、Vuetify 的 input-v-153 等）已在 _DYNAMIC_ID 直接丢弃。
+# 真要按 id 定位，用户在「定位详情」里手选即可。
 RF_KINDS = ('rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_xpath',
-            'rf_text_leaf', 'rf_id_loose', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild',
+            'rf_text_leaf', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild', 'rf_id_loose',
             'rf_css')
 RF_SEMANTIC_KINDS = ('rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_xpath',
                      'rf_id_loose', 'rf_class_part')
@@ -92,14 +93,15 @@ _DYNAMIC_ID = re.compile(
     r'|gwt-uid'                # GWT
     r'|j_id'                   # JSF
     r'|ember[0-9]'             # Ember
+    r'|(?:.*-)?v-\d+$'         # Vuetify useId（input-v-153、switch-v-164），每次挂载自增
     r')',
     re.I,
 )
 
 # 含长数字串、但前缀是语义的：可能是业务键（order-20261028-001、user-100），
-# 也可能是自增序号（btn-1234、input-v-673）。录的时候分不清，就不丢——降级成
-# rf_id_loose，排在语义属性和语义文本之后。最坏是回放时找不到元素（明确失败、好查），
-# 而丢掉它只会退到 css 结构路径，那才会静默点错。
+# 也可能是自增序号（btn-1234）。录的时候分不清，就不丢——降级成
+# rf_id_loose，排在语义属性、语义文本、行锚定、class 和通配文本之后，只优于 css 结构路径。
+# 最坏是回放时找不到元素（明确失败、好查），而丢掉它只会退到 css 结构路径，那才会静默点错。
 _ID_WITH_NUMBER = re.compile(r'\d{3,}')
 
 # 「控件类型 + 序号」形态（input-0、tab-2、item-3）：没人会拿它当业务 id，几乎都是渲染时自增的。
@@ -958,23 +960,55 @@ def rank(counted):
         return idx
 
     ordered = sorted(counted, key=_key)
-    primary = next((c for c in ordered if c['count'] == 1 and hits_target(c)), None)
+    # 自动主定位也要遵守 css 兜底规则：有可用语义候选时，唯一 css 不能自动胜出。
+    # 但 ordered 保留完整候选（含 css），界面照常展示、用户可手选。
+    semantic_usable = _has_usable_semantic(counted)
+    allowed = [c for c in ordered
+               if not semantic_usable or c.get('kind') not in FRAGILE_KINDS]
+    primary = next((c for c in allowed if c['count'] == 1 and hits_target(c)), None)
     if primary is None:
         # 有唯一候选但全被判成假阳性。不直接判 ambiguous：那种情况会让本来能录的
         # 步骤变成「未核实」，用户无从判断。保留原选择，但标 suspect 让界面提示。
-        fallback = next((c for c in ordered if c['count'] == 1), None)
+        fallback = next((c for c in allowed if c['count'] == 1), None)
         if fallback is not None:
             fallback['suspect'] = True
             return fallback, ordered
     return primary, ordered
 
 
+def _usable(candidate):
+    """这条候选此刻能不能用来定位：有命中且确实落在目标元素上。"""
+    return (candidate.get('count') or 0) > 0 and hits_target(candidate)
+
+
+def _has_usable_semantic(counted):
+    return any(c.get('kind') not in FRAGILE_KINDS and _usable(c)
+               for c in (counted or []))
+
+
+def auto_pool(framework, counted):
+    """自动选择能用的候选池（已按框架偏好排序）。
+
+    css / rf_css 不参与自动竞争：只要还有任意非结构候选可用（count > 0 且命中目标，
+    哪怕不唯一、需要配录制序号），自动挑选就只在非结构候选里进行。
+    css 仍保留在完整候选列表里供界面展示和用户手选；只有所有非结构候选都不可用时，
+    才退回包含 css 的完整池做最后兜底。
+    """
+    pool = pool_for(framework, counted)
+    semantic = [c for c in pool if c.get('kind') not in FRAGILE_KINDS]
+    if any(_usable(c) for c in semantic):
+        return semantic
+    return pool
+
+
 def pick_for(framework, counted):
     """按目标框架选定位。返回唯一的候选，没有则 None。
 
     playwright-ts 只看 Playwright 组；robot-selenium 只看 RF 组，并按 RF_PREFERENCE 排序。
+    自动选择跳过 css，除非所有非结构候选都不可用（见 auto_pool）。
     """
-    return next((c for c in pool_for(framework, counted) if c['count'] == 1 and hits_target(c)), None)
+    return next((c for c in auto_pool(framework, counted)
+                 if c.get('count') == 1 and hits_target(c)), None)
 
 
 def pool_for(framework, counted):
@@ -992,8 +1026,9 @@ def best_effort(framework, counted):
     不唯一不代表不能定位——录制时算出的 index 能指出用户点的是第几个匹配，
     所以降级的原则是「挑最窄的那条，再按 index 索引」，而不是整体拒绝生成。
     count 相同再比语义优先级：数量一样时用更语义化的那条。
+    css 同样不参与自动降级，除非所有非结构候选都不可用（见 auto_pool）。
     """
-    pool = [c for c in pool_for(framework, counted)
+    pool = [c for c in auto_pool(framework, counted)
             if c.get('count', -1) > 0 and not false_positive(c)]
     if not pool:
         return None

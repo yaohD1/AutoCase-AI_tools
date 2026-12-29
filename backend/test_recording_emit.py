@@ -1014,6 +1014,91 @@ class InputWaitTest(unittest.TestCase):
         self.assertEqual(path.read_text(encoding='utf-8').count('Wait Until Element Is Enabled'), 1)
 
 
+class InputClearTest(unittest.TestCase):
+    """受控输入框（Vue/Vuetify）上 Input Text 自带的 clear() 可能清不掉旧值，
+    会变成在原文本后面追加。输入前用 Press Key 发真实键盘事件全选删除最稳。
+
+    工作区是 SeleniumLibrary 3.0.0，没有 Press Keys；Press Key 的键参数按
+    Selenium 特殊键码写（\\ue009 是 CTRL、\\ue003 是 BACKSPACE），Robot 运行时会反转义。
+    """
+
+    def test_inserts_clear_before_input_text_and_password(self):
+        text = ('    Input Text    ${名称}    test\n'
+                '    Input Password    ${密码}    abc\n')
+        fixed, count = emit._ensure_input_clears(text)
+        self.assertEqual(count, 2)
+        self.assertEqual(fixed, (
+            '    Press Key    ${名称}    \\ue009a\n'
+            '    Press Key    ${名称}    \\ue003\n'
+            '    Input Text    ${名称}    test\n'
+            '    Press Key    ${密码}    \\ue009a\n'
+            '    Press Key    ${密码}    \\ue003\n'
+            '    Input Password    ${密码}    abc\n'))
+
+    def test_idempotent_and_keeps_indent_and_comments(self):
+        text = '    # 用户名\n    Input Text    ${名称}    test\n'
+        fixed, count = emit._ensure_input_clears(text)
+        self.assertEqual(count, 1)
+        self.assertIn('    # 用户名\n    Press Key    ${名称}    \\ue009a\n', fixed)
+        again, count2 = emit._ensure_input_clears(fixed)
+        self.assertEqual(count2, 0)
+        self.assertEqual(again, fixed)
+
+    def test_existing_clear_pair_is_kept(self):
+        text = ('    Press Key    ${名称}    \\ue009a\n'
+                '    # 等下拉数据加载完再输入\n'
+                '    Press Key    ${名称}    \\ue003\n'
+                '    Input Text    ${名称}    test\n')
+        fixed, count = emit._ensure_input_clears(text)
+        self.assertEqual((fixed, count), (text, 0))
+
+    def test_skips_none_and_empty_locators(self):
+        text = '    Input Text    none    hi\n    Input Text    ${empty}    hi\n'
+        fixed, count = emit._ensure_input_clears(text)
+        self.assertEqual((fixed, count), (text, 0))
+
+    def test_wait_is_inserted_before_clear_lines(self):
+        """清空本身也要等输入框可编辑，所以等待必须在清空行前面。"""
+        text = '    Input Text    ${名称}    test\n'
+        cleared, _ = emit._ensure_input_clears(text)
+        fixed, count = emit._ensure_input_waits(cleared)
+        self.assertEqual(count, 1)
+        self.assertEqual(fixed, (
+            '    Wait Until Element Is Enabled    ${名称}    10s\n'
+            '    Press Key    ${名称}    \\ue009a\n'
+            '    Press Key    ${名称}    \\ue003\n'
+            '    Input Text    ${名称}    test\n'))
+        # 再跑两个后处理都不应该叠加
+        self.assertEqual(emit._ensure_input_waits(fixed), (fixed, 0))
+        self.assertEqual(emit._ensure_input_clears(fixed), (fixed, 0))
+
+    def test_applied_by_normalize(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(root), True)
+        target = 'tests/input_clear.robot'
+        path = root / target
+        path.parent.mkdir(parents=True)
+        path.write_text('*** Test Cases ***\n用例\n    Go To    https://x/#/\n'
+                        '    Input Text    ${名称}    test\n', encoding='utf-8')
+        steps = [{'no': 1, 'type': 'goto', 'url': 'https://x/#/'}]
+        notes = emit._normalize_rf_script(str(root), target, steps)
+        text = path.read_text(encoding='utf-8')
+        self.assertTrue(any('补上输入前清空' in note for note in notes), notes)
+        self.assertTrue(any('补上输入前等待' in note for note in notes), notes)
+        self.assertIn('Wait Until Element Is Enabled    ${名称}    10s', text)
+        self.assertIn('Press Key    ${名称}    \\ue009a', text)
+        self.assertIn('Press Key    ${名称}    \\ue003', text)
+        self.assertLess(text.index('Wait Until Element Is Enabled'),
+                        text.index('Press Key    ${名称}    \\ue009a'))
+        self.assertLess(text.index('Press Key    ${名称}    \\ue003'),
+                        text.index('Input Text    ${名称}    test'))
+        # 再归一化一次不应该叠加
+        emit._normalize_rf_script(str(root), target, steps)
+        again = path.read_text(encoding='utf-8')
+        self.assertEqual(again.count('Press Key'), 2)
+        self.assertEqual(again.count('Wait Until Element Is Enabled'), 1)
+
+
 class EvaluateIndexRewriteTest(unittest.TestCase):
     """模型爱写 ${list}[${i} - 1]，Robot 会把它当变量下标解析后直接报错。
 

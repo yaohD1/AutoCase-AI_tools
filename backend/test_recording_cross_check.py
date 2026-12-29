@@ -125,5 +125,78 @@ class PoolSelectionTest(unittest.TestCase):
         self.assertEqual(best['index'], 1)
 
 
+class CssFallbackTest(unittest.TestCase):
+    """css 不参与自动选取：有可用语义候选时只在语义里挑，全部不可用才兜底。
+
+    css 仍留在完整候选里供界面展示和用户手选，这里只约束自动选择。
+    """
+
+    def test_pick_for_ignores_unique_css_when_semantic_multi_usable(self):
+        counted = [
+            cand('css', 1, index=0, relation='self'),
+            cand('class_part', 3, index=1, relation='self'),
+        ]
+        self.assertIsNone(pick_for(PW, counted))
+        best = best_effort(PW, counted)
+        self.assertIsNotNone(best)
+        self.assertEqual(best['kind'], 'class_part')
+        self.assertEqual(best['index'], 1)
+
+    def test_rf_unique_css_does_not_beat_semantic_multi(self):
+        counted = [
+            cand('rf_css', 1, index=0, relation='self'),
+            cand('rf_class_part', 3, index=1, relation='self'),
+        ]
+        self.assertIsNone(pick_for('robot-selenium', counted))
+        best = best_effort('robot-selenium', counted)
+        self.assertEqual(best['kind'], 'rf_class_part')
+
+    def test_unique_css_still_fallback_when_no_semantic_usable(self):
+        counted = [
+            cand('css', 1, index=0, relation='self'),
+            cand('role', 0, relation='self'),
+        ]
+        chosen = pick_for(PW, counted)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen['kind'], 'css')
+
+    def test_css_not_used_when_semantic_is_false_positive(self):
+        counted = [
+            cand('css', 1, index=0, relation='self'),
+            cand('role', 2, index=-1, relation='other'),
+        ]
+        self.assertEqual(pick_for(PW, counted)['kind'], 'css')
+        self.assertEqual(best_effort(PW, counted)['kind'], 'css')
+
+    def test_rank_keeps_css_out_of_primary_but_keeps_it_in_candidates(self):
+        counted = [
+            cand('css', 1, index=0, relation='self'),
+            cand('class_part', 3, index=1, relation='self'),
+        ]
+        primary, ordered = rank(counted)
+        self.assertIsNone(primary)
+        self.assertIn('css', [c['kind'] for c in ordered])
+
+    def test_rank_allows_unique_css_when_all_semantic_unusable(self):
+        counted = [
+            cand('css', 1, index=0, relation='self'),
+            cand('class_part', 0, relation='self'),
+        ]
+        primary, _ = rank(counted)
+        self.assertIsNotNone(primary)
+        self.assertEqual(primary['kind'], 'css')
+        self.assertEqual(status_of(primary), 'fragile')
+
+    def test_replay_ignores_unique_css_primary_when_semantic_multi_usable(self):
+        from app.services.recording import replay
+        counted = [
+            cand('css', 1, index=0, relation='self'),
+            cand('class_part', 3, index=1, relation='self'),
+        ]
+        target = {'candidates': counted, 'primary': counted[0]}
+        picked = replay.choose_locator(target, 'playwright-ts')
+        self.assertEqual(picked['kind'], 'class_part')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -4300,15 +4300,14 @@ const PW_ORDER = ['testid', 'role', 'row_scoped', 'label', 'placeholder', 'role_
   'class_part', 'css']
 // rf_row_scoped 排在 rf_xpath 之后：它本身是用文本 xpath 组出来的，
 // 只有「文本在页面上不唯一」时才比裸文本强，不能压过一条本来就唯一的语义定位。
-// rf_id_loose 是「带数字、分不清是业务键还是自增序号」的 id，让位给 testid / 干净 id /
-// name / aria / label，也让位给 placeholder / 文本 xpath —— 后者是用户看得见、改版会跟着改的，
-// 而 input-v-673 这类序号每次渲染都变，排在前面就会静默失效（弹窗一重开 id 就不存在了）。
-// 要按 id 走，用户在「定位详情」里手选即可。
 // rf_class_part 是 class 里剥掉构建哈希的名字（_itemMenu_）：比文本弱，但比 css 结构路径强。
 // rf_num_wild 是「文本里的数字换成通配」的版本（916终端总数 → 只认终端总数），
 // 比原样文本耐得住数据更新，但不如 class 名字直接，所以让 class 先出。
+// rf_id_loose 是「带数字、分不清是业务键还是自增序号」的 id，排在语义文本 / 行锚定 /
+// class / 通配文本之后，只比结构 css 优先；框架明确的动态 id（input-v-153 等）直接丢弃。
+// 要按 id 走，用户在「定位详情」里手选即可。
 const RF_ORDER = ['rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_xpath',
-  'rf_text_leaf', 'rf_id_loose', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild', 'rf_css']
+  'rf_text_leaf', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild', 'rf_id_loose', 'rf_css']
 const FRAGILE_KINDS = ['css', 'rf_css']
 // 文本里写着会变的数字（916终端总数），排序时沉到结构化候选之后。
 // 和后端 locators.prefer_key 是同一套规则，两边差一条就会「弹窗说用 A、脚本写 B」。
@@ -5896,9 +5895,13 @@ function degradePlan(step) {
     const hit = (target.candidates || []).find(c => c.desc === picked.desc)
     if (hit && hit.count > 1) return { locator: picked.desc, count: hit.count, index: picked.index }
   }
-  const pool = (target.candidates || []).filter(c => c.count > 0)
-  if (!pool.length) return null
   const order = config.framework === 'robot-selenium' ? RF_ORDER : PW_ORDER
+  const base = (target.candidates || []).filter(
+    c => order.includes(c.kind) && c.count > 0 && hitsTarget(c))
+  if (!base.length) return null
+  // 与后端 auto_pool 一致：有可用语义候选时，css 不参与自动降级。
+  const semantic = base.filter(c => !FRAGILE_KINDS.includes(c.kind))
+  const pool = semantic.length ? semantic : base
   const best = pool.slice().sort((a, b) => a.count - b.count || order.indexOf(a.kind) - order.indexOf(b.kind))[0]
   return { locator: best.desc, count: best.count, index: best.index }
 }
@@ -11164,9 +11167,20 @@ function preferenceOf(candidate, framework) {
   return Math.max(base, floor + 0.5)
 }
 
+// 与后端 locators.auto_pool 一致：css / rf_css 不参与自动选取，只要还有任意非结构
+// 候选可用（count > 0 且命中目标，哪怕不唯一要配序号），自动挑选就只在非结构候选里进行。
+// css 仍展示、可手选，只有所有非结构候选都不可用时才兜底。
+function autoPool(framework, candidates = []) {
+  const order = framework === 'robot-selenium' ? RF_ORDER : PW_ORDER
+  const pool = (candidates || []).filter(c => order.includes(c.kind))
+  const semantic = pool.filter(c => !FRAGILE_KINDS.includes(c.kind))
+  if (semantic.some(c => (c.count || 0) > 0 && hitsTarget(c))) return semantic
+  return pool
+}
+
 // 与后端 locators.pick_for 一致：按当前框架挑出第一个唯一、且确实命中目标的候选。
 function pickFor(framework, candidates = []) {
-  const pool = (candidates || []).slice()
+  const pool = autoPool(framework, candidates).slice()
     .sort((a, b) => preferenceOf(a, framework) - preferenceOf(b, framework))
   return pool.find(c => c.count === 1 && hitsTarget(c)) || null
 }
@@ -11192,8 +11206,9 @@ function effectiveStatus(step) {
   if (!chosen) {
     // 有唯一候选、但每条都指向了别的元素：后端会退回其中一条并标 suspect。
     // 这里跟着标，否则界面说「不唯一」而生成侧其实取不到任何定位，两边对不上。
-    const order = config.framework === 'robot-selenium' ? RF_ORDER : PW_ORDER
-    const unique = (step.target.candidates || []).some(c => order.includes(c.kind) && c.count === 1)
+    // 只看自动选择池：css 在有可用语义候选时不算，避免把「语义多匹配 + 唯一 css」误标成存疑。
+    const pool = autoPool(config.framework, step.target.candidates || [])
+    const unique = pool.some(c => c.count === 1)
     return unique ? 'suspect' : 'ambiguous'
   }
   if (FRAGILE_KINDS.includes(chosen.kind)) return 'fragile'

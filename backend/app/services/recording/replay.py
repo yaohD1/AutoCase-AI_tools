@@ -134,7 +134,10 @@ def choose_locator(target, framework=PW_FRAMEWORK):
     if framework == RF_FRAMEWORK:
         chosen = pick_for(framework, candidates) or best_effort(framework, candidates)
     else:
-        chosen = target.get('primary') or best_effort(framework, candidates)
+        # 和生成 / 界面共用同一套自动选择：有可用语义候选时不让唯一 css 胜出；
+        # 老数据没有候选或全不可用时再退回录制时的 primary。
+        chosen = (pick_for(framework, candidates) or best_effort(framework, candidates)
+                  or target.get('primary'))
     # 老数据可能没有 candidates（或 RF 组为空），退回主定位，至少有东西可试。
     return chosen or target.get('primary')
 

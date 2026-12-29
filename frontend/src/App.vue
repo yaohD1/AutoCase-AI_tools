@@ -202,9 +202,13 @@ const pageKey = computed(() => (route.name === 'RunDebug' ? route.path : route.f
 
 // 录制/生成记录是「一屏看完」的工作页：收掉 body 的 8px 默认边距和多余的页面留白，避免 16px 溢出滚出滚动条。
 const workspaceMode = computed(() => !panelMode.value && route.path.startsWith('/recording'))
+// 独立录制面板窗口（?panel=1）默认按 90% 缩放：窗口尺寸不变，一屏多放些内容。
+// 嵌入模式（?embed=1）和主窗口不缩放；调试栏也不是录制面板。
+const recordingPanelWindow = computed(() => route.query.panel === '1')
 
 watchEffect(() => {
   document.body.classList.toggle('immersive', panelMode.value || workspaceMode.value)
+  document.body.classList.toggle('recording-panel-zoom', recordingPanelWindow.value)
 })
 </script>
 
@@ -316,6 +320,22 @@ watchEffect(() => {
   min-height: 100vh;
   height: 100vh;
   overflow: hidden;
+}
+
+/* 录制面板窗口默认 90% 缩放（等同浏览器缩放到 90% 的观感）：
+   窗口物理大小不动，内容按 90% 排，一屏多看几行。
+   zoom 放在 body 上，append-to-body 的弹窗 / 浮层也会一起缩放；
+   body 和面板容器按 1/0.9 放大布局尺寸，视觉上仍铺满整扇窗口，不留下空白边。 */
+body.recording-panel-zoom {
+  zoom: 0.9;
+  width: calc(100vw / 0.9);
+  height: calc(100vh / 0.9);
+  overflow: hidden;
+}
+body.recording-panel-zoom #app.is-panel-mode .el-main,
+body.recording-panel-zoom .recording-page.is-panel {
+  height: calc(100vh / 0.9);
+  min-height: calc(100vh / 0.9);
 }
 
 /* body 默认有 8px margin：不抹掉的话 #app 的 100vh 会多出 16px，

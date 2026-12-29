@@ -102,8 +102,13 @@ FRAMEWORK_RULES = {
         '- 输入框（Input Text / Input Password）还要多等一行 Wait Until Element Is Enabled：'
         '「看得见」不等于「能输入」——弹窗刚打开时输入框已经渲染出来，但表单还在等选项/详情接口，'
         '这时字段是 disabled，Input Text 会直接抛 '
-        'InvalidElementStateException: Element is not currently interactable，且不会重试。写法：\n'
+        'InvalidElementStateException: Element is not currently interactable，且不会重试。'
+        '另外受控输入框（Vue/Vuetify 等）上 Input Text 自带的 clear() 可能清不掉旧值，'
+        '会在原文本后面继续追加，所以输入前要先用键盘全选删除。工作区是 SeleniumLibrary 3.0.0，'
+        '没有 Press Keys，用 Press Key 加 Selenium 特殊键码（\\ue009 是 CTRL、\\ue003 是 BACKSPACE）：\n'
         '  Wait Until Element Is Enabled    ${x}    10s\n'
+        '  Press Key    ${x}    \\ue009a\n'
+        '  Press Key    ${x}    \\ue003\n'
         '  Input Text    ${x}    <值>\n'
         '  平台侧还会再兜一层（漏写会补上），但请自己写：多写一行不会被执行两遍。\n'
         '- 点开下拉菜单（行内「更多」、操作列的三点）再点菜单项，是两次独立的点击：'
@@ -637,13 +642,24 @@ def _ensure_retry_calls(text, retry_map):
 # 所以这里只保留一条，剩下的人工加 Sleep 更省事。
 INPUT_WAIT_TIMEOUT = '10s'
 _INPUT_CALL_RE = re.compile(r'^(\s*)(Input Text|Input Password|Press Keys)\s+(\S+)(\s+.*)?$')
+_INPUT_TEXT_RE = re.compile(r'^(\s*)(Input Text|Input Password)\s+(\S+)(\s+.*)?$')
 _WAIT_ENABLED_RE = re.compile(r'^(\s*)Wait Until Element Is Enabled\s+(\S+)')
+# 工作区是 SeleniumLibrary 3.0.0，没有 Press Keys；Press Key 把参数原样交给
+# send_keys，所以用 Selenium 的特殊键码：\ue009 是 CTRL、\ue003 是 BACKSPACE。
+# 文件里写的是字面量 \ue009a / \ue003，由 Robot 在运行时反转义。
+_INPUT_CLEAR_RE = re.compile(r'^(\s*)Press Key\s+(\S+)\s+(\\ue009a|\\ue003)\s*$')
+_INPUT_CLEAR_KEYS = ('\\ue009a', '\\ue003')
 # 这些「定位」是 Selenium 的特殊值（往当前活动元素上打键），不是元素，别去等它。
 _INPUT_NO_WAIT = frozenset(('none', '${empty}'))
 
 
+def _is_input_clear_line(line, locator):
+    match = _INPUT_CLEAR_RE.match(line)
+    return bool(match and match.group(2) == locator)
+
+
 def _has_enabled_wait(out, locator):
-    """紧邻的这一条（中间允许空行/注释）是不是已经等过同一定位的「可编辑」。
+    """紧邻的这一条（中间允许空行/注释/本平台补的清空行）是不是已经等过同一定位的「可编辑」。
 
     只认紧邻：中间隔着一次点击的等待，对这一步没有保证，重写一遍更稳妥。
     """
@@ -651,9 +667,52 @@ def _has_enabled_wait(out, locator):
         body = out[index].strip()
         if not body or body.startswith('#'):
             continue
+        if _is_input_clear_line(out[index], locator):
+            continue
         match = _WAIT_ENABLED_RE.match(out[index])
         return bool(match and match.group(2) == locator)
     return False
+
+
+def _has_input_clear(out, locator):
+    """紧邻的上文（允许空行/注释）是不是已经有同一定位的全选 + 删除两行。"""
+    keys = set()
+    for index in range(len(out) - 1, -1, -1):
+        body = out[index].strip()
+        if not body or body.startswith('#'):
+            continue
+        match = _INPUT_CLEAR_RE.match(out[index])
+        if not (match and match.group(2) == locator):
+            return False
+        keys.add(match.group(3))
+        if all(key in keys for key in _INPUT_CLEAR_KEYS):
+            return True
+    return False
+
+
+def _ensure_input_clears(text):
+    """给漏写的输入补两行键盘清空（CTRL+A 全选、BACKSPACE 删除），返回 (text, 补了几处)。
+
+    为什么由平台补：Input Text 内部虽然会 clear()，但 Vue/Vuetify 这类受控输入框上
+    可能清不掉旧值，变成在原文本后面追加；先发真实键盘事件全选删除最稳。
+
+    幂等：紧邻的上文（中间允许空行/注释）已经是同一定位的全选 + 删除就不再插。
+    """
+    out, added = [], 0
+    for line in text.splitlines():
+        match = _INPUT_TEXT_RE.match(line)
+        if match:
+            locator = match.group(3)
+            if locator.lower() not in _INPUT_NO_WAIT and not _has_input_clear(out, locator):
+                indent = match.group(1)
+                out.append('%sPress Key    %s    \\ue009a' % (indent, locator))
+                out.append('%sPress Key    %s    \\ue003' % (indent, locator))
+                added += 1
+        out.append(line)
+    merged = '\n'.join(out)
+    if text.endswith('\n') and not merged.endswith('\n'):
+        merged += '\n'
+    return merged, added
 
 
 def _ensure_input_waits(text, timeout=INPUT_WAIT_TIMEOUT):
@@ -663,7 +722,8 @@ def _ensure_input_waits(text, timeout=INPUT_WAIT_TIMEOUT):
     基本不写（它觉得「框就在那儿」）。漏一行的代价是整条用例失败，补多一行的代价
     只是一次几乎不耗时的 enabled 查询，所以这里宁可按行兜住。
 
-    幂等：紧邻的上一条（中间允许空行/注释）已经是同一定位的等待就不再插。
+    幂等：紧邻的上一条（中间允许空行/注释/本平台补的清空行）已经是同一定位的等待就不再插。
+    如果紧邻的是清空行，等待要插在清空行前面——输入框 disabled 时清空也会失败。
     """
     out, added = [], 0
     for line in text.splitlines():
@@ -671,8 +731,21 @@ def _ensure_input_waits(text, timeout=INPUT_WAIT_TIMEOUT):
         if match:
             locator = match.group(3)
             if locator.lower() not in _INPUT_NO_WAIT and not _has_enabled_wait(out, locator):
-                out.append('%sWait Until Element Is Enabled    %s    %s' % (
-                    match.group(1), locator, timeout))
+                wait_line = '%sWait Until Element Is Enabled    %s    %s' % (
+                    match.group(1), locator, timeout)
+                insert_at = len(out)
+                index = len(out) - 1
+                while index >= 0:
+                    body = out[index].strip()
+                    if not body or body.startswith('#'):
+                        index -= 1
+                        continue
+                    if _is_input_clear_line(out[index], locator):
+                        insert_at = index
+                        index -= 1
+                        continue
+                    break
+                out.insert(insert_at, wait_line)
                 added += 1
         out.append(line)
     merged = '\n'.join(out)
@@ -2616,6 +2689,11 @@ def _normalize_rf_script(root, target_path, steps, actions=None,
     text, retry_fixed = _ensure_retry_calls(text, retry_map)
     if retry_fixed:
         notes.append('补上点击重试 %d 处' % retry_fixed)
+    # 输入前先键盘清空：受控输入框（Vue/Vuetify）上 Input Text 的 clear() 可能不生效，
+    # 变成在原文本后面追加。先补清空，再补等待，等待会插到清空行前面。
+    text, clear_fixed = _ensure_input_clears(text)
+    if clear_fixed:
+        notes.append('补上输入前清空 %d 处' % clear_fixed)
     # 输入前的「等可编辑」同样不指望写手：漏一行的后果是整条用例倒在这一步。
     text, input_fixed = _ensure_input_waits(text)
     if input_fixed:

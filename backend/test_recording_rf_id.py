@@ -53,6 +53,7 @@ class DynamicIdTest(unittest.TestCase):
             'gwt-uid-42',                       # GWT
             'j_id_5', 'j_idt12',                # JSF
             'ember1234',                        # Ember
+            'input-v-153', 'input-v-15', 'switch-v-164', 'checkbox-v-1', 'select-v-0',
         ):
             self.assertEqual(id_kinds(element_id), [], element_id)
 
@@ -94,8 +95,8 @@ class OrderingTest(unittest.TestCase):
         self.assertIn('rf_xpath', [c['kind'] for c in pool])
         self.assertEqual(pick_for(RF, pool)['kind'], 'rf_xpath')
 
-    def test_placeholder_beats_auto_increment_id(self):
-        pool = counted('input-v-673', placeholder='请输入下挂设备名称', role='textbox')
+    def test_placeholder_beats_loose_id(self):
+        pool = counted('btn-1234', placeholder='请输入下挂设备名称', role='textbox')
         kinds = [c['kind'] for c in pool]
         self.assertIn('rf_id_loose', kinds)
         chosen = pick_for(RF, pool)
@@ -103,9 +104,15 @@ class OrderingTest(unittest.TestCase):
         self.assertIn('placeholder', chosen['desc'])
 
     def test_loose_id_still_beats_structural_path(self):
-        # 没有语义属性、也没有语义文本时，id 仍是比 css 结构路径更好的选择。
-        pool = counted('input-v-673')
+        # 没有语义属性、也没有语义文本时，loose id 仍是比 css 结构路径更好的选择。
+        pool = counted('btn-1234')
         self.assertEqual(pick_for(RF, pool)['kind'], 'rf_id_loose')
+
+    def test_loose_id_yields_to_class_part(self):
+        """含数字的 id 排在语义 class 之后：刷新可能变的 id 不能压过 class 名字。"""
+        pool = counted('btn-1234', class_raw='v-field__input')
+        self.assertIn('rf_class_part', [c['kind'] for c in pool])
+        self.assertEqual(pick_for(RF, pool)['kind'], 'rf_class_part')
 
     def test_loose_id_yields_to_aria_and_label(self):
         self.assertEqual(pick_for(RF, counted('user-100', aria_label='用户名'))['kind'], 'rf_aria')
@@ -117,6 +124,9 @@ class OrderingTest(unittest.TestCase):
         self.assertLess(RF_KINDS.index('rf_label'), RF_KINDS.index('rf_id_loose'))
         self.assertLess(RF_KINDS.index('rf_xpath'), RF_KINDS.index('rf_id_loose'))
         self.assertLess(RF_KINDS.index('rf_text_leaf'), RF_KINDS.index('rf_id_loose'))
+        self.assertLess(RF_KINDS.index('rf_row_scoped'), RF_KINDS.index('rf_id_loose'))
+        self.assertLess(RF_KINDS.index('rf_class_part'), RF_KINDS.index('rf_id_loose'))
+        self.assertLess(RF_KINDS.index('rf_num_wild'), RF_KINDS.index('rf_id_loose'))
         self.assertLess(RF_KINDS.index('rf_id_loose'), RF_KINDS.index('rf_css'))
 
     def test_loose_id_can_anchor_a_row(self):
