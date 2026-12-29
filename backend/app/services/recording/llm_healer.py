@@ -132,7 +132,9 @@ _METHOD_MAP = {
     'getByText': ('get_by_text', 'text'),
     'getByTestId': ('get_by_test_id', 'testid'),
     'getByLabel': ('get_by_label', 'label'),
+    'getByAltText': ('get_by_alt_text', 'alt'),
     'getByPlaceholder': ('get_by_placeholder', 'placeholder'),
+    'getByTitle': ('get_by_title', 'title'),
     'locator': ('locator', 'css'),
 }
 

@@ -72,9 +72,16 @@ class DiagnoseTest(unittest.TestCase):
         self.page.set_content(html)
         return _target(self.page, snap or LOGIN_SNAP)
 
+    @staticmethod
+    def _role_primary(target):
+        """把主定位切到 role：PW 现在会优先选稳定 id，这些用例要模拟的是
+        「旧脚本里的 role 主定位失效」，而不是 id 主定位仍然有效。"""
+        target['primary'] = next(c for c in target['candidates'] if c['kind'] == 'role')
+        return target
+
     def test_locator_changed_falls_back_to_surviving_candidate(self):
         """角色名被污染、但同一个按钮里还留着原文：要给出能唯一命中的替换定位。"""
-        target = self._recorded()
+        target = self._role_primary(self._recorded())
         self.page.set_content(LOGIN_CHANGED)
         card = healer.diagnose(self.page, _step(target=target), 'playwright-ts',
                                "Locator.click: Timeout 30000ms exceeded.")
@@ -116,7 +123,7 @@ class DiagnoseTest(unittest.TestCase):
 
     def test_ambiguous_with_recorded_index_uses_that_index(self):
         """录制时真记过序号，就按序号修，并标成有风险。"""
-        target = self._recorded()
+        target = self._role_primary(self._recorded())
         target['primary'] = dict(target['primary'], index=1)
         self.page.set_content('<button>登 录</button><button>登 录</button><button>登 录</button>')
         card = healer.diagnose(self.page, _step(target=target), 'playwright-ts', 'strict mode violation')
@@ -175,7 +182,7 @@ class DiagnoseTest(unittest.TestCase):
 
     def test_rf_mode_still_writes_a_playwright_primary(self):
         """RF 回放里修完，写回的 primary 仍必须是 PW 候选——primary 只服务 PW 那条链路。"""
-        target = self._recorded()
+        target = self._role_primary(self._recorded())
         self.page.set_content(LOGIN_CHANGED)
         card = healer.diagnose(self.page, _step(target=target), 'robot-selenium', 'Timeout')
         self.assertTrue(card['can_apply'], card)
@@ -257,7 +264,7 @@ class DiagnoseTest(unittest.TestCase):
         self.assertFalse(card['can_apply'])
 
     def test_renamed_button_prefers_the_stable_id_over_class(self):
-        target = self._recorded()
+        target = self._role_primary(self._recorded())
         self.page.set_content(
             '<button id="login" class="primary-action"><span>立即登录</span></button>')
         card = healer.diagnose(self.page, _step(target=target), 'playwright-ts', 'Timeout')

@@ -30,6 +30,44 @@
     const p = el.closest('label');
     return p ? p.innerText.trim() : null;
   };
+  // aria-labelledby 指向的元素文本（可多个 id，按顺序用空格拼接）。
+  // 只留解析后的文本和 id 列表：文本给可访问名称/候选，id 给 RF 多 id 兜底。
+  const labelledBy = (el) => {
+    let raw = null;
+    try { raw = el.getAttribute('aria-labelledby'); } catch (e) { return null; }
+    if (!raw) return null;
+    const ids = raw.trim().split(/\s+/).filter(Boolean).slice(0, 8);
+    if (!ids.length) return null;
+    let root = document;
+    try {
+      const r = el.getRootNode ? el.getRootNode() : null;
+      if (r && r.getElementById) root = r;
+    } catch (e) { /* 拿不到根就按 document 找 */ }
+    const parts = [];
+    for (const id of ids) {
+      let node = null;
+      try { node = root.getElementById ? root.getElementById(id) : document.getElementById(id); } catch (e) { node = null; }
+      if (!node) {
+        try { node = document.getElementById(id); } catch (e) { node = null; }
+      }
+      if (!node) continue;
+      const text = ((node.innerText || node.textContent || '') + '').replace(/\s+/g, ' ').trim();
+      if (text) parts.push(text);
+    }
+    const text = parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+    return { ids: ids, text: text || null };
+  };
+  // 只采明确给自动化用的测试属性；data-testid 继续单独走 testid 档。
+  const TEST_ATTRS = ['data-test', 'data-test-id', 'data-qa', 'data-cy', 'data-automation-id'];
+  const testAttrsOf = (el) => {
+    const out = {};
+    for (const attr of TEST_ATTRS) {
+      let value = null;
+      try { value = el.getAttribute(attr); } catch (e) { value = null; }
+      if (value && value.trim()) out[attr] = value.trim().slice(0, 120);
+    }
+    return Object.keys(out).length ? out : null;
+  };
   const implicitRole = (el) => {
     const t = el.tagName.toLowerCase();
     if (t === 'button') return 'button';
@@ -259,7 +297,15 @@
       mark = null;
     }
     const noTextName = ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
-    const name = el.getAttribute('aria-label') || label || (noTextName ? null : text);
+    const labelledby = labelledBy(el);
+    const name = (labelledby && labelledby.text)
+      || el.getAttribute('aria-label') || label || (noTextName ? null : text);
+    let title = null;
+    let alt = null;
+    try { title = el.getAttribute('title'); } catch (e) { title = null; }
+    try { alt = el.getAttribute('alt'); } catch (e) { alt = null; }
+    if (title) title = title.trim().slice(0, 80) || null;
+    if (alt) alt = alt.trim().slice(0, 80) || null;
     // 原始 class 串：很多控件既没有 role 也没有文本，唯一的身份线索就是 class 里的组件名。
     // Python 侧从里面剥出「去掉构建哈希」的那半截（_sidebarListHeaderAdd_），
     // 变成 [class*="..."] 候选——见 locators.class_stem。只留够判定的长度，别把 IR 撑大。
@@ -279,8 +325,14 @@
       label: label,
       // aria-label 单独留一份：name 会被 label / 文本覆盖，投影 xpath 时需要原始值。
       aria_label: el.getAttribute('aria-label'),
+      // aria-labelledby 只留解析后的文本和引用的 id，不把原始属性直接当定位。
+      aria_labelledby: labelledby ? labelledby.text : null,
+      aria_labelledby_ids: labelledby ? labelledby.ids : null,
       placeholder: el.getAttribute('placeholder'),
       testid: el.getAttribute('data-testid'),
+      test_attrs: testAttrsOf(el),
+      title: title,
+      alt: alt,
       text: text,
       text_flat: flat,
       id: el.id || null,

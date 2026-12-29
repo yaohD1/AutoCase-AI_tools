@@ -4296,18 +4296,22 @@ const STATE_LABELS = {
 }
 const STORAGE_KEY = 'autocase.recording.config'
 // 与后端 locators.py 保持一致：Playwright 与 RF 两组的优先级，以及结构定位（需标黄）。
-const PW_ORDER = ['testid', 'role', 'row_scoped', 'label', 'placeholder', 'role_bare', 'text',
-  'class_part', 'css']
-// rf_row_scoped 排在 rf_xpath 之后：它本身是用文本 xpath 组出来的，
+// test_attr 是 data-test / data-qa / data-cy 等测试钩子；id/name 是稳定属性；
+// alt 是图片语义名称，title 是提示性属性（放在 placeholder 之后、裸 role 之前）。
+const PW_ORDER = ['testid', 'test_attr', 'id', 'name', 'role', 'row_scoped', 'label', 'alt',
+  'placeholder', 'title', 'role_bare', 'text', 'class_part', 'id_loose', 'css']
+// rf_row_scoped 排在 rf_xpath / rf_text_leaf 之后：它本身是用文本 xpath 组出来的，
 // 只有「文本在页面上不唯一」时才比裸文本强，不能压过一条本来就唯一的语义定位。
+// rf_title 排在文本候选之后、行锚定之前：title 是提示性属性，比可见文本弱，但比只靠行文本直接。
 // rf_class_part 是 class 里剥掉构建哈希的名字（_itemMenu_）：比文本弱，但比 css 结构路径强。
 // rf_num_wild 是「文本里的数字换成通配」的版本（916终端总数 → 只认终端总数），
 // 比原样文本耐得住数据更新，但不如 class 名字直接，所以让 class 先出。
 // rf_id_loose 是「带数字、分不清是业务键还是自增序号」的 id，排在语义文本 / 行锚定 /
 // class / 通配文本之后，只比结构 css 优先；框架明确的动态 id（input-v-153 等）直接丢弃。
 // 要按 id 走，用户在「定位详情」里手选即可。
-const RF_ORDER = ['rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_xpath',
-  'rf_text_leaf', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild', 'rf_id_loose', 'rf_css']
+const RF_ORDER = ['rf_testid', 'rf_test_attr', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_alt',
+  'rf_xpath', 'rf_text_leaf', 'rf_title', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild',
+  'rf_id_loose', 'rf_css']
 const FRAGILE_KINDS = ['css', 'rf_css']
 // 文本里写着会变的数字（916终端总数），排序时沉到结构化候选之后。
 // 和后端 locators.prefer_key 是同一套规则，两边差一条就会「弹窗说用 A、脚本写 B」。

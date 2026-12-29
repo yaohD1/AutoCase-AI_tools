@@ -4,10 +4,12 @@
 这里只决定顺序和状态。
 
 候选分两组：
-- Playwright 组（testid / role / row_scoped / label / placeholder / text / class_part / css）：
+- Playwright 组（testid / test_attr / id / name / role / row_scoped / label / alt /
+  placeholder / title / role_bare / text / class_part / id_loose / css）：
   用于 Playwright TypeScript。
-- Robot Framework 组（rf_testid / rf_id / rf_name / rf_aria / rf_label / rf_xpath /
-  rf_row_scoped / rf_class_part / rf_css）：对应 SeleniumLibrary 的 locator 语法。
+- Robot Framework 组（rf_testid / rf_test_attr / rf_id / rf_name / rf_aria / rf_label /
+  rf_alt / rf_xpath / rf_text_leaf / rf_title / rf_row_scoped / rf_class_part /
+  rf_num_wild / rf_id_loose / rf_css）：对应 SeleniumLibrary 的 locator 语法。
 两组都在录制时数一遍 count，生成时由 pick_for 按目标框架选第一个唯一的候选。
 
 class_part / rf_class_part 用的是 class 里「去掉构建哈希」的名字（CSS Modules 的
@@ -16,15 +18,24 @@ class_part / rf_class_part 用的是 class 里「去掉构建哈希」的名字�
 import json
 import re
 
-PW_KINDS = ('testid', 'role', 'row_scoped', 'label', 'placeholder', 'role_bare', 'text',
-            'class_part', 'css')
+# 自动化测试钩子属性（data-testid 单独保留在 testid 档）。只认明确给测试用的属性，
+# 不把任意 data-* 当定位——业务 data-* 可能随数据变化。
+TEST_ATTRS = ('data-test', 'data-test-id', 'data-qa', 'data-cy', 'data-automation-id')
+
+PW_KINDS = ('testid', 'test_attr', 'id', 'name', 'role', 'row_scoped', 'label', 'alt',
+            'placeholder', 'title', 'role_bare', 'text', 'class_part', 'id_loose', 'css')
 # 能做行锚定的 Playwright 定位：结构路径（css）本身就没有「哪个元素」的语义，套上行作用域没有意义。
-PW_SEMANTIC_KINDS = ('role', 'label', 'placeholder', 'role_bare', 'text', 'testid', 'class_part')
-# RF 组按「语义强度」排：属性型（testid/id/name/aria/label）优先，文本型其次，结构定位兜底。
-# 新增 rf_testid / rf_aria / rf_label 是为了让快照里的每个语义信号都有 xpath 等价物，
-# 否则 div 按钮、菜单项、图标按钮只能掉到 rf_css（详见 test_recording_locator_parity）。
-# rf_row_scoped 排在 rf_xpath 之后：它本身是用文本 xpath 组出来的，
+PW_SEMANTIC_KINDS = ('role', 'label', 'placeholder', 'role_bare', 'text', 'testid', 'test_attr',
+                     'id', 'name', 'alt', 'title', 'id_loose', 'class_part')
+# RF 组按「语义强度」排：属性型（testid/test_attr/id/name/aria/label/alt）优先，
+# 文本型其次，结构定位兜底。
+# 新增 rf_testid / rf_test_attr / rf_aria / rf_label / rf_alt / rf_title 是为了让快照里的
+# 每个语义信号都有 xpath 等价物，否则 div 按钮、菜单项、图标按钮只能掉到 rf_css
+# （详见 test_recording_locator_parity）。
+# rf_row_scoped 排在 rf_xpath / rf_text_leaf 之后：它本身是用文本 xpath 组出来的，
 # 只有在「文本在页面上不唯一」时才比裸文本强，所以绝不能压过一条本来就唯一的语义定位。
+# rf_title 排在文本候选之后、行锚定之前：title 是提示性属性，比可见文本弱，但比
+# 只靠行文本/class 定位直接。
 # rf_class_part 排在 rf_row_scoped 之后、rf_num_wild / rf_id_loose 之前：class 名字是
 # 「标记语言里的命名」，比文本 xpath 弱（文本是用户看到的东西），但比 css 结构路径强得多
 # ——它不依赖元素在第几个位置。
@@ -35,11 +46,12 @@ PW_SEMANTIC_KINDS = ('role', 'label', 'placeholder', 'role_bare', 'text', 'testi
 # 字符串上分不出这两种，刷新就可能失效，不能压过行锚定、语义 class 和通配文本。
 # 框架明确的动态 id（Element Plus、Vuetify 的 input-v-153 等）已在 _DYNAMIC_ID 直接丢弃。
 # 真要按 id 定位，用户在「定位详情」里手选即可。
-RF_KINDS = ('rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_xpath',
-            'rf_text_leaf', 'rf_row_scoped', 'rf_class_part', 'rf_num_wild', 'rf_id_loose',
-            'rf_css')
-RF_SEMANTIC_KINDS = ('rf_testid', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_xpath',
-                     'rf_id_loose', 'rf_class_part')
+RF_KINDS = ('rf_testid', 'rf_test_attr', 'rf_id', 'rf_name', 'rf_aria', 'rf_label', 'rf_alt',
+            'rf_xpath', 'rf_text_leaf', 'rf_title', 'rf_row_scoped', 'rf_class_part',
+            'rf_num_wild', 'rf_id_loose', 'rf_css')
+RF_SEMANTIC_KINDS = ('rf_testid', 'rf_test_attr', 'rf_id', 'rf_name', 'rf_aria', 'rf_label',
+                     'rf_alt', 'rf_xpath', 'rf_text_leaf', 'rf_title', 'rf_id_loose',
+                     'rf_class_part')
 # 排序优先级：Playwright 组在前，RF 组在后。rank() 给出的主定位只用于 Playwright 预览。
 PRIORITY = PW_KINDS + RF_KINDS
 RF_PREFERENCE = RF_KINDS
@@ -342,6 +354,16 @@ def class_selector(stem, exact):
     return '[class%s=%s]' % ('~' if exact else '*', _css_string(stem))
 
 
+_ID_SAFE_CSS = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]*$')
+
+
+def _id_selector(element_id):
+    """稳定 id 的 CSS 选择器：普通 id 用 #id，含冒号/点/数字开头等用属性选择器。"""
+    if _ID_SAFE_CSS.match(element_id or ''):
+        return '#' + element_id
+    return '[id=%s]' % _css_string(element_id or '')
+
+
 def class_xpath(stem, exact):
     """XPath 没有 ~=：整词匹配要自己把 class 前后补空格再比。"""
     if not exact:
@@ -369,7 +391,9 @@ _PW_RENDER = {
     'get_by_test_id': 'getByTestId',
     'get_by_role': 'getByRole',
     'get_by_label': 'getByLabel',
+    'get_by_alt_text': 'getByAltText',
     'get_by_placeholder': 'getByPlaceholder',
+    'get_by_title': 'getByTitle',
     'get_by_text': 'getByText',
     'filter': 'filter',
     'locator': 'locator',
@@ -550,17 +574,45 @@ def mark_volatile(spec, text):
     return spec
 
 
+def _snap_test_attrs(snap):
+    """快照里的测试钩子属性，按固定顺序返回 [(attr, value)]。"""
+    raw = snap.get('test_attrs')
+    out = []
+    if not isinstance(raw, dict):
+        return out
+    for attr in TEST_ATTRS:
+        value = raw.get(attr)
+        if isinstance(value, str) and value.strip():
+            out.append((attr, value.strip()[:120]))
+    return out
+
+
 def build_specs(snap):
     """根据录制快照生成候选描述。每项包含调用 Playwright 所需的方法和参数。"""
     specs = []
     if snap.get('testid'):
         specs.append(_pw_spec('testid', 'get_by_test_id', [snap['testid']]))
+    for attr, value in _snap_test_attrs(snap):
+        specs.append(_pw_spec('test_attr', 'locator', ['[%s=%s]' % (attr, _css_string(value))]))
+    element_id = snap.get('id')
+    if element_id and not _DYNAMIC_ID.search(element_id):
+        loose = bool(_ID_WITH_NUMBER.search(element_id) or _SEQUENTIAL_ID.match(element_id))
+        kind = 'id_loose' if loose else 'id'
+        specs.append(_pw_spec(kind, 'locator', [_id_selector(element_id)]))
+    attr_name = snap.get('attr_name')
+    if attr_name:
+        specs.append(_pw_spec('name', 'locator', ['[name=%s]' % _css_string(attr_name)]))
     role = snap.get('role')
-    name = snap.get('name')
-    if role and name:
+    names = []
+    for value in (snap.get('name'), snap.get('aria_labelledby')):
+        value = (value or '').strip() if isinstance(value, str) else ''
+        if value and value not in names:
+            names.append(value)
+    if role and names:
         # exact 必须同时出现在「数 count」和「写进脚本」两边：用子串匹配数出 1 个、
         # 却让脚本按子串去点，遇到「密码 / 密码登录」这种包含关系就会撞 strict mode violation。
-        specs.append(_pw_spec('role', 'get_by_role', [role], {'name': name, 'exact': True}))
+        for name in names:
+            specs.append(_pw_spec('role', 'get_by_role', [role], {'name': name, 'exact': True}))
     elif role:
         # 没有可访问名称时的退路（典型：没有 label 的 select / checkbox、纯图标按钮）。
         # 页面上同类元素只有它一个时这仍是语义定位；多于一个则 count > 1，被 rank 跳过，
@@ -568,9 +620,17 @@ def build_specs(snap):
         specs.append(_pw_spec('role_bare', 'get_by_role', [role]))
     if snap.get('label'):
         specs.append(_pw_spec('label', 'get_by_label', [snap['label']], {'exact': True}))
+    alt = snap.get('alt')
+    if alt:
+        specs.append(mark_volatile(
+            _pw_spec('alt', 'get_by_alt_text', [alt], {'exact': True}), alt))
     if snap.get('placeholder'):
         specs.append(_pw_spec('placeholder', 'get_by_placeholder', [snap['placeholder']],
                               {'exact': True}))
+    title = snap.get('title')
+    if title:
+        specs.append(mark_volatile(
+            _pw_spec('title', 'get_by_title', [title], {'exact': True}), title))
     text = snap.get('text')
     if text and len(text) <= 40 and snap.get('tag') in PW_TEXT_TAGS:
         specs.append(mark_volatile(_pw_spec('text', 'get_by_text', [text], {'exact': True}), text))
@@ -610,6 +670,10 @@ def build_specs(snap):
     if testid:
         expr = '//*[@data-testid=%s]' % _xpath_literal(testid)
         specs.append(_spec('rf_testid', 'locator', ['xpath=' + expr], 'rf testid:' + testid))
+    for attr, value in _snap_test_attrs(snap):
+        expr = '//*[@%s=%s]' % (attr, _xpath_literal(value))
+        specs.append(_spec('rf_test_attr', 'locator', ['xpath=' + expr],
+                           'rf %s:%s' % (attr, value)))
 
     element_id = snap.get('id')
     if element_id and not _DYNAMIC_ID.search(element_id):
@@ -629,6 +693,23 @@ def build_specs(snap):
     if aria:
         expr = '//*[@aria-label=%s]' % _xpath_literal(aria)
         specs.append(_spec('rf_aria', 'locator', ['xpath=' + expr], 'rf aria:' + aria))
+    labelledby = snap.get('aria_labelledby')
+    labelledby_ids = [str(i) for i in (snap.get('aria_labelledby_ids') or []) if i]
+    if labelledby:
+        if len(labelledby_ids) == 1:
+            # 单个引用：用被引用元素的文本反查 id，不把可能动态的引用 id 写死进 xpath。
+            expr = ('//*[@aria-labelledby=//*[normalize-space(.)=%s]/@id]'
+                    % _xpath_literal(labelledby))
+            specs.append(_spec('rf_aria', 'locator', ['xpath=' + expr],
+                               'rf aria-labelledby:' + labelledby))
+        elif len(labelledby_ids) > 1 and all(
+                not _DYNAMIC_ID.search(i) for i in labelledby_ids):
+            cond = ' and '.join(
+                "contains(concat(' ', normalize-space(@aria-labelledby), ' '), %s)"
+                % _xpath_literal(' %s ' % i) for i in labelledby_ids)
+            expr = '//*[%s]' % cond
+            specs.append(_spec('rf_aria', 'locator', ['xpath=' + expr],
+                               'rf aria-labelledby:' + labelledby))
 
     label = snap.get('label')
     if label:
@@ -640,6 +721,12 @@ def build_specs(snap):
                            ['xpath=//label[normalize-space(.)=%s]//*[self::input or self::textarea or self::select]'
                             % _xpath_literal(label)],
                            'rf label(wrap):' + label))
+
+    alt = snap.get('alt')
+    if alt:
+        expr = '//*[@alt=%s]' % _xpath_literal(alt)
+        specs.append(mark_volatile(
+            _spec('rf_alt', 'locator', ['xpath=' + expr], 'rf alt:' + alt), alt))
 
     placeholder = snap.get('placeholder')
     if placeholder:
@@ -685,6 +772,12 @@ def build_specs(snap):
                 expr = num_wild_expr(tag, anchor)
                 specs.append(_spec('rf_num_wild', 'locator', ['xpath=' + expr],
                                    'rf num:' + anchor))
+
+    title = snap.get('title')
+    if title:
+        expr = '//*[@title=%s]' % _xpath_literal(title)
+        specs.append(mark_volatile(
+            _spec('rf_title', 'locator', ['xpath=' + expr], 'rf title:' + title), title))
 
     if snap.get('css'):
         specs.append(_spec('rf_css', 'locator', ['css=' + snap['css']], 'rf css:' + snap['css']))

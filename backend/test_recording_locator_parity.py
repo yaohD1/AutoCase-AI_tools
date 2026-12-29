@@ -68,6 +68,30 @@ SNAP_JS = r"""
     const p = node.closest('label');
     return p ? p.innerText.trim() : null;
   };
+  const labelledBy = (node) => {
+    const raw = node.getAttribute('aria-labelledby');
+    if (!raw) return null;
+    const ids = raw.trim().split(/\s+/).filter(Boolean).slice(0, 8);
+    if (!ids.length) return null;
+    const parts = [];
+    for (const id of ids) {
+      const ref = document.getElementById(id);
+      if (!ref) continue;
+      const t = ((ref.innerText || ref.textContent || '') + '').replace(/\s+/g, ' ').trim();
+      if (t) parts.push(t);
+    }
+    const text = parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+    return { ids: ids, text: text || null };
+  };
+  const TEST_ATTRS = ['data-test', 'data-test-id', 'data-qa', 'data-cy', 'data-automation-id'];
+  const testAttrsOf = (node) => {
+    const out = {};
+    for (const attr of TEST_ATTRS) {
+      const value = node.getAttribute(attr);
+      if (value && value.trim()) out[attr] = value.trim().slice(0, 120);
+    }
+    return Object.keys(out).length ? out : null;
+  };
   const cssPath = (node) => {
     const parts = [];
     let scope = document;
@@ -100,7 +124,11 @@ SNAP_JS = r"""
     : ((el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80) || null);
   const label = labelText(el);
   const noTextName = ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
-  const name = el.getAttribute('aria-label') || label || (noTextName ? null : text);
+  const labelledby = labelledBy(el);
+  const name = (labelledby && labelledby.text)
+    || el.getAttribute('aria-label') || label || (noTextName ? null : text);
+  const title = (el.getAttribute('title') || '').trim().slice(0, 80) || null;
+  const alt = (el.getAttribute('alt') || '').trim().slice(0, 80) || null;
   return {
     tag: el.tagName.toLowerCase(),
     type: el.getAttribute('type'),
@@ -109,8 +137,13 @@ SNAP_JS = r"""
     name: name ? name.slice(0, 80) : null,
     label: label,
     aria_label: el.getAttribute('aria-label'),
+    aria_labelledby: labelledby ? labelledby.text : null,
+    aria_labelledby_ids: labelledby ? labelledby.ids : null,
     placeholder: el.getAttribute('placeholder'),
     testid: el.getAttribute('data-testid'),
+    test_attrs: testAttrsOf(el),
+    title: title,
+    alt: alt,
     text: text,
     text_flat: flat,
     id: el.id || null,

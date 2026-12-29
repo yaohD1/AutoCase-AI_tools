@@ -110,8 +110,11 @@ class DraftServiceTest(unittest.TestCase):
         with self.app.app_context():
             draft = drafts.save(FakeSession(), {'title': '登录流程'})
             target = draft.steps()[0]['target']
-            self.assertEqual(target['candidates'][0]['spec']['method'], 'get_by_role')
-            self.assertEqual(target['primary']['spec']['args'], ['button'])
+            methods = [c['spec']['method'] for c in target['candidates']]
+            self.assertIn('get_by_role', methods)
+            # 稳定 id 现在排在 role 前面，主定位是 #login-btn
+            self.assertEqual(target['candidates'][0]['spec']['method'], 'locator')
+            self.assertEqual(target['primary']['spec']['args'], ['#login-btn'])
 
     def test_save_keeps_groups(self):
         """分组名要跟着存档走，成员靠步骤上的 group 字段，两者都不能丢。"""
