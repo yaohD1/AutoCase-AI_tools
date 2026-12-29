@@ -104,9 +104,19 @@ VAR_RESERVED = frozenset((
     'True', 'False', 'and', 'or', 'not', 'pass', 'global', 'assert', 'with',
 ))
 
-# 单元格比较方式。面板只产 contains；含 * ? 的值按 glob 处理，
-# equals 留给以后，读老数据也要能认。
-CELL_MATCHES = ('contains', 'equals', 'glob')
+# 单元格比较方式。面板产 contains / glob；equals 读老数据也要能认。
+# time 是动态时间条件：不填期望值，回放时按当前时间判断（最近 N 分钟 / 今天 / 格式正确）。
+CELL_MATCHES = ('contains', 'equals', 'glob', 'time')
+TEXT_CELL_MATCHES = ('contains', 'equals', 'glob')
+# 时间条件规则：格式正确 / 今天 / 最近 N 分钟（带容差）。
+TIME_MODES = ('format', 'today', 'recent')
+# 时间格式里允许出现的 token。日期三个一组、时间至少 HH mm（ss 可选），
+# 按 YYYY → MM → DD → HH → mm → ss 的顺序出现；其余字符只能是分隔符。
+TIME_FORMAT_TOKENS = ('YYYY', 'MM', 'DD', 'HH', 'mm', 'ss')
+TIME_FORMAT_LITERALS = '-/: .T'
+DEFAULT_TIME_FORMAT = 'YYYY-MM-DD HH:mm:ss'
+MAX_TIME_MINUTES = 1440
+MAX_TIME_TOLERANCE = 3600
 
 # 轮询等待：带「最长等待」的条件判断。
 # 和立即断言的区别只有一条：暂时不成立在预期内，到点还没成立才算失败。

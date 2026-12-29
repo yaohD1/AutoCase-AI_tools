@@ -20,6 +20,9 @@ Robot 里这样用（条件三元组是「表头文字, 录制时的列序号, �
   只要表头没改名就还对得上。
 - 期望值里带 * 或 ? 时按通配匹配（``RF4039_REF_*`` 能匹配带时间戳的文件名），
   否则按「包含」匹配。省略号是 CSS 截断，读到的是全文，不影响包含判定。
+- 时间列用字典条件（``op='time'``）动态判断，不填录制时的时间戳：
+  ``{'header': '操作时间', 'index': 2, 'op': 'time', 'time': {'mode': 'recent', 'format': 'YYYY-MM-DD HH:mm:ss', 'minutes': 1, 'tolerance': 60}}``。
+  mode 支持 recent（最近 N 分钟）/ today（今天）/ format（格式正确）。
 - ``scope=first`` 只认第一行（日志表里就是最新一条），默认 any 是「任意一行」。
   ``scope=custom`` 配 ``row_range`` 只认指定的几行，例如 ``row_range=2`` 或 ``row_range=2-5``。
 - ``timeout`` 大于 0 时每秒重查一次，超时才失败。轮询刷新由调用方用
@@ -195,9 +198,14 @@ class TableLibrary(object):
         for item in data:
             try:
                 if isinstance(item, dict):
-                    out.append({'header': str(item.get('header') or ''),
-                                'index': int(item.get('index') or 0),
-                                'value': str(item.get('value') or '')})
+                    entry = {'header': str(item.get('header') or ''),
+                             'index': int(item.get('index') or 0),
+                             'value': str(item.get('value') or '')}
+                    if item.get('op'):
+                        entry['op'] = str(item.get('op'))
+                    if isinstance(item.get('time'), dict):
+                        entry['time'] = dict(item.get('time'))
+                    out.append(entry)
                 elif isinstance(item, (list, tuple)) and len(item) >= 3:
                     out.append({'header': str(item[0]), 'index': int(item[1]),
                                 'value': str(item[2])})
@@ -210,11 +218,38 @@ class TableLibrary(object):
         return out
 
     @staticmethod
+    def _time_text(rule):
+        rule = rule or {}
+        mode = rule.get('mode') or 'recent'
+        fmt = rule.get('format') or 'YYYY-MM-DD HH:mm:ss'
+        if mode == 'format':
+            text = '符合时间格式 %s' % fmt
+        elif mode == 'today':
+            text = '是今天（格式 %s）' % fmt
+        else:
+            try:
+                minutes = int(rule.get('minutes') or 1)
+            except (TypeError, ValueError):
+                minutes = 1
+            try:
+                tolerance = int(rule.get('tolerance') or 0)
+            except (TypeError, ValueError):
+                tolerance = 0
+            text = '在最近 %d 分钟内（格式 %s，允许误差 %d 秒）' % (minutes, fmt, tolerance)
+        tz = rule.get('timezone')
+        if tz:
+            text += '，时区 %s' % tz
+        return text
+
+    @staticmethod
     def _failure(checks, scope, result, row_range=''):
         lines = ['表格里没有同时满足这些条件的行：']
         for item in checks:
             name = item['header'] or ('第 %d 列' % (item['index'] + 1))
-            lines.append('  · %s 包含 %s' % (name, item['value']))
+            if item.get('op') == 'time':
+                lines.append('  · %s %s' % (name, TableLibrary._time_text(item.get('time'))))
+            else:
+                lines.append('  · %s 包含 %s' % (name, item['value']))
         if scope == 'first':
             span = '第一行'
         elif scope == 'custom':
@@ -222,6 +257,11 @@ class TableLibrary(object):
         else:
             span = '任意一行'
         lines.append('行范围：%s；找到 %s 行' % (span, result.get('total')))
+        near = result.get('nearMiss')
+        if isinstance(near, dict):
+            lines.append('最接近的第 %s 行「%s」= "%s"：%s' % (
+                near.get('at') or '?', near.get('header') or '',
+                near.get('value') or '', near.get('reason') or ''))
         headers = [h.strip() for h in (result.get('headers') or []) if h and h.strip()]
         if headers:
             lines.append('表头：%s' % ' / '.join(headers))
@@ -247,6 +287,8 @@ _TABLE_TS = r'''/**
  * 判定口径和平台里的「验证当前页面」完全一致（同一段浏览器侧逻辑）：
  * - 先按表头文字找列，找不到才退回录制时的列序号；
  * - 期望值含 * 或 ? 按通配，否则按「包含」；
+ * - 时间列传对象条件（op: 'time'），回放时按当前时间判断（最近 N 分钟 / 今天 / 格式正确），
+ *   不依赖录制时的时间戳；
  * - scope 为 first 只认第一行，默认 any 是任意一行；custom 配 rowRange（'2' 或 '2-5'）
  *   只认指定的几行（绝对行号，从 1 数）；
  * - timeout 大于 0 时每秒重查一次。轮询刷新由调用方用 expect.poll 包。
@@ -256,16 +298,44 @@ _TABLE_TS = r'''/**
  */
 import { Frame, Page } from '@playwright/test';
 
-export type RowCondition = [string, number, string];
+export type RowTimeRule = {
+  mode: 'format' | 'today' | 'recent';
+  format: string;
+  minutes?: number;
+  tolerance?: number;
+  timezone?: string;
+};
+export type RowConditionObj = {
+  header: string;
+  index: number;
+  value?: string;
+  op?: string;
+  time?: RowTimeRule;
+};
+export type RowCondition = [string, number, string] | RowConditionObj;
 export type RowScope = 'any' | 'first' | 'custom';
 
 const MATCH_JS = __MATCH_JS__;
+
+function normalizeCondition(condition: RowCondition) {
+  if (Array.isArray(condition)) {
+    return { header: condition[0], index: condition[1], value: condition[2] };
+  }
+  const item = condition as RowConditionObj;
+  return {
+    header: item.header || '',
+    index: Number(item.index) || 0,
+    value: item.value || '',
+    op: item.op || '',
+    time: item.time,
+  };
+}
 
 function matchArgs(rows: string, conditions: RowCondition[], scope: RowScope, rowRange = '') {
   return {
     rows,
     headerSelector: '',
-    columns: conditions.map(([header, index, value]) => ({ header, index, value })),
+    columns: conditions.map(normalizeCondition),
     scope,
     scopeRows: rowRange || '',
   };
@@ -304,15 +374,42 @@ export async function assertTableRow(
   }
 }
 
+function timeRuleText(rule: RowTimeRule | undefined): string {
+  const item = rule || ({} as RowTimeRule);
+  const mode = item.mode || 'recent';
+  const fmt = item.format || 'YYYY-MM-DD HH:mm:ss';
+  let text: string;
+  if (mode === 'format') text = `符合时间格式 ${fmt}`;
+  else if (mode === 'today') text = `是今天（格式 ${fmt}）`;
+  else {
+    const minutes = Number(item.minutes) > 0 ? Number(item.minutes) : 1;
+    const tolerance = Number.isFinite(Number(item.tolerance)) ? Number(item.tolerance) : 0;
+    text = `在最近 ${minutes} 分钟内（格式 ${fmt}，允许误差 ${tolerance} 秒）`;
+  }
+  if (item.timezone) text += `，时区 ${item.timezone}`;
+  return text;
+}
+
 function failureMessage(conditions: RowCondition[], scope: string, result: any, rowRange = ''): string {
   const lines = ['表格里没有同时满足这些条件的行：'];
-  for (const [header, index, value] of conditions) {
-    lines.push(`  · ${header || `第 ${index + 1} 列`} 包含 ${value}`);
+  for (const condition of conditions) {
+    if (Array.isArray(condition)) {
+      const [header, index, value] = condition;
+      lines.push(`  · ${header || `第 ${index + 1} 列`} 包含 ${value}`);
+    } else {
+      const name = condition.header || `第 ${(Number(condition.index) || 0) + 1} 列`;
+      if (condition.op === 'time') lines.push(`  · ${name} ${timeRuleText(condition.time)}`);
+      else lines.push(`  · ${name} 包含 ${condition.value || ''}`);
+    }
   }
   const span = scope === 'first' ? '第一行'
     : scope === 'custom' ? (rowRange ? `第 ${rowRange.replace('-', '~')} 行` : '自定义行')
       : '任意一行';
   lines.push(`行范围：${span}；找到 ${result?.total ?? 0} 行`);
+  const near = result?.nearMiss;
+  if (near && typeof near === 'object') {
+    lines.push(`最接近的第 ${near.at ?? '?'} 行「${near.header || ''}」= "${near.value || ''}"：${near.reason || ''}`);
+  }
   const headers = (result?.headers || []).filter((h: string) => h && h.trim());
   if (headers.length) lines.push(`表头：${headers.join(' / ')}`);
   const sample: any[] = result?.sample || [];

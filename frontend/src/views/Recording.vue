@@ -2645,40 +2645,84 @@
                 />
               </div>
               <div v-for="(col, index) in draft.columns" :key="col.key" class="row-cond">
-                <el-select
-                  v-model="col.header"
-                  size="small"
-                  class="row-cond-col"
-                  @change="syncRowColumnIndex(col)"
-                >
-                  <el-option
-                    v-for="h in draft.table.headers"
-                    :key="h.name + h.index"
-                    :label="h.name"
-                    :value="h.name"
+                <div class="row-cond-line">
+                  <el-select
+                    v-model="col.header"
+                    size="small"
+                    class="row-cond-col"
+                    @change="syncRowColumnIndex(col)"
+                  >
+                    <el-option
+                      v-for="h in draft.table.headers"
+                      :key="h.name + h.index"
+                      :label="h.name"
+                      :value="h.name"
+                    />
+                  </el-select>
+                  <el-select v-model="col.op" size="small" class="row-cond-op" @change="onRowColumnOpChange(col)">
+                    <el-option label="文本" value="text" />
+                    <el-option label="时间" value="time" />
+                  </el-select>
+                  <template v-if="col.op !== 'time'">
+                    <el-input
+                      v-model="col.value"
+                      size="small"
+                      placeholder="期望值，可用 * 通配"
+                      maxlength="200"
+                    />
+                    <el-button
+                      size="small"
+                      :type="draft.picking && draft.pickField === 'row_text' && draft.rowPickKey === col.key ? 'warning' : 'default'"
+                      :plain="draft.picking && draft.pickField === 'row_text' && draft.rowPickKey === col.key"
+                      :disabled="!canInspect"
+                      :title="canInspect ? '在页面里点一下要断言的文字，自动填入这一列的期望值' : '浏览器已关闭，无法拾取页面文字'"
+                      @click="pickForDraft('row_text', col.key)"
+                    >{{ draft.picking && draft.pickField === 'row_text' && draft.rowPickKey === col.key ? '请点击…' : '拾取' }}</el-button>
+                  </template>
+                  <el-button
+                    text
+                    :icon="Delete"
+                    :disabled="draft.columns.length <= 1"
+                    title="删掉这一列条件"
+                    @click="removeRowColumn(index)"
                   />
-                </el-select>
-                <el-input
-                  v-model="col.value"
-                  size="small"
-                  placeholder="期望值，可用 * 通配"
-                  maxlength="200"
-                />
-                <el-button
-                  size="small"
-                  :type="draft.picking && draft.pickField === 'row_text' && draft.rowPickKey === col.key ? 'warning' : 'default'"
-                  :plain="draft.picking && draft.pickField === 'row_text' && draft.rowPickKey === col.key"
-                  :disabled="!canInspect"
-                  :title="canInspect ? '在页面里点一下要断言的文字，自动填入这一列的期望值' : '浏览器已关闭，无法拾取页面文字'"
-                  @click="pickForDraft('row_text', col.key)"
-                >{{ draft.picking && draft.pickField === 'row_text' && draft.rowPickKey === col.key ? '请点击…' : '拾取' }}</el-button>
-                <el-button
-                  text
-                  :icon="Delete"
-                  :disabled="draft.columns.length <= 1"
-                  title="删掉这一列条件"
-                  @click="removeRowColumn(index)"
-                />
+                </div>
+                <!-- 时间列不填录制值：按回放时的当前时间判断（最近 N 分钟 / 今天 / 格式正确）。
+                     日志表最新一条在首行时配合「行范围：首行」使用。 -->
+                <div v-if="col.op === 'time'" class="row-time">
+                  <el-select v-model="col.time.mode" size="small" class="row-time-mode">
+                    <el-option v-for="m in TIME_MODES" :key="m.value" :label="m.label" :value="m.value" />
+                  </el-select>
+                  <el-select
+                    v-model="col.time.format"
+                    size="small"
+                    class="row-time-format"
+                    filterable
+                    allow-create
+                    default-first-option
+                    title="单元格里的时间格式；可直接输入 YYYY/MM/DD/HH/mm/ss 的组合"
+                  >
+                    <el-option v-for="f in TIME_FORMATS" :key="f" :label="f" :value="f" />
+                  </el-select>
+                  <template v-if="col.time.mode === 'recent'">
+                    <span class="row-time-label">最近</span>
+                    <el-input v-model="col.time.minutes" size="small" class="row-time-num" maxlength="4" />
+                    <span class="row-time-label">分钟 · 容差</span>
+                    <el-input v-model="col.time.tolerance" size="small" class="row-time-num" maxlength="4" />
+                    <span class="row-time-label">秒</span>
+                  </template>
+                  <el-select
+                    v-model="col.time.timezone"
+                    size="small"
+                    class="row-time-tz"
+                    filterable
+                    allow-create
+                    default-first-option
+                    title="默认按运行机器的本地时区；被测系统显示 UTC 或其他时区时在这里选/填偏移"
+                  >
+                    <el-option v-for="tz in TIME_TIMEZONES" :key="tz.value" :label="tz.label" :value="tz.value" />
+                  </el-select>
+                </div>
               </div>
               <el-button
                 size="small"
@@ -2688,8 +2732,9 @@
                 @click="addRowColumn"
               >加一列条件</el-button>
               <div class="field-hint">
-                同一行里这些条件要同时成立。值默认按「包含」比，写 <code>*</code> 或 <code>?</code> 按通配——
-                文件名带时间戳时用 <code>RF4039_REF_*</code>。
+                同一行里这些条件要同时成立。文本值默认按「包含」比，写 <code>*</code> 或 <code>?</code> 按通配——
+                文件名带时间戳时用 <code>RF4039_REF_*</code>。时间列（如操作时间）把匹配方式选成「时间」，
+                回放时按当前时间判断，不要把录制那一刻的时间戳填进去；日志表最新一条在第一行时，行范围选「首行」。
               </div>
               <div class="field-hint">
                 <template v-if="draft.picking && draft.pickField === 'row_text'">请在页面里点一下要断言的文字，Esc 退出拾取</template>
@@ -4253,6 +4298,20 @@ const ROW_SCOPES = [
   { value: 'any', label: '任意一行' },
   { value: 'first', label: '首行' },
   { value: 'custom', label: '自定义' }
+]
+// 时间列规则：和后端 ir.TIME_MODES 一致。判定在回放时按当前时间做，
+// 录到的具体时间戳只用来认出是哪一列，不写进断言。
+const TIME_MODES = [
+  { value: 'recent', label: '最近 N 分钟' },
+  { value: 'today', label: '今天' },
+  { value: 'format', label: '格式正确' }
+]
+const TIME_FORMATS = ['YYYY-MM-DD HH:mm:ss', 'YYYY-MM-DD HH:mm', 'YYYY/MM/DD HH:mm:ss', 'YYYY-MM-DD']
+// local 是表单内部哨兵：落库时转成空串（= 运行机器的本地时区）。
+const TIME_TIMEZONES = [
+  { value: 'local', label: '本机时区' },
+  { value: 'UTC', label: 'UTC' },
+  { value: '+08:00', label: '+08:00' }
 ]
 // 合并前的老类型 wait_visible / wait_hidden 只会从历史数据里读到，不再出现在下拉里，
 // 落到表单时由 LEGACY_WAIT 拆成 visible / hidden + 「允许等待」。
@@ -6025,6 +6084,8 @@ function applySession(data) {
       const pickedText = pageTextFromPick(latest.target, { innerFirst: true, max: 200 })
       if (!col) {
         ElMessage.warning('这一列条件已经不在了，请重新点「拾取」')
+      } else if (col.op === 'time') {
+        ElMessage.warning('这一列现在是时间条件，不需要填期望值')
       } else if (pickedText) {
         col.value = pickedText
       } else {
@@ -9460,7 +9521,7 @@ const formSig = computed(() => {
     current.matchRightMode || '', current.matchRight || '', current.matchRightConst || '',
     JSON.stringify([current.matchLeftPick, current.matchRightPick]),
     current.matchOp || '',
-    JSON.stringify((current.columns || []).map((c) => [c.header, c.index, c.value]))].join('\u0001')
+    JSON.stringify((current.columns || []).map((c) => [c.header, c.index, c.value, c.op || 'text', c.time || null]))].join('\u0001')
 })
 const formDirty = computed(() => !!draft.value?.parsed && formSig.value !== (draft.value?.parsedSig || ''))
 
@@ -9840,7 +9901,9 @@ function openDraftForStep(step) {
       }
       d.columns = (intent.columns || []).map((col, i) => ({
         key: 'c' + i, header: col.header || '', index: Number(col.index) || 0,
-        value: col.value || ''
+        value: col.value || '',
+        op: col.op === 'time' ? 'time' : 'text',
+        time: normalizeTimeRule(col.time)
       }))
       d.rowScope = intent.scope || 'any'
       d.rowScopeRows = intent.scope_rows || ''
@@ -10374,9 +10437,48 @@ async function loadTable(alias) {
   }
 }
 
+function defaultTimeRule() {
+  return { mode: 'recent', format: TIME_FORMATS[0], minutes: '1', tolerance: '60', timezone: 'local' }
+}
+
+// 老草稿/老步骤里的时间列可能只存了 mode + format，回填时把缺的默认值补齐，
+// 表单里的分钟数和容差保持字符串，空着也能被输入框正常编辑。
+function normalizeTimeRule(rule) {
+  const src = rule || {}
+  return {
+    mode: TIME_MODES.some((item) => item.value === src.mode) ? src.mode : 'recent',
+    format: src.format || TIME_FORMATS[0],
+    minutes: src.minutes != null ? String(src.minutes) : '1',
+    tolerance: src.tolerance != null ? String(src.tolerance) : '60',
+    timezone: src.timezone ? src.timezone : 'local'
+  }
+}
+
 function makeRowColumn(header) {
   const item = header || { name: '', index: 0 }
-  return { key: ++rowColumnSeq, header: item.name, index: item.index, value: '' }
+  return {
+    key: ++rowColumnSeq, header: item.name, index: item.index, value: '',
+    op: 'text', time: defaultTimeRule()
+  }
+}
+
+function onRowColumnOpChange(col) {
+  if (col.op === 'time' && !col.time) col.time = defaultTimeRule()
+}
+
+// 和后端 table_probe.time_rule_text / 生成库里的说明保持一致，步骤摘要和报错读同一套话。
+function timeRuleText(rule) {
+  const item = rule || {}
+  const mode = item.mode || 'recent'
+  const fmt = item.format || TIME_FORMATS[0]
+  let text
+  if (mode === 'format') text = `符合时间格式 ${fmt}`
+  else if (mode === 'today') text = `是今天（格式 ${fmt}）`
+  else {
+    text = `在最近 ${Number(item.minutes) || 1} 分钟内（格式 ${fmt}，允许误差 ${Number(item.tolerance) || 0} 秒）`
+  }
+  if (item.timezone) text += `，时区 ${item.timezone}`
+  return text
 }
 
 function addRowColumn() {
@@ -10466,14 +10568,39 @@ function buildFormIntent(current) {
   }
   if (type === 'row_match') {
     if (!current.table) throw new Error('请先拾取表格：点「拾取」，再点表格里任意一格')
-    const columns = (current.columns || [])
-      .map((col) => ({
-        header: col.header || '',
-        index: Number(col.index) || 0,
-        value: String(col.value || '').trim()
-      }))
-      .filter((col) => col.value)
-    if (!columns.length) throw new Error('至少给一列填上期望值')
+    const columns = []
+    for (const col of current.columns || []) {
+      const header = col.header || ''
+      const index = Number(col.index) || 0
+      if (col.op === 'time') {
+        const rule = col.time || {}
+        const mode = rule.mode || 'recent'
+        const format = String(rule.format || '').trim()
+        if (!format) throw new Error('时间条件请填写时间格式')
+        const time = { mode, format }
+        if (mode === 'recent') {
+          const rawMinutes = String(rule.minutes ?? '').trim()
+          const rawTolerance = String(rule.tolerance ?? '').trim()
+          const minutes = Number(rawMinutes)
+          const tolerance = Number(rawTolerance)
+          if (!/^\d+$/.test(rawMinutes) || minutes < 1 || minutes > 1440) {
+            throw new Error('「最近 N 分钟」的分钟数需在 1 到 1440 之间')
+          }
+          if (!/^\d+$/.test(rawTolerance) || tolerance < 0 || tolerance > 3600) {
+            throw new Error('时间容差需在 0 到 3600 秒之间')
+          }
+          time.minutes = minutes
+          time.tolerance = tolerance
+        }
+        const tz = String(rule.timezone || '').trim()
+        time.timezone = !tz || tz === 'local' ? '' : tz
+        columns.push({ header, index, value: '', op: 'time', time })
+        continue
+      }
+      const value = String(col.value || '').trim()
+      if (value) columns.push({ header, index, value })
+    }
+    if (!columns.length) throw new Error('至少给一列填上期望值或配置时间条件')
     intent.table = {
       rows_selector: current.table.rows_selector,
       header_selector: current.table.header_selector || '',
@@ -10950,8 +11077,10 @@ function intentDescription(intent, target) {
   }
   // 行断言不是「某个元素等于某个值」，套下面的单元素模板会读成「表格行包含：」后面空着。
   if (intent.type === 'row_match') {
-    const cells = (intent.columns || []).map(
-      (col) => `${col.header || `第 ${Number(col.index) + 1} 列`}=${col.value}`)
+    const cells = (intent.columns || []).map((col) => {
+      const name = col.header || `第 ${Number(col.index) + 1} 列`
+      return col.op === 'time' ? `${name}=${timeRuleText(col.time)}` : `${name}=${col.value}`
+    })
     let text = `表格行包含：${cells.join('、')}`
     if (intent.scope === 'first') text += '（首行）'
     else if (intent.scope === 'custom') {
@@ -13740,11 +13869,21 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 /* 表格行断言：窄面板里一行挤三件东西，只让期望值输入框收缩，下拉和删除按钮保持可点。 */
 .row-assert { display:flex; flex-direction:column; gap:8px; margin-top:10px; }
 .row-assert-error { font-size:12px; color:var(--danger); line-height:1.5; }
-.row-cond { display:flex; align-items:center; gap:6px; min-width:0; }
+.row-cond { display:flex; flex-direction:column; gap:6px; min-width:0; }
+.row-cond-line { display:flex; align-items:center; gap:6px; min-width:0; }
 /* 自定义行号跟在三个单选按钮后面；窄面板放不下时 .poll-row 会换行，不挤成一团。 */
 .row-scope-input { width:110px; flex:0 0 auto; }
-.row-cond-col { width:112px; flex:0 0 auto; }
-.row-cond .el-input { flex:1 1 auto; min-width:0; }
+.row-cond-col { width:104px; flex:0 0 auto; }
+.row-cond-op { width:72px; flex:0 0 auto; }
+.row-cond-line .el-input { flex:1 1 auto; min-width:0; }
+/* 时间条件第二行：窄面板里自动换行，输入框只占自己需要的宽度。 */
+.row-time { display:flex; align-items:center; flex-wrap:wrap; gap:4px 6px; padding:6px 8px; background:var(--bg-sunken); border-radius:6px; min-width:0; }
+.row-time-mode { width:108px; flex:0 0 auto; }
+.row-time-format { width:160px; flex:0 0 auto; }
+.row-time-num { width:50px; flex:0 0 auto; }
+.row-time-num .el-input__wrapper { padding:0 6px; }
+.row-time-tz { width:98px; flex:0 0 auto; }
+.row-time-label { font-size:11.5px; color:var(--ink-2); white-space:nowrap; }
 .row-assert code { font-family:var(--mono); font-size:11.5px; background:var(--bg-sunken); padding:0 3px; border-radius:3px; }
 /* 底栏：一条分隔线横在卡片底部，提示独占一行、按钮右对齐。
    以前提示和按钮挤在同一行，长句子被挤成两行，按钮还跟着错位。 */

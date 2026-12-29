@@ -6,10 +6,13 @@
 import json
 import re
 
-from app.services.recording.ir import (CAPTURE_MODES, CELL_MATCHES, CONDITION_INTENT_TYPES,
-                                       DEFAULT_READY_SECONDS, INTENT_TYPES, MAX_CAPTURE_INDEX,
-                                       MAX_CONST_LENGTH, PAGE_READY, POLL_INTENT_TYPES,
-                                       READY_STATES, ROW_SCOPES, check_var_name)
+from app.services.recording.ir import (CAPTURE_MODES, CONDITION_INTENT_TYPES,
+                                       DEFAULT_READY_SECONDS, DEFAULT_TIME_FORMAT, INTENT_TYPES,
+                                       MAX_CAPTURE_INDEX, MAX_CONST_LENGTH, MAX_TIME_MINUTES,
+                                       MAX_TIME_TOLERANCE, PAGE_READY, POLL_INTENT_TYPES,
+                                       READY_STATES, ROW_SCOPES, TEXT_CELL_MATCHES,
+                                       TIME_FORMAT_LITERALS, TIME_FORMAT_TOKENS, TIME_MODES,
+                                       check_var_name)
 
 # 需要目标元素的意图。url_contains / page_text_contains / page_text_not_contains 不需要目标。
 NEEDS_TARGET = {'visible', 'hidden', 'absent', 'text_contains', 'text_equals', 'value_equals', 'enabled',
@@ -125,6 +128,96 @@ def scope_rows(raw):
     return str(start) if start == end else '%d-%d' % (start, end)
 
 
+def _bounded_int(raw, default, low, high, label):
+    if raw is None or raw == '':
+        value = default
+    else:
+        try:
+            if isinstance(raw, bool):
+                raise ValueError
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            raise IntentError('%s必须是整数' % label)
+    if value < low or value > high:
+        raise IntentError('%s需在 %d 到 %d 之间' % (label, low, high))
+    return value
+
+
+def _time_format_info(fmt):
+    """检查时间格式，返回 (是否含完整日期, 是否含完整时间)。
+
+    只允许 YYYY/MM/DD/HH/mm/ss 这几个 token，且按从大到小排列；日期三个一组，
+    时间至少写 HH mm（ss 可选），要么整组不写。格式串会原样交给前端/回放端解析，
+    这里挡住乱七八糟的写法，免得运行时才发现配错了。
+    """
+    text = re.sub(r'\s+', ' ', str(fmt or '')).strip()
+    if not text:
+        raise IntentError('时间格式不能为空')
+    if len(text) > 32:
+        raise IntentError('时间格式太长（最多 32 个字符）')
+    order = {token: i for i, token in enumerate(TIME_FORMAT_TOKENS)}
+    tokens = []
+    i = 0
+    while i < len(text):
+        token = next((t for t in TIME_FORMAT_TOKENS if text.startswith(t, i)), None)
+        if token:
+            if token in tokens:
+                raise IntentError('时间格式里 %s 重复了' % token)
+            tokens.append(token)
+            i += len(token)
+            continue
+        if text[i] not in TIME_FORMAT_LITERALS:
+            raise IntentError('时间格式只能使用 YYYY/MM/DD/HH/mm/ss 和 - / : . 空格')
+        i += 1
+    ranks = [order[t] for t in tokens]
+    if ranks != sorted(ranks):
+        raise IntentError('时间格式顺序不对，应按 YYYY MM DD HH mm ss 排列')
+    date_tokens = {'YYYY', 'MM', 'DD'}
+    time_tokens = {'HH', 'mm', 'ss'}
+    has_date = bool(date_tokens & set(tokens))
+    has_time = bool(time_tokens & set(tokens))
+    if has_date and date_tokens - set(tokens):
+        raise IntentError('时间格式的日期部分要写全 YYYY MM DD')
+    if has_time and not {'HH', 'mm'} <= set(tokens):
+        raise IntentError('时间格式的时间部分至少要写 HH mm（秒 ss 可选）')
+    if not has_date and not has_time:
+        raise IntentError('时间格式至少要包含日期或时间')
+    return has_date, has_time
+
+
+def _time_rule(raw):
+    """校验时间条件：规则 / 格式 / 最近分钟数 / 容差 / 可选时区。"""
+    if not isinstance(raw, dict):
+        raise IntentError('时间条件缺少规则配置')
+    mode = str(raw.get('mode') or '').strip()
+    if mode not in TIME_MODES:
+        raise IntentError('时间规则只能是：格式正确 / 今天 / 最近 N 分钟')
+    raw_fmt = raw.get('format')
+    fmt = re.sub(r'\s+', ' ', str(DEFAULT_TIME_FORMAT if raw_fmt is None else raw_fmt)).strip()
+    has_date, _ = _time_format_info(fmt)
+    if mode in ('today', 'recent') and not has_date:
+        raise IntentError('「%s」需要带年月日的时间格式'
+                          % ('今天' if mode == 'today' else '最近 N 分钟'))
+    out = {'mode': mode, 'format': fmt}
+    if mode == 'recent':
+        out['minutes'] = _bounded_int(raw.get('minutes'), 1, 1, MAX_TIME_MINUTES, '最近分钟数')
+        out['tolerance'] = _bounded_int(raw.get('tolerance'), 60, 0, MAX_TIME_TOLERANCE, '容差秒数')
+    tz = str(raw.get('timezone') or '').strip()
+    if tz:
+        if tz.upper() == 'UTC':
+            out['timezone'] = 'UTC'
+        else:
+            m = re.match(r'^([+-])(\d{1,2})(?::?(\d{2}))?$', tz)
+            if not m:
+                raise IntentError('时区只能留空（本机）、UTC 或 +08:00 这样的偏移')
+            hours = int(m.group(2))
+            minutes = int(m.group(3) or 0)
+            if minutes > 59 or hours > 14 or (hours == 14 and minutes > 0):
+                raise IntentError('时区偏移超出范围')
+            out['timezone'] = '%s%02d:%02d' % (m.group(1), hours, minutes)
+    return out
+
+
 def _row_match_fields(obj):
     """校验「表格行断言」的表格与列条件。
 
@@ -166,24 +259,35 @@ def _row_match_fields(obj):
     for raw in raw_columns:
         if not isinstance(raw, dict):
             raise IntentError('列条件格式不对')
-        value = str(raw.get('value') or '').strip()
-        if not value:
-            raise IntentError('每列都要填期望值')
-        if len(value) > MAX_CELL_VALUE:
-            raise IntentError('期望值太长（最多 %d 字）' % MAX_CELL_VALUE)
         try:
             index = int(raw.get('index'))
         except (TypeError, ValueError):
             index = -1
         if index < 0:
             raise IntentError('列条件缺少列位置，请重新拾取表格')
-        # 面板只产 contains；值里带 * / ? 就是通配。存下来是为了生成端和回放端
+        header = str(raw.get('header') or '').strip()[:60]
+        # 时间条件不填期望值：判定口径是运行时的「现在」，录下来的时间戳不能写死。
+        if raw.get('op') == 'time':
+            columns.append({
+                'header': header,
+                'index': index,
+                'value': '',
+                'op': 'time',
+                'time': _time_rule(raw.get('time')),
+            })
+            continue
+        value = str(raw.get('value') or '').strip()
+        if not value:
+            raise IntentError('每列都要填期望值')
+        if len(value) > MAX_CELL_VALUE:
+            raise IntentError('期望值太长（最多 %d 字）' % MAX_CELL_VALUE)
+        # 面板产 contains；值里带 * / ? 就是通配。存下来是为了生成端和回放端
         # 不必各自再猜一遍（也方便以后加 equals）。
         op = raw.get('op')
-        if op not in CELL_MATCHES:
+        if op not in TEXT_CELL_MATCHES:
             op = 'glob' if ('*' in value or '?' in value) else 'contains'
         columns.append({
-            'header': str(raw.get('header') or '').strip()[:60],
+            'header': header,
             'index': index,
             'value': value,
             'op': op,

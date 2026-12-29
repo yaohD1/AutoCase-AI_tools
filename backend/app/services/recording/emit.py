@@ -124,6 +124,8 @@ FRAMEWORK_RULES = {
         '- 表格行断言（intent.type 为 row_match，步骤里带 row_assert）：断言的是'
         '「表格里同一行多列同时成立」，不是某个元素的文字。\n'
         '  · 立即判定：原样写 row_assert.call。不要改行定位变量、表头、列序号，也不要调换条件顺序。\n'
+        '    条件里的时间列（op=time 的字典）已按动态规则拼好，必须原样照抄：'
+        '不要改写成录制时的时间戳，也不要自己拼日期字符串或换成其他关键字。\n'
         '  · 带最长等待且 intent.reload 为 false：原样写 row_assert.wait_call。\n'
         '  · intent.reload 为 true：按上面的轮询规则写 Wait Until Keyword Succeeds ... Reload And Check，'
         'Reload And Check 里只放 Reload Page 和 row_assert.call（不要再写 timeout）。\n'
@@ -267,6 +269,8 @@ FRAMEWORK_RULES = {
         '  · 从平台生成的 utils/table 导入：`import { assertTableRow, tableRowMatches } from \'./utils/table\';`\n'
         '  · 立即判定：原样写 row_assert.call；带 timeout 且不刷新：原样写 row_assert.wait_call。'
         '不要改写选择器、条件、列序号、scope 或行号窗口。\n'
+        '  · 条件里的时间列（op 为 "time" 的对象）已按动态规则拼好，必须原样照抄：'
+        '不要改写成录制时的时间戳，也不要自己拼日期字符串。\n'
         '  · reload 为 true：\n'
         '    await expect.poll(async () => { await page.reload(); return <row_assert.matches_call>; },'
         ' { timeout: <intent.timeout 毫秒>, intervals: [<intent.interval 毫秒，缺省 5000>] }).toBe(true);\n'
@@ -473,11 +477,33 @@ def _row_assert_payload(step, framework, locator_var=None):
         # 连续空格在 Robot 里是分隔符，值里带两个空格会把一个参数劈成两半。
         return ' '.join(str(text or '').split())
 
-    pairs = [[flat(c.get('header')), int(c.get('index') or 0), flat(c.get('value'))]
-             for c in columns]
+    # 文本列沿用三元组（旧脚本和提示词都按这个形状）；时间列是字典条件：
+    # 判定在回放时按当前时间做，不把录制那一刻的时间戳写死进脚本。
+    pairs = []
+    for c in columns:
+        header = flat(c.get('header'))
+        index = int(c.get('index') or 0)
+        if c.get('op') == 'time':
+            rule = c.get('time') or {}
+            time_out = {'mode': rule.get('mode') or 'recent',
+                        'format': rule.get('format') or 'YYYY-MM-DD HH:mm:ss'}
+            if time_out['mode'] == 'recent':
+                time_out['minutes'] = int(rule.get('minutes') or 1)
+                time_out['tolerance'] = int(rule.get('tolerance') or 0)
+            if rule.get('timezone'):
+                time_out['timezone'] = rule.get('timezone')
+            pairs.append({'header': header, 'index': index, 'op': 'time', 'time': time_out})
+        else:
+            pairs.append([header, index, flat(c.get('value'))])
     if framework == RF_FRAMEWORK:
         rows = locator_var or ('css=' + (table.get('rows_selector') or ''))
-        cond = '[%s]' % ', '.join('(%r, %d, %r)' % (h, i, v) for h, i, v in pairs)
+
+        def rf_condition(item):
+            if isinstance(item, dict):
+                return repr(item)
+            return repr(tuple(item))
+
+        cond = '[%s]' % ', '.join(rf_condition(item) for item in pairs)
         base = 'Assert Table Row    %s    %s    scope=%s' % (rows, cond, scope)
         if scope_rows:
             base += '    row_range=%s' % scope_rows
@@ -1316,12 +1342,18 @@ def _plan_step(step):
         intent = step['intent']
         if intent.get('type') == 'row_match':
             # 规划只需要「要断哪几列、断成什么」，行定位和表头清单是生成阶段的事。
+            plan_columns = []
+            for col in (intent.get('columns') or []):
+                entry = {'header': col.get('header'), 'value': col.get('value')}
+                if col.get('op') == 'time':
+                    entry['op'] = 'time'
+                    entry['time'] = col.get('time')
+                plan_columns.append(entry)
             item['intent'] = {
                 'type': 'row_match',
                 'scope': intent.get('scope'),
                 'scope_rows': intent.get('scope_rows'),
-                'columns': [{'header': c.get('header'), 'value': c.get('value')}
-                            for c in (intent.get('columns') or [])],
+                'columns': plan_columns,
                 'timeout': intent.get('timeout'),
             }
         else:

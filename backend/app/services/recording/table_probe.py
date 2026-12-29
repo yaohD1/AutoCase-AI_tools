@@ -25,6 +25,8 @@ class TableProbeError(ValueError):
 # 截断（省略号）是 CSS 行为，innerText 仍是全文，所以「包含」匹配不受影响。
 MATCH_JS = r"""
 (args) => {
+  // 时间条件按「运行时的现在」判断；nowMs 只给测试注入假时钟用，正式调用不传。
+  const nowMs = Number.isFinite(args.nowMs) ? args.nowMs : Date.now();
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const CELL_SEL = 'td, th, [role="gridcell"], [role="cell"]';
   const cellsOf = (row) => {
@@ -92,6 +94,129 @@ MATCH_JS = r"""
     return t.toLowerCase().indexOf(v.toLowerCase()) >= 0;
   };
 
+  // ---- 动态时间条件：解析单元格时间，再和运行时的「现在」比较 ----
+  // 只认 YYYY/MM/DD/HH/mm/ss 这几个 token；日期三个一组、时间三个一组，写全才认。
+  const FORMAT_TOKENS = ['YYYY', 'MM', 'DD', 'HH', 'mm', 'ss'];
+  const FORMAT_LITERALS = '-/: .T';
+  const compileFormat = (fmt) => {
+    const s = String(fmt || '');
+    if (!s || s.length > 32) return null;
+    let i = 0;
+    let body = '^';
+    const tokens = [];
+    while (i < s.length) {
+      let token = null;
+      for (const t of FORMAT_TOKENS) {
+        if (s.substr(i, t.length) === t) { token = t; break; }
+      }
+      if (token) {
+        if (tokens.indexOf(token) >= 0) return null;
+        tokens.push(token);
+        body += token === 'YYYY' ? '(\\d{4})' : '(\\d{2})';
+        i += token.length;
+        continue;
+      }
+      const ch = s.charAt(i);
+      if (FORMAT_LITERALS.indexOf(ch) < 0) return null;
+      body += escapeRe(ch);
+      i += 1;
+    }
+    body += '$';
+    const hasDate = tokens.indexOf('YYYY') >= 0 && tokens.indexOf('MM') >= 0 && tokens.indexOf('DD') >= 0;
+    const hasTime = tokens.indexOf('HH') >= 0 && tokens.indexOf('mm') >= 0;
+    const anyDate = tokens.indexOf('YYYY') >= 0 || tokens.indexOf('MM') >= 0 || tokens.indexOf('DD') >= 0;
+    const anyTime = tokens.indexOf('HH') >= 0 || tokens.indexOf('mm') >= 0 || tokens.indexOf('ss') >= 0;
+    if ((anyDate && !hasDate) || (anyTime && !hasTime)) return null;
+    if (!hasDate && !hasTime) return null;
+    return { re: new RegExp(body), tokens: tokens, hasDate: hasDate, hasTime: hasTime };
+  };
+  const parseTime = (text, fmt) => {
+    const compiled = compileFormat(fmt);
+    if (!compiled) return { ok: false, reason: '时间格式配置无效' };
+    const m = compiled.re.exec(text);
+    if (!m) return { ok: false, reason: '不符合时间格式 ' + fmt };
+    const vals = {};
+    compiled.tokens.forEach((t, idx) => { vals[t] = parseInt(m[idx + 1], 10); });
+    if (compiled.hasDate) {
+      if (vals.MM < 1 || vals.MM > 12 || vals.DD < 1 || vals.DD > 31) {
+        return { ok: false, reason: '不是合法日期' };
+      }
+      const probe = new Date(Date.UTC(vals.YYYY, vals.MM - 1, vals.DD));
+      if (probe.getUTCFullYear() !== vals.YYYY || probe.getUTCMonth() !== vals.MM - 1 ||
+          probe.getUTCDate() !== vals.DD) {
+        return { ok: false, reason: '不是合法日期' };
+      }
+    }
+    if (compiled.hasTime) {
+      if (vals.HH > 23 || vals.mm > 59 || vals.ss > 59) {
+        return { ok: false, reason: '不是合法时间' };
+      }
+    }
+    return { ok: true, hasDate: compiled.hasDate,
+             year: vals.YYYY || 0, month: vals.MM || 0, day: vals.DD || 0,
+             hour: vals.HH || 0, minute: vals.mm || 0, second: vals.ss || 0 };
+  };
+  const tzOffset = (tz) => {
+    const s = String(tz || '').trim();
+    if (!s) return null;
+    if (s.toUpperCase() === 'UTC') return 0;
+    const m = /^([+-])(\d{2}):(\d{2})$/.exec(s);
+    if (!m) return NaN;
+    const total = parseInt(m[2], 10) * 60 + parseInt(m[3], 10);
+    return m[1] === '-' ? -total : total;
+  };
+  const pad2 = (n) => (n < 10 ? '0' : '') + n;
+  const nowParts = (ms, offset) => {
+    const d = offset === null ? new Date(ms) : new Date(ms + offset * 60000);
+    return {
+      year: offset === null ? d.getFullYear() : d.getUTCFullYear(),
+      month: (offset === null ? d.getMonth() : d.getUTCMonth()) + 1,
+      day: offset === null ? d.getDate() : d.getUTCDate(),
+      hour: offset === null ? d.getHours() : d.getUTCHours(),
+      minute: offset === null ? d.getMinutes() : d.getUTCMinutes(),
+      second: offset === null ? d.getSeconds() : d.getUTCSeconds(),
+    };
+  };
+  const dateText = (p) => p.year + '-' + pad2(p.month) + '-' + pad2(p.day);
+  const stampText = (p) => dateText(p) + ' ' + pad2(p.hour) + ':' + pad2(p.minute) + ':' + pad2(p.second);
+  const epochOf = (p, offset) => {
+    if (offset === null) {
+      return new Date(p.year, p.month - 1, p.day, p.hour, p.minute, p.second).getTime();
+    }
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - offset * 60000;
+  };
+  const timeHit = (text, cfg, now) => {
+    const conf = cfg || {};
+    const mode = conf.mode || 'recent';
+    const fmt = conf.format || 'YYYY-MM-DD HH:mm:ss';
+    const parsed = parseTime(text, fmt);
+    if (!parsed.ok) return { ok: false, reason: parsed.reason };
+    if (mode === 'format') return { ok: true };
+    const offset = tzOffset(conf.timezone);
+    if (Number.isNaN(offset)) return { ok: false, reason: '时区配置无效' };
+    if (!parsed.hasDate) return { ok: false, reason: '该规则需要带年月日的格式' };
+    const nowAt = nowParts(now, offset);
+    if (mode === 'today') {
+      if (parsed.year === nowAt.year && parsed.month === nowAt.month && parsed.day === nowAt.day) {
+        return { ok: true };
+      }
+      return { ok: false, reason: '不是今天（当前日期 ' + dateText(nowAt) + '）' };
+    }
+    if (mode === 'recent') {
+      const minutes = Number(conf.minutes) > 0 ? Number(conf.minutes) : 1;
+      const tolerance = Number.isFinite(Number(conf.tolerance)) && Number(conf.tolerance) >= 0
+        ? Number(conf.tolerance) : 0;
+      const ts = epochOf(parsed, offset);
+      const lo = now - (minutes * 60 + tolerance) * 1000;
+      const hi = now + tolerance * 1000;
+      if (ts >= lo && ts <= hi) return { ok: true };
+      const why = ts > hi ? '超出当前时间' : '早于窗口';
+      return { ok: false, reason: '不在最近 ' + minutes + ' 分钟内（' + why + '，当前 ' +
+        stampText(nowAt) + '，允许误差 ' + tolerance + ' 秒）' };
+    }
+    return { ok: false, reason: '未知的时间规则 ' + mode };
+  };
+
   // 行范围：any 全部 / first 只要第一行 / custom 按「第 N 行」或「第 N~M 行」取窗口。
   // 下标一律用绝对行号：命中后报的「第几行」必须跟表格里数出来的一致，
   // 否则从第 3 行开始取窗口时，第 3 行会被说成第 1 行。
@@ -108,19 +233,41 @@ MATCH_JS = r"""
       to = Math.min(b, rowEls.length);
     }
   }
+  let nearMiss = null;
   const sample = [];
   for (let i = from; i < to; i++) {
     const cells = cellsOf(rowEls[i]);
     const vals = indices.map((idx) => (cells[idx] ? clean(cells[idx].innerText) : ''));
     if (sample.length < 3) sample.push({ at: i + 1, cells: vals });
-    if (indices.every((idx, k) => hit(vals[k], columns[k].value))) {
+    let textOk = true;
+    let timeFail = null;
+    for (let k = 0; k < columns.length; k++) {
+      const col = columns[k] || {};
+      if (col.op === 'time') {
+        const res = timeHit(vals[k], col.time, nowMs);
+        if (!res.ok && !timeFail) {
+          timeFail = {
+            header: col.header || ('第 ' + (indices[k] + 1) + ' 列'),
+            value: vals[k],
+            reason: res.reason,
+          };
+        }
+      } else if (!hit(vals[k], col.value)) {
+        textOk = false;
+      }
+    }
+    if (textOk && !timeFail) {
       return { ok: true, index: i, row: vals, from: from + 1, to: to,
                cells: cells.map((c) => clean(c.innerText)).slice(0, 8),
                total: rowEls.length, headers: headerTexts, indices: indices };
     }
+    if (textOk && timeFail && !nearMiss) {
+      nearMiss = { at: i + 1, header: timeFail.header, value: timeFail.value,
+                   reason: timeFail.reason, cells: vals };
+    }
   }
   return { ok: false, total: rowEls.length, headers: headerTexts,
-           indices: indices, from: from + 1, to: to, sample: sample };
+           indices: indices, from: from + 1, to: to, sample: sample, nearMiss: nearMiss };
 }
 """
 
@@ -339,6 +486,31 @@ def _sample_text(row):
     return str(row)
 
 
+def time_rule_text(rule):
+    """把时间规则写成一句人话，报错和平台预演共用。"""
+    rule = rule or {}
+    mode = rule.get('mode') or 'recent'
+    fmt = rule.get('format') or 'YYYY-MM-DD HH:mm:ss'
+    if mode == 'format':
+        text = '符合时间格式 %s' % fmt
+    elif mode == 'today':
+        text = '是今天（格式 %s）' % fmt
+    else:
+        text = '在最近 %d 分钟内（格式 %s，允许误差 %d 秒）' % (
+            int(rule.get('minutes') or 1), fmt, int(rule.get('tolerance') or 0))
+    tz = rule.get('timezone')
+    if tz:
+        text += '，时区 %s' % tz
+    return text
+
+
+def condition_text(col):
+    """单列条件的说明：文本列沿用「包含」，时间列说明动态规则。"""
+    if (col or {}).get('op') == 'time':
+        return time_rule_text((col or {}).get('time'))
+    return '包含 %s' % ((col or {}).get('value') or '')
+
+
 def check(frame, intent):
     """判断这条行断言此刻是否成立，返回 verify 统一口径的结果。"""
     table = intent.get('table') or {}
@@ -347,11 +519,16 @@ def check(frame, intent):
         raise TableProbeError('这条断言缺少表格行定位，请重新拾取表格')
     columns = []
     for col in (intent.get('columns') or []):
-        columns.append({
+        item = {
             'header': col.get('header') or '',
             'index': int(col.get('index') or 0),
             'value': col.get('value') or '',
-        })
+        }
+        if col.get('op'):
+            item['op'] = col.get('op')
+        if col.get('op') == 'time':
+            item['time'] = col.get('time') or {}
+        columns.append(item)
     if not columns:
         raise TableProbeError('这条断言没有列条件')
     args = {
@@ -367,8 +544,9 @@ def check(frame, intent):
         raise TableProbeError('在当前页面上查表格失败：%s' % exc)
     if not isinstance(raw, dict):
         raise TableProbeError('在当前页面上查表格失败：页面没有返回结果')
-    expected = '；'.join('%s 包含 %s' % (c['header'] or ('第 %d 列' % (c['index'] + 1)), c['value'])
-                        for c in columns)
+    expected = '；'.join('%s %s' % (
+        c['header'] or ('第 %d 列' % (c['index'] + 1)), condition_text(c))
+        for c in columns)
     if raw.get('ok'):
         # 实际值给整行：只回被断言那两列的话，用户看不出「这一行是不是我要的那条」。
         cells = raw.get('cells') or raw.get('row') or []
@@ -394,6 +572,11 @@ def check(frame, intent):
                 raw.get('total'), span or '自定义')
         elif span:
             detail += '（行范围：%s）' % span
+        near = raw.get('nearMiss')
+        if isinstance(near, dict):
+            detail += '；最接近的第 %s 行「%s」= "%s"：%s' % (
+                near.get('at') or '?', near.get('header') or '',
+                near.get('value') or '', near.get('reason') or '')
         sample = raw.get('sample') or []
         if sample:
             detail += '；看到 %d 行：%s' % (
