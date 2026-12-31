@@ -153,9 +153,12 @@ tools/live_*.py
 tools/shot_*.py
 
 # screenshots/ 下的日常验证截图（界面调试、dock 拼接等）：
-# 只是开发时对照用，不跟代码走；只放行 README 实际引用的三张。
+# 只是开发时对照用，不跟代码走；只放行 README 实际引用的图。
 # 别的图确实要进仓库就 git add -f screenshots/xxx.png。
 screenshots/*.png
 !screenshots/home.png
 !screenshots/cases.png
-!screenshots/export.png
+!screenshots/recording-records.png
+!screenshots/run-report.png
+!screenshots/debug.png
+!screenshots/debug-dock.png

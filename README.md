@@ -75,19 +75,30 @@ AutoCase 是一个本地运行的测试自动化工作台，把「想测什么�
 
 ## 界面预览
 
+以下截图来自当前开发版本（截图中的内网地址已做模糊处理）。
+
 <p align="center">
-  <img src="screenshots/home.png" alt="首页：上传设计图并生成测试用例" width="49%">
-  <img src="screenshots/cases.png" alt="用例列表与审批" width="49%">
+  <img src="screenshots/home.png" alt="首页：上传原型图并配置生成参数" width="49%">
+  <img src="screenshots/cases.png" alt="用例审批：左侧原型图，右侧测试步骤与预期结果" width="49%">
 </p>
 <p align="center">
-  <sub>左：上传设计图 / 文档，选择项目与模型；右：用例列表、审批与导出 XMind</sub>
+  <sub>左：首页，上传设计图 / 文档并选择项目与模型；右：用例审批，对照原型逐条核对步骤与预期</sub>
 </p>
 
 <p align="center">
-  <img src="screenshots/export.png" alt="XMind 思维导图导出结果" width="78%">
+  <img src="screenshots/recording-records.png" alt="录制记录：录制草稿列表与步骤明细" width="49%">
+  <img src="screenshots/run-report.png" alt="执行报告：失败明细、步骤耗时与 AI 分析入口" width="49%">
 </p>
 <p align="center">
-  <sub>按「模块 → 测试点 → 用例」结构导出的 XMind 思维导图</sub>
+  <sub>左：录制记录，查看录制草稿与步骤明细；右：执行报告，失败步骤、截图与 AI 分析入口</sub>
+</p>
+
+<p align="center">
+  <img src="screenshots/debug.png" alt="逐步调试页：失败横幅、代码行与步骤列表" width="49%">
+  <img src="screenshots/debug-dock.png" alt="拼接式调试栏：窄轨步骤列表与代码区" width="49%">
+</p>
+<p align="center">
+  <sub>左：逐步调试页，失败横幅与源码定位；右：拼接式调试栏，窄轨步骤 + 代码区</sub>
 </p>
 
 ## 快速开始
