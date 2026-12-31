@@ -546,6 +546,145 @@ class _ActionSession:
         pass
 
 
+class _AiPickSession:
+    """只回答「AI 选取」接口的假会话。"""
+
+    def __init__(self, browser_open=True, framework='playwright-ts'):
+        self.browser_open = browser_open
+        self.framework = framework
+        self.seen = {}
+        self.context = {
+            'step': {'no': 1, 'type': 'click', 'label': '点击', 'value': ''},
+            'target': {'alias': '登录按钮', 'page': None, 'snapshot': {'tag': 'button', 'text': '登录'}},
+            'framework': framework,
+            'page_url': 'http://example.com/login',
+            'page_title': '登录',
+            'current': {'desc': "getByRole('button', { name: '登录' })", 'kind': 'role', 'mode': 'unique'},
+            'candidates': [
+                {'id': 1, 'kind': 'role', 'desc': "getByRole('button', { name: '登录' })",
+                 'live_count': 1, 'recorded_count': 1, 'relation': 'self', 'recorded_nth': None, 'matches': []},
+                {'id': 2, 'kind': 'text', 'desc': "getByText('登录')",
+                 'live_count': 2, 'recorded_count': 2, 'relation': 'self', 'recorded_nth': 2,
+                 'matches': [{'n': 1, 'text': '登录'}, {'n': 2, 'text': '登录'}]},
+            ],
+        }
+        self.context_error = None
+
+    def snapshot(self):
+        return {'browser_open': self.browser_open, 'steps': []}
+
+    def ai_locator_context(self, no, framework):
+        self.seen['context'] = (no, framework)
+        if self.context_error is not None:
+            raise self.context_error
+        return self.context
+
+    def set_chosen(self, no, desc, index):
+        self.seen['chosen'] = (no, desc, index)
+        return {'steps': [], 'chosen': desc, 'chosen_index': index}
+
+    def dispose(self, timeout=None):
+        pass
+
+
+class AiPickRoutesTest(unittest.TestCase):
+    """定位详情「AI 选取」：只在手动调用时校验候选并写入 chosen。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_app()
+        cls.app.config['TESTING'] = True
+        cls.client = cls.app.test_client()
+
+    def setUp(self):
+        RecordingSession._current = None
+
+    def tearDown(self):
+        RecordingSession._current = None
+
+    def _session(self, **kwargs):
+        session = _AiPickSession(**kwargs)
+        RecordingSession._current = session
+        return session
+
+    def _post(self, body=None):
+        return self.client.post('/api/automation/recording/steps/1/ai-pick', json=body or {})
+
+    def test_without_session_is_not_found(self):
+        r = self._post({'model': 'volcengine-plan/deepseek-v4-flash'})
+        self.assertEqual(r.status_code, 404)
+
+    def test_browser_closed_is_conflict(self):
+        self._session(browser_open=False)
+        r = self._post({'model': 'volcengine-plan/deepseek-v4-flash'})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn('浏览器', r.get_json()['error'])
+
+    def test_requires_model(self):
+        self._session()
+        r = self._post({})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('模型', r.get_json()['error'])
+        # 只填 provider 没填模型名也不行
+        r = self._post({'model': 'volcengine-plan'})
+        self.assertEqual(r.status_code, 400)
+
+    def test_success_writes_chosen_and_returns_reason(self):
+        from app.routes import recording as recording_routes
+        session = self._session(framework='robot-selenium')
+        with mock.patch.object(recording_routes, '_ask_text',
+                               return_value='{"id": 2, "nth": 2, "reason": "第二个才是登录按钮"}') as ask:
+            r = self._post({'model': 'volcengine-plan/deepseek-v4-flash', 'framework': 'robot-selenium'})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        data = r.get_json()
+        self.assertEqual(session.seen['context'], (1, 'robot-selenium'))
+        self.assertEqual(session.seen['chosen'], (1, "getByText('登录')", 1))
+        self.assertEqual(data['ai_pick']['desc'], "getByText('登录')")
+        self.assertEqual(data['ai_pick']['index'], 1)
+        self.assertEqual(data['ai_pick']['nth'], 2)
+        self.assertEqual(data['ai_pick']['reason'], '第二个才是登录按钮')
+        self.assertEqual(data['ai_pick']['model'], 'volcengine-plan/deepseek-v4-flash')
+        # 模型调用带上了选中的模型、系统提示和候选上下文
+        self.assertEqual(ask.call_args[0][1], 'volcengine-plan/deepseek-v4-flash')
+        self.assertIn('"live_count": 2', ask.call_args[0][3])
+
+    def test_framework_falls_back_to_session(self):
+        from app.routes import recording as recording_routes
+        session = self._session(framework='robot-selenium')
+        with mock.patch.object(recording_routes, '_ask_text',
+                               return_value='{"id": 1, "reason": "角色定位唯一"}'):
+            r = self._post({'model': 'volcengine-plan/deepseek-v4-flash'})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(session.seen['context'], (1, 'robot-selenium'))
+        self.assertIsNone(session.seen['chosen'][2])
+
+    def test_unparseable_reply_is_rejected_without_writing_chosen(self):
+        from app.routes import recording as recording_routes
+        session = self._session()
+        with mock.patch.object(recording_routes, '_ask_text', return_value='我觉得第一条好'):
+            r = self._post({'model': 'volcengine-plan/deepseek-v4-flash'})
+        self.assertEqual(r.status_code, 422)
+        self.assertIn('没有返回可用', r.get_json()['error'])
+        self.assertNotIn('chosen', session.seen)
+
+    def test_context_error_is_conflict(self):
+        from app.services.recording.session import RecordingError
+        session = self._session()
+        session.context_error = RecordingError('当前页面上没有命中的候选，无法让 AI 选取')
+        r = self._post({'model': 'volcengine-plan/deepseek-v4-flash'})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn('没有命中', r.get_json()['error'])
+
+    def test_model_failure_is_bad_gateway(self):
+        from app.routes import recording as recording_routes
+        session = self._session()
+        with mock.patch.object(recording_routes, '_ask_text', side_effect=RuntimeError('超时')):
+            r = self._post({'model': 'volcengine-plan/deepseek-v4-flash'})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn('AI 选取失败', r.get_json()['error'])
+        self.assertNotIn('chosen', session.seen)
+
+
 class LocalActionRoutesTest(unittest.TestCase):
     """「只收拢不入库」与 AI 起名的接口契约。"""
 

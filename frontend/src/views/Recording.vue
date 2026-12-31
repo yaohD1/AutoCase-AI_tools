@@ -722,9 +722,6 @@
                放进头里恒在视线内，也不吃步骤区的高度。 -->
           <div v-if="replayVisible" :class="['replay-scope', 'is-' + (replay.status || 'running')]">
             <span class="replay-scope-dot"></span>
-            <!-- 为什么这次 goto 落到了登录页、上次直接进首页：全量回放前清了被测站点的
-                 登录态。不说这一句，用户会以为站点行为变了。 -->
-            <span v-if="replayReset.length" class="replay-scope-tag" :title="replayResetText">已清登录态</span>
             <template v-if="replayRunning">
               <span class="replay-scope-text">
                 回放中 · 第 {{ replay.current || 0 }} 步，共 {{ steps.length }} 步
@@ -825,23 +822,48 @@
               {{ paused ? '继续' : '暂停' }}
             </el-button>
             <!-- 即时回放：在同一个录制窗口里跑，失败停在那一步、不关浏览器。
-                 这是和「调试回放」页的根本区别——那边另起浏览器出报告，这边留着现场改。 -->
-            <el-button
-              v-if="isRecording && !panelFloat"
-              :type="replayRunning || replayStopping ? 'warning' : 'default'"
-              :plain="replayRunning || replayStopping"
-              :icon="replayRunning || replayStopping ? VideoPause : CaretRight"
-              :disabled="replayStopping || (!replayRunning && !canReplayHere)"
-              :loading="replayStarting || replayStopping"
-              :title="replayStopping
-                ? '正在等当前这一步结束（最长 10 秒）'
-                : (replayRunning
-                    ? '停下这次回放，浏览器停在当前页面'
-                    : '清掉被测站点的登录态，在当前录制窗口里从第 1 步跑一遍；失败停在原地，可以直接改定位或补一步')"
-              @click="replayRunning ? stopReplay() : replayFresh()"
-            >
-              {{ replayStopping ? '正在停止…' : (replayRunning ? '停止回放' : '即时回放') }}
-            </el-button>
+                 这是和「调试回放」页的根本区别——那边另起浏览器出报告，这边留着现场改。
+                 右侧小箭头选回放速度：只控制步骤之间停多久，方便人眼看清楚，不改断言超时。 -->
+            <span v-if="isRecording && !panelFloat" class="replay-control">
+              <el-button
+                :type="replayRunning || replayStopping ? 'warning' : 'default'"
+                :plain="replayRunning || replayStopping"
+                :icon="replayRunning || replayStopping ? VideoPause : CaretRight"
+                :disabled="replayStopping || (!replayRunning && !canReplayHere)"
+                :loading="replayStarting || replayStopping"
+                :title="replayStopping
+                  ? '正在等当前这一步结束（最长 10 秒）'
+                  : (replayRunning
+                      ? '停下这次回放，浏览器停在当前页面'
+                      : `清掉被测站点的登录态，在当前录制窗口里从第 1 步跑一遍；失败停在原地，可以直接改定位或补一步（当前速度：${replaySpeedLabel}）`)"
+                @click="replayRunning ? stopReplay() : replayFresh()"
+              >
+                {{ replayStopping ? '正在停止…' : (replayRunning ? '停止回放' : '即时回放') }}
+              </el-button>
+              <el-dropdown
+                trigger="click"
+                placement="bottom-end"
+                :disabled="replayRunning || replayStarting || replayStopping"
+                @command="setReplaySpeed"
+              >
+                <button
+                  type="button"
+                  class="replay-speed-btn"
+                  :title="`回放速度：${replaySpeedLabel}（点箭头切换）`"
+                  :disabled="replayRunning || replayStarting || replayStopping"
+                  aria-label="选择回放速度"
+                >▾</button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item
+                      v-for="item in REPLAY_SPEEDS"
+                      :key="item.value"
+                      :command="item.value"
+                    >{{ replaySpeed === item.value ? '✓ ' : '　' }}{{ item.label }}</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </span>
             <!-- 拾取元素从这一排拿掉了：换元素走步骤行里的「编辑」，顶部「更多」菜单里
                  也还留着一个入口。工具栏少一格，按钮正好排成三列。 -->
             <el-button v-if="canCloseBrowser" :icon="Close" :loading="closingBrowser" title="关闭被测浏览器，结束这次录制" @click="closeBrowser">关闭浏览器</el-button>
@@ -3787,11 +3809,26 @@
               </template>
             </div>
 
-            <!-- 手动指定过就必须留一个出口：挑错一次不该逼人重新拾取，
-                 重新拾取会换别名，后面引用它的断言全要改。 -->
-            <div v-if="locDetail.data.chosen" class="ld-chosen">
-              <span class="ld-chosen-text">这一步的定位是你手动指定的</span>
-              <button type="button" class="ld-reset" @click="resetCandidate">恢复自动挑选</button>
+            <!-- 只在手动点按钮时调用 AI：不自动触发，避免录制时频繁调模型。
+                 模型只从当前页面实时命中的候选里选，结果仍按「手动选定」写入。 -->
+            <div class="ld-ai-row">
+              <span class="ld-ai-text">
+                <template v-if="locAiPick && locAiPick.desc === locDetail.data.chosen">这一步的定位是 AI 选取的</template>
+                <template v-else-if="locDetail.data.chosen">这一步的定位是你手动指定的</template>
+                <template v-else>当前定位由规则自动挑选，可让 AI 重新选一条</template>
+              </span>
+              <div class="ld-ai-actions">
+                <button
+                  type="button"
+                  class="ld-ai-btn"
+                  :disabled="!canAiPick || locAiPicking"
+                  :title="aiPickTitle"
+                  @click="aiPickCandidate"
+                >{{ locAiPicking ? 'AI 选取中…' : 'AI 选取' }}</button>
+              </div>
+            </div>
+            <div v-if="locAiPick" class="ld-ai-note">
+              <b>AI 选取理由：</b>{{ locAiPick.reason }}
             </div>
           </div>
 
@@ -4121,53 +4158,186 @@
       <template #header>
         <div class="aiop-head">
           <span class="aiop-title">AI 执行用例</span>
-          <span class="aiop-sub">原生浏览器工具试跑 · 不写入录制步骤</span>
+          <span class="aiop-sub">原生浏览器工具试跑 · 步骤面板在屏幕右侧（默认收起，点把手展开）</span>
         </div>
       </template>
 
       <div class="aiop-body">
-        <div class="aiop-form">
-          <div class="aiop-field">
-            <div class="aiop-label">测试用例</div>
-            <el-select
-              v-model="aiOp.caseId"
-              filterable
-              clearable
-              :loading="aiOp.loadingCases"
+        <div v-if="!aiOp.runOnly" class="aiop-form">
+          <div class="aiop-mode" role="tablist" aria-label="用例来源">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="aiOp.mode === 'pick'"
+              class="aiop-mode-btn"
+              :class="{ 'is-on': aiOp.mode === 'pick' }"
               :disabled="aiOpRunning"
-              placeholder="搜索并选择一条用例"
-              class="aiop-select"
-            >
-              <el-option
-                v-for="item in aiOp.cases"
-                :key="item.id"
-                :label="aiOpCaseLabel(item)"
-                :value="item.id"
-              >
-                <div class="aiop-option">
-                  <span class="aiop-option-title">{{ item.title }}</span>
-                  <span class="aiop-option-meta">{{ item.module }}<template v-if="item.priority"> · {{ item.priority }}</template></span>
-                </div>
-              </el-option>
-            </el-select>
-            <div v-if="aiOp.casesError" class="aiop-error">{{ aiOp.casesError }}</div>
+              @click="aiOp.mode = 'pick'"
+            >选择已有用例</button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="aiOp.mode === 'custom'"
+              class="aiop-mode-btn"
+              :class="{ 'is-on': aiOp.mode === 'custom' }"
+              :disabled="aiOpRunning"
+              @click="aiOp.mode = 'custom'"
+            >手动编写</button>
           </div>
 
-          <div v-if="aiOpSelectedCase" class="aiop-case">
-            <div v-if="aiOpCasePre" class="aiop-case-row">
-              <span>前置</span><p>{{ aiOpCasePre }}</p>
+          <template v-if="aiOp.mode === 'pick'">
+            <div class="aiop-field">
+              <div class="aiop-label">测试用例</div>
+              <el-select
+                v-model="aiOp.caseId"
+                filterable
+                clearable
+                :loading="aiOp.loadingCases"
+                :disabled="aiOpRunning"
+                placeholder="搜索并选择一条用例"
+                class="aiop-select"
+              >
+                <el-option
+                  v-for="item in aiOp.cases"
+                  :key="item.id"
+                  :label="aiOpCaseLabel(item)"
+                  :value="item.id"
+                >
+                  <div class="aiop-option">
+                    <span class="aiop-option-title">{{ item.title }}</span>
+                    <span class="aiop-option-meta">{{ item.module }}<template v-if="item.priority"> · {{ item.priority }}</template></span>
+                  </div>
+                </el-option>
+              </el-select>
+              <div v-if="aiOp.casesError" class="aiop-error">{{ aiOp.casesError }}</div>
             </div>
-            <div class="aiop-case-row">
-              <span>步骤</span>
-              <ol v-if="aiOpCaseSteps.length">
-                <li v-for="(step, index) in aiOpCaseSteps" :key="index">{{ step }}</li>
-              </ol>
-              <p v-else>（这条用例没有提供步骤）</p>
+
+            <div v-if="aiOpSelectedCase" :class="['aiop-case', { 'is-editing': aiOp.edit.active }]">
+              <template v-if="aiOp.edit.active">
+                <div class="aiop-case-head">
+                  <span class="aiop-case-title">编辑用例</span>
+                </div>
+                <div class="aiop-field">
+                  <div class="aiop-label">用例标题<span class="aiop-req">*</span></div>
+                  <el-input
+                    v-model="aiOp.edit.title"
+                    maxlength="200"
+                    :disabled="aiOp.edit.saving"
+                    placeholder="用例标题"
+                  />
+                </div>
+                <div class="aiop-field">
+                  <div class="aiop-label">前置条件</div>
+                  <el-input
+                    v-model="aiOp.edit.preconditions"
+                    type="textarea"
+                    :rows="2"
+                    resize="vertical"
+                    :disabled="aiOp.edit.saving"
+                    placeholder="可选，例如：已打开登录页并登录成功"
+                  />
+                </div>
+                <div class="aiop-field">
+                  <div class="aiop-label">测试步骤<span class="aiop-req">*</span></div>
+                  <el-input
+                    v-model="aiOp.edit.steps"
+                    type="textarea"
+                    :rows="5"
+                    resize="vertical"
+                    :disabled="aiOp.edit.saving"
+                    placeholder="一行一步"
+                  />
+                </div>
+                <div class="aiop-field">
+                  <div class="aiop-label">预期结果</div>
+                  <el-input
+                    v-model="aiOp.edit.expected"
+                    type="textarea"
+                    :rows="2"
+                    resize="vertical"
+                    :disabled="aiOp.edit.saving"
+                    placeholder="可选，例如：保存成功，列表显示新记录"
+                  />
+                </div>
+                <div v-if="aiOp.edit.error" class="aiop-error">{{ aiOp.edit.error }}</div>
+                <div class="aiop-case-actions">
+                  <el-button size="small" :disabled="aiOp.edit.saving" @click="cancelAiOpCaseEdit">取消</el-button>
+                  <el-button size="small" type="primary" :loading="aiOp.edit.saving" @click="saveAiOpCaseEdit">保存修改</el-button>
+                </div>
+              </template>
+              <template v-else>
+                <div class="aiop-case-head">
+                  <span class="aiop-case-title">用例内容</span>
+                  <button
+                    type="button"
+                    class="aiop-case-edit-btn"
+                    :disabled="aiOpRunning"
+                    @click="startAiOpCaseEdit"
+                  >
+                    <el-icon><EditPen /></el-icon>编辑
+                  </button>
+                </div>
+                <div v-if="aiOpCasePre" class="aiop-case-row">
+                  <span>前置</span><p>{{ aiOpCasePre }}</p>
+                </div>
+                <div class="aiop-case-row">
+                  <span>步骤</span>
+                  <ol v-if="aiOpCaseSteps.length">
+                    <li v-for="(step, index) in aiOpCaseSteps" :key="index">{{ step }}</li>
+                  </ol>
+                  <p v-else>（这条用例没有提供步骤）</p>
+                </div>
+                <div v-if="aiOpCaseExpected" class="aiop-case-row">
+                  <span>预期</span><p>{{ aiOpCaseExpected }}</p>
+                </div>
+              </template>
             </div>
-            <div v-if="aiOpCaseExpected" class="aiop-case-row">
-              <span>预期</span><p>{{ aiOpCaseExpected }}</p>
+          </template>
+
+          <template v-else>
+            <div class="aiop-field">
+              <div class="aiop-label">用例标题<span class="aiop-req">*</span></div>
+              <el-input
+                v-model="aiOp.custom.title"
+                maxlength="200"
+                :disabled="aiOpRunning"
+                placeholder="例如：登录后修改 APN 配置"
+              />
             </div>
-          </div>
+            <div class="aiop-field">
+              <div class="aiop-label">前置条件</div>
+              <el-input
+                v-model="aiOp.custom.preconditions"
+                type="textarea"
+                :rows="2"
+                resize="vertical"
+                :disabled="aiOpRunning"
+                placeholder="可选，例如：已打开登录页并登录成功"
+              />
+            </div>
+            <div class="aiop-field">
+              <div class="aiop-label">测试步骤<span class="aiop-req">*</span></div>
+              <el-input
+                v-model="aiOp.custom.steps"
+                type="textarea"
+                :rows="5"
+                resize="vertical"
+                :disabled="aiOpRunning"
+                placeholder="一行一步，例如：&#10;1. 打开配置管理页面&#10;2. 点击新增按钮&#10;3. 填写名称并保存&#10;4. 确认列表中出现新记录"
+              />
+            </div>
+            <div class="aiop-field">
+              <div class="aiop-label">预期结果</div>
+              <el-input
+                v-model="aiOp.custom.expected"
+                type="textarea"
+                :rows="2"
+                resize="vertical"
+                :disabled="aiOpRunning"
+                placeholder="可选，例如：保存成功，列表显示新记录"
+              />
+            </div>
+          </template>
 
           <div class="aiop-grid">
             <div class="aiop-field">
@@ -4248,8 +4418,19 @@
 
       <template #footer>
         <div class="aiop-foot">
-          <span class="aiop-foot-hint">会打开一个真实浏览器窗口，请留意页面上的 AI 操作。</span>
+          <span class="aiop-foot-hint">{{ aiOp.runOnly ? (aiOpRunning ? 'AI 正在真实浏览器窗口中操作，可在右上角停止。' : '本次执行已结束。') : '会打开一个真实浏览器窗口，请留意页面上的 AI 操作。' }}</span>
           <div class="aiop-foot-actions">
+            <el-button
+              v-if="aiOp.mode === 'custom' && !aiOpRunning && !aiOp.runOnly"
+              size="small"
+              :disabled="!aiOpCanSave"
+              @click="openAiOpSave"
+            >保存为用例</el-button>
+            <el-button
+              v-if="aiOp.runOnly && !aiOpRunning"
+              size="small"
+              @click="aiOp.runOnly = false"
+            >修改用例</el-button>
             <el-button size="small" @click="aiOp.visible = false">关闭</el-button>
             <el-button
               v-if="!aiOpRunning"
@@ -4259,6 +4440,94 @@
               :disabled="!aiOpCanStart"
               @click="startAiOp"
             >{{ aiOp.run ? '重新执行' : '开始执行' }}</el-button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
+
+    <!-- 保存手动编写的用例：必须挂到项目和迭代下；没有时可以直接输入新名称新建。 -->
+    <el-dialog
+      v-model="aiOp.save.visible"
+      class="ai-op-dialog"
+      width="min(480px, calc(100vw - 24px))"
+      align-center
+      append-to-body
+      :close-on-click-modal="false"
+    >
+      <template #header>
+        <div class="aiop-head">
+          <span class="aiop-title">保存为用例</span>
+          <span class="aiop-sub">写入用例库，之后可在「测试用例」里查看和编辑</span>
+        </div>
+      </template>
+
+      <div class="aiop-body">
+        <div class="aiop-field">
+          <div class="aiop-label">所属项目<span class="aiop-req">*</span></div>
+          <el-select
+            v-model="aiOp.save.project"
+            filterable
+            allow-create
+            default-first-option
+            clearable
+            :loading="aiOp.save.loading"
+            :disabled="aiOp.save.saving"
+            placeholder="选择项目，或输入新名称后按回车新建"
+            class="aiop-select"
+            @change="onAiOpSaveProjectChange"
+          >
+            <el-option
+              v-for="item in aiOp.save.projects"
+              :key="item.id"
+              :label="item.name"
+              :value="item.id"
+            />
+          </el-select>
+          <div class="aiop-save-hint">列表里没有？直接输入项目名称并按回车即可新建。</div>
+        </div>
+
+        <div class="aiop-field">
+          <div class="aiop-label">所属迭代<span class="aiop-req">*</span></div>
+          <el-select
+            v-model="aiOp.save.sprint"
+            filterable
+            allow-create
+            default-first-option
+            clearable
+            :loading="aiOp.save.loadingSprints"
+            :disabled="!aiOp.save.project || aiOp.save.saving"
+            placeholder="选择迭代，或输入新名称后按回车新建"
+            class="aiop-select"
+          >
+            <el-option
+              v-for="item in aiOp.save.sprints"
+              :key="item.id"
+              :label="item.name"
+              :value="item.id"
+            />
+          </el-select>
+          <div class="aiop-save-hint">列表里没有？直接输入迭代名称并按回车即可新建。</div>
+        </div>
+
+        <div class="aiop-field">
+          <div class="aiop-label">模块（可选）</div>
+          <el-input
+            v-model="aiOp.save.module"
+            maxlength="100"
+            :disabled="aiOp.save.saving"
+            placeholder="例如：登录、配置管理"
+          />
+        </div>
+
+        <div v-if="aiOp.save.error" class="aiop-error aiop-error-box">{{ aiOp.save.error }}</div>
+      </div>
+
+      <template #footer>
+        <div class="aiop-foot">
+          <span class="aiop-foot-hint">保存后直接出现在测试用例列表，不需要再审批。</span>
+          <div class="aiop-foot-actions">
+            <el-button size="small" :disabled="aiOp.save.saving" @click="aiOp.save.visible = false">取消</el-button>
+            <el-button size="small" type="primary" :loading="aiOp.save.saving" @click="saveAiOpCase">保存</el-button>
           </div>
         </div>
       </template>
@@ -5289,12 +5558,6 @@ const replayStarting = ref(false)
 // 用户不该因为自己收过一次就再也看不到「上次是通过的」。
 const replayDismissed = ref(false)
 const replayVisible = computed(() => !!replay.value && !replayDismissed.value)
-// 这次回放前清掉过哪些站点（后端只在「从第 1 步跑」时清）。有值就说明
-// 登录态是从零开始的：goto 登录页不会再被 SSO 送回首页，后面几步也就跑得下去了。
-const replayReset = computed(() => replay.value?.reset || [])
-const replayResetText = computed(() => (replayReset.value.length
-  ? `回放前清空了 ${replayReset.value.join('、')} 的 cookie 与本地存储，从「没登录」开始跑`
-  : ''))
 // 这次是从第 1 步跑到底，还是「从这步再跑」。只有全跑完才配说「N 步全部通过」，
 // 也只有全跑完才给「去生成任务书」——后半段通过不代表前半段没坏。
 const replayAllPassed = computed(() => {
@@ -5310,6 +5573,19 @@ const replayDoneText = computed(() => {
   const from = Number(replay.value?.from_no) || 1
   return `第 ${from}–${total} 步通过（前 ${from - 1} 步这次没跑）${secs}`
 })
+// 慢速回放：只控制两个用户可见步骤之间的停顿，方便人眼看清操作；不改断言等待和超时。
+const REPLAY_SPEEDS = [
+  { value: 'normal', label: '正常速度', delay: 0 },
+  { value: 'slow', label: '慢速（每步停 0.5 秒）', delay: 500 },
+  { value: 'slower', label: '很慢（每步停 1 秒）', delay: 1000 }
+]
+const replaySpeed = ref('normal')
+const replaySpeedItem = computed(() => REPLAY_SPEEDS.find((item) => item.value === replaySpeed.value) || REPLAY_SPEEDS[0])
+const replaySpeedLabel = computed(() => replaySpeedItem.value.label)
+const replayDelayMs = computed(() => replaySpeedItem.value.delay)
+function setReplaySpeed(value) {
+  if (REPLAY_SPEEDS.some((item) => item.value === value)) replaySpeed.value = value
+}
 // 点了停止到真正停下之间：同步调用没法中断，只能等当前这一步跑完（最长 10s）。
 // 这段时间按钮必须给反馈，否则看起来就是「点了没反应」。
 const replayStopping = ref(false)
@@ -5330,7 +5606,8 @@ async function startReplay(options = {}) {
   // 新的一次回放：上次收起来的结论条要重新出现，否则会以为「这一跑没结果」。
   replayDismissed.value = false
   try {
-    const { data } = await api.startRecordingReplay(options)
+    // 每次开始都带上当前选中的速度：从头跑和从某步续跑都生效。
+    const { data } = await api.startRecordingReplay({ ...options, delay_ms: replayDelayMs.value })
     if (data) applySession(data)
   } catch (error) {
     ElMessage.error(errorText(error))
@@ -6221,11 +6498,31 @@ async function closePeek() {
 // 结论口径由后端和生成脚本共用（emit._locator_info），这里只负责翻译成人话。
 const locDetail = ref({ open: false, loading: false, no: 0, error: '', data: null })
 const locShowCandidates = ref(false)
+// AI 选取只由用户手动点击触发：记录最近一次推荐理由，刷新/手选后清掉。
+const locAiPicking = ref(false)
+const locAiPick = ref(null)
+
+const locAiCandidates = computed(() => (
+  (locDetail.value.data && locDetail.value.data.candidates) || []
+))
+const canAiPick = computed(() => (
+  !!locDetail.value.data
+  && !locDetail.value.loading
+  && !locAiPicking.value
+  && !!String(config.model || '').trim()
+  && locAiCandidates.value.some(row => row && row.count >= 1)
+))
+const aiPickTitle = computed(() => {
+  if (!String(config.model || '').trim()) return '请先在配置里选择模型'
+  if (!locAiCandidates.value.some(row => row && row.count >= 1)) return '当前没有可选的候选'
+  return '让 AI 从当前候选里选一条更稳定的定位（仅手动触发）'
+})
 
 async function openLocDetail(step) {
   // 和行内 peek 共用页面上同一块浮层：先把 peek 收掉，否则关弹窗那一下会把它的框一起清掉。
   if (peek.value.no) await closePeek()
   locShowCandidates.value = false
+  locAiPick.value = null
   locDetail.value = { open: true, loading: true, no: step.no, error: '', data: null }
   await runLocDetail(step.no)
 }
@@ -6236,6 +6533,7 @@ async function runLocDetail(no) {
   // 重新校验会拿到一份新的候选：上一条展开的「第几个」可能已经不在列表里了，
   // 留着它只会让下一次点行时看不出为什么没展开。
   locNthFor.value = ''
+  locAiPick.value = null
   clearNthPeek()
   try {
     const { data } = await api.locateRecordingStep(no, config.framework)
@@ -6246,6 +6544,27 @@ async function runLocDetail(no) {
     locDetail.value.error = errorText(error)
   } finally {
     locDetail.value.loading = false
+  }
+}
+
+async function aiPickCandidate() {
+  if (!canAiPick.value) return
+  const no = locDetail.value.no
+  locAiPicking.value = true
+  locAiPick.value = null
+  try {
+    const { data } = await api.aiPickRecordingTarget(no, config.model, config.framework)
+    const ai = data && data.ai_pick
+    applySession(data)
+    await runLocDetail(no)
+    locAiPick.value = ai || null
+    locNthFor.value = ''
+    const nth = ai && typeof ai.nth === 'number' ? ai.nth : null
+    ElMessage.success(nth ? `AI 已选取第 ${nth} 个匹配` : 'AI 已选取定位')
+  } catch (error) {
+    ElMessage.error(errorText(error) || 'AI 选取失败')
+  } finally {
+    locAiPicking.value = false
   }
 }
 
@@ -6370,21 +6689,10 @@ async function pickCandidate(row, index = null) {
     await runLocDetail(no)
     // 选完把展开收掉：结论已经在行上（手动 · 第 N 个）和「采用的定位」那一行里了。
     locNthFor.value = ''
+    locAiPick.value = null
     ElMessage.success(index == null
       ? '已按这条定位生成'
       : `已按这条定位的第 ${index + 1} 个生成`)
-  } catch (error) {
-    ElMessage.error(errorText(error))
-  }
-}
-
-async function resetCandidate() {
-  const no = locDetail.value.no
-  try {
-    const { data } = await api.chooseRecordingTarget(no, null)
-    applySession(data)
-    await runLocDetail(no)
-    ElMessage.success('已恢复自动挑选')
   } catch (error) {
     ElMessage.error(errorText(error))
   }
@@ -12215,22 +12523,52 @@ const AIOP_TOOL_LABELS = {
 }
 const aiOp = reactive({
   visible: false,
+  mode: 'pick', // pick = 选择已有用例，custom = 手动编写步骤
   cases: [],
   loadingCases: false,
   casesError: '',
   caseId: '',
+  custom: {
+    title: '',
+    preconditions: '',
+    steps: '',
+    expected: '',
+  },
   baseUrl: '',
   starting: false,
   cancelling: false,
   run: null,
   runId: '',
+  runOnly: false, // 点开始执行后只展示 AI 操作过程，不再把用例表单顶在上面
   error: '',
+  edit: {
+    active: false,
+    saving: false,
+    error: '',
+    title: '',
+    preconditions: '',
+    steps: '',
+    expected: '',
+  },
+  save: {
+    visible: false,
+    projects: [],
+    sprints: [],
+    loading: false,
+    loadingSprints: false,
+    project: '',
+    sprint: '',
+    module: '',
+    saving: false,
+    error: '',
+  },
 })
 let aiOpTimer = null
 
 function stripAiOpLabel(value) {
   return String(value || '').trim()
     .replace(/^(?:前置条件|预期结果|预期|步骤\d*|步骤)[：:]\s*/, '')
+    .replace(/^\d+\s*[.、)）]\s*/, '')
     .trim()
 }
 
@@ -12284,8 +12622,14 @@ const aiOpResultSteps = computed(
 const aiOpEvents = computed(
   () => (aiOp.run && Array.isArray(aiOp.run.events) ? aiOp.run.events : [])
 )
+const aiOpCustomSteps = computed(() => parseAiOpSteps(aiOp.custom.steps))
+const aiOpCustomReady = computed(() => (
+  !!String(aiOp.custom.title || '').trim() && aiOpCustomSteps.value.length > 0
+))
+const aiOpCanSave = computed(() => aiOpCustomReady.value)
 const aiOpCanStart = computed(() => (
-  !!aiOp.caseId
+  (aiOp.mode === 'custom' ? aiOpCustomReady.value : !!aiOp.caseId)
+  && !aiOp.edit.active
   && !!String(aiOp.baseUrl || '').trim()
   && !!String(config.model || '').trim()
   && !aiOp.starting
@@ -12312,6 +12656,76 @@ const aiOpStatusTone = computed(() => {
   return 'is-muted'
 })
 
+function resetAiOpCaseEdit() {
+  aiOp.edit.active = false
+  aiOp.edit.saving = false
+  aiOp.edit.error = ''
+  aiOp.edit.title = ''
+  aiOp.edit.preconditions = ''
+  aiOp.edit.steps = ''
+  aiOp.edit.expected = ''
+}
+
+function startAiOpCaseEdit() {
+  const item = aiOpSelectedCase.value
+  if (!item || aiOpRunning.value) return
+  aiOp.edit.title = String(item.title || '')
+  aiOp.edit.preconditions = String(item.preconditions || '')
+  aiOp.edit.steps = parseAiOpSteps(item.steps).join('\n')
+  aiOp.edit.expected = String(item.expected || '')
+  aiOp.edit.error = ''
+  aiOp.edit.active = true
+}
+
+function cancelAiOpCaseEdit() {
+  if (aiOp.edit.saving) return
+  resetAiOpCaseEdit()
+}
+
+async function saveAiOpCaseEdit() {
+  const item = aiOpSelectedCase.value
+  if (!item || aiOp.edit.saving) return
+  const title = String(aiOp.edit.title || '').trim()
+  const steps = parseAiOpSteps(aiOp.edit.steps)
+  if (!title) {
+    aiOp.edit.error = '请填写用例标题'
+    return
+  }
+  if (!steps.length) {
+    aiOp.edit.error = '请填写测试步骤'
+    return
+  }
+  aiOp.edit.saving = true
+  aiOp.edit.error = ''
+  try {
+    const { data } = await api.updateTestcase(item.id, {
+      title,
+      preconditions: String(aiOp.edit.preconditions || '').trim(),
+      steps: JSON.stringify(steps),
+      expected: String(aiOp.edit.expected || '').trim(),
+    })
+    const updated = data && data.testcase
+    if (updated) {
+      const index = aiOp.cases.findIndex(entry => entry.id === updated.id)
+      if (index >= 0) aiOp.cases.splice(index, 1, updated)
+      else aiOp.cases = [updated, ...aiOp.cases]
+    }
+    resetAiOpCaseEdit()
+    ElMessage.success('用例已更新')
+  } catch (error) {
+    aiOp.edit.error = errorText(error) || '保存失败'
+  } finally {
+    aiOp.edit.saving = false
+  }
+}
+
+watch(() => aiOp.caseId, () => {
+  if (aiOp.edit.active && !aiOp.edit.saving) resetAiOpCaseEdit()
+})
+watch(() => aiOp.mode, () => {
+  if (aiOp.edit.active && !aiOp.edit.saving) resetAiOpCaseEdit()
+})
+
 function aiOpToolLabel(tool) {
   return AIOP_TOOL_LABELS[tool] || tool || '浏览器操作'
 }
@@ -12326,6 +12740,8 @@ function aiOpStepStatus(status) {
 async function openAiOperator() {
   aiOp.visible = true
   aiOp.error = ''
+  // 任务还在跑就只展示 AI 操作；已结束的话重新打开回到表单，方便换一条用例。
+  aiOp.runOnly = aiOpRunning.value
   if (!String(aiOp.baseUrl || '').trim()) aiOp.baseUrl = String(config.baseUrl || '').trim()
   if (!aiOp.cases.length && !aiOp.loadingCases) await loadAiOpCases()
   if (aiOp.runId && aiOpRunning.value) startAiOpPolling()
@@ -12380,19 +12796,160 @@ async function startAiOp() {
   aiOp.error = ''
   aiOp.starting = true
   try {
-    const { data } = await api.startAiCaseOperator({
-      case_id: aiOp.caseId,
+    const payload = {
       base_url: String(aiOp.baseUrl || '').trim(),
       model: String(config.model || '').trim(),
-    })
+      theme: appTheme.value,
+      palette: appPalette.value,
+    }
+    if (aiOp.mode === 'custom') {
+      payload.case = {
+        title: String(aiOp.custom.title || '').trim(),
+        preconditions: String(aiOp.custom.preconditions || '').trim(),
+        steps: aiOpCustomSteps.value,
+        expected: String(aiOp.custom.expected || '').trim(),
+      }
+    } else {
+      payload.case_id = aiOp.caseId
+    }
+    const { data } = await api.startAiCaseOperator(payload)
     aiOp.run = data
     aiOp.runId = data.id
     aiOp.cancelling = false
+    aiOp.runOnly = true
     startAiOpPolling()
   } catch (error) {
     aiOp.error = errorText(error)
   } finally {
     aiOp.starting = false
+  }
+}
+
+async function openAiOpSave() {
+  if (!aiOpCanSave.value) return
+  aiOp.save.error = ''
+  aiOp.save.visible = true
+  if (!aiOp.save.projects.length && !aiOp.save.loading) await loadAiOpSaveProjects()
+  if (aiOp.save.project) {
+    const existing = aiOp.save.projects.find(item => item.id === aiOp.save.project)
+    if (existing) await loadAiOpSaveSprints(existing.id)
+    else {
+      aiOp.save.project = ''
+      aiOp.save.sprint = ''
+      aiOp.save.sprints = []
+    }
+  }
+}
+
+async function loadAiOpSaveProjects() {
+  aiOp.save.loading = true
+  aiOp.save.error = ''
+  try {
+    const { data } = await api.getProjects()
+    aiOp.save.projects = data.projects || []
+  } catch (error) {
+    aiOp.save.error = errorText(error) || '加载项目失败'
+  } finally {
+    aiOp.save.loading = false
+  }
+}
+
+async function loadAiOpSaveSprints(projectId) {
+  if (!projectId) {
+    aiOp.save.sprints = []
+    return
+  }
+  aiOp.save.loadingSprints = true
+  try {
+    const { data } = await api.getSprints({ project_id: projectId })
+    aiOp.save.sprints = data.sprints || []
+  } catch {
+    aiOp.save.sprints = []
+  } finally {
+    aiOp.save.loadingSprints = false
+  }
+}
+
+async function onAiOpSaveProjectChange(value) {
+  const raw = String(value || '').trim()
+  const existing = aiOp.save.projects.find(item => item.id === raw)
+    || aiOp.save.projects.find(item => item.name === raw)
+  if (existing) {
+    aiOp.save.project = existing.id
+    aiOp.save.sprint = ''
+    await loadAiOpSaveSprints(existing.id)
+  } else {
+    // 用户输入的是新项目名称：等保存时再创建，先把旧项目的迭代清掉。
+    aiOp.save.sprints = []
+    aiOp.save.sprint = ''
+  }
+}
+
+async function resolveAiOpSaveProject(raw) {
+  const existing = aiOp.save.projects.find(item => item.id === raw)
+    || aiOp.save.projects.find(item => item.name === raw)
+  if (existing) return existing
+  try {
+    const { data } = await api.createProject({ name: raw, description: '' })
+    const project = data.project
+    aiOp.save.projects = [project, ...aiOp.save.projects]
+    aiOp.save.project = project.id
+    return project
+  } catch (error) {
+    if (error && error.response && error.response.status === 409) {
+      await loadAiOpSaveProjects()
+      const found = aiOp.save.projects.find(item => item.name === raw)
+      if (found) return found
+    }
+    throw error
+  }
+}
+
+async function resolveAiOpSaveSprint(projectId, raw) {
+  const existing = aiOp.save.sprints.find(item => item.id === raw)
+    || aiOp.save.sprints.find(item => item.name === raw)
+  if (existing) return existing
+  const { data } = await api.createSprint({ project_id: projectId, name: raw })
+  const sprint = data.sprint
+  aiOp.save.sprints = [sprint, ...aiOp.save.sprints.filter(item => item.id !== sprint.id)]
+  aiOp.save.sprint = sprint.id
+  return sprint
+}
+
+async function saveAiOpCase() {
+  if (aiOp.save.saving) return
+  const title = String(aiOp.custom.title || '').trim()
+  const steps = aiOpCustomSteps.value
+  const projectRaw = String(aiOp.save.project || '').trim()
+  const sprintRaw = String(aiOp.save.sprint || '').trim()
+  if (!title) { aiOp.save.error = '请填写用例标题'; return }
+  if (!steps.length) { aiOp.save.error = '请填写测试步骤'; return }
+  if (!projectRaw) { aiOp.save.error = '请选择或新建项目'; return }
+  if (!sprintRaw) { aiOp.save.error = '请选择或新建迭代'; return }
+  aiOp.save.saving = true
+  aiOp.save.error = ''
+  try {
+    const project = await resolveAiOpSaveProject(projectRaw)
+    const sprint = await resolveAiOpSaveSprint(project.id, sprintRaw)
+    const { data } = await api.createTestcase({
+      project_id: project.id,
+      sprint_id: sprint.id,
+      module: String(aiOp.save.module || '').trim(),
+      title,
+      preconditions: String(aiOp.custom.preconditions || '').trim(),
+      steps,
+      expected: String(aiOp.custom.expected || '').trim(),
+    })
+    const saved = data && data.testcase
+    if (saved) {
+      aiOp.cases = [saved, ...aiOp.cases.filter(item => item.id !== saved.id)]
+    }
+    aiOp.save.visible = false
+    ElMessage.success(`已保存为用例：${title}`)
+  } catch (error) {
+    aiOp.save.error = errorText(error) || '保存失败'
+  } finally {
+    aiOp.save.saving = false
   }
 }
 
@@ -12412,6 +12969,8 @@ async function cancelAiOp() {
 function onAiOpClosed() {
   // 关闭弹窗只暂停界面轮询；后台任务继续跑，重新打开会接着显示。
   stopAiOpPolling()
+  aiOp.save.visible = false
+  if (!aiOp.edit.saving) resetAiOpCaseEdit()
 }
 
 // ---- 生命周期 ----
@@ -13021,6 +13580,14 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .rec-stop { width:8px; height:8px; border-radius:2px; background:currentColor; flex:none; }
 /* 分组底块本身就是分隔，展开状态不再画竖线 */
 .toolbar-sep { display:none; }
+/* 即时回放按钮 + 速度箭头：两个控件包在一个格子内，面板三列网格不会多出一行。 */
+.replay-control { display:inline-flex; align-items:center; gap:2px; min-width:0; }
+.replay-speed-btn { height:32px; padding:0 7px; border:1px solid var(--line-soft); border-radius:8px; background:var(--bg-card); color:var(--ink-2); cursor:pointer; font-size:11px; line-height:1; flex:none; }
+.replay-speed-btn:hover:not(:disabled) { border-color:var(--line-field); color:var(--ink); }
+.replay-speed-btn:disabled { opacity:.45; cursor:not-allowed; }
+.is-panel .replay-speed-btn { height:26px; padding:0 5px; }
+.toolbar.is-lean .replay-control { width:100%; }
+.toolbar.is-lean .replay-control :deep(.el-button) { width:auto; flex:1 1 auto; min-width:0; }
 /* 悬浮面板只有 420px：工具栏按默认尺寸要占三行，把「暂停 / 拾取 / 停止」提走之后
    再把按钮压小一档，六个低频操作正好两行，省下的高度全给步骤列表。 */
 .is-panel .toolbar { gap:6px; }
@@ -13216,11 +13783,6 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .replay-scope-dot { flex:none; width:6px; height:6px; border-radius:50%; background:currentColor; }
 .replay-scope.is-running .replay-scope-dot { animation:anchorPulse 1.2s ease-in-out infinite; }
 .replay-scope-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-/* 「已清登录态」：只做解释，不参与结论语气，所以固定中性色，不跟随跑/过/败变色。
-   挂在点后面而不是正文里——正文是「第几步」这种会被截断的，这条不能被截掉。 */
-.replay-scope-tag { flex:none; padding:1px 5px; border-radius:4px; cursor:help;
-  border:1px solid var(--line-ctl); background:var(--bg-card); color:var(--muted);
-  font-size:10.5px; line-height:1.5; }
 .replay-scope-actions { flex:none; display:flex; align-items:center; gap:2px; }
 .replay-scope :deep(.el-button.is-text) { height:auto; padding:0 2px; color:inherit; }
 /* 失败行贴着那一步，但不抢正文的视觉重量：淡底 + 细边，只有字是红的。 */
@@ -13443,17 +14005,25 @@ code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-siz
 .ld-cands-hint {
   font-size:11px; color:var(--muted); line-height:1.6; padding:0 2px 2px;
 }
-/* 手动指定后的出口。放在候选表下方而不是表格里：它不是一条候选。 */
-.ld-chosen {
+/* AI 选取：放在候选表下方而不是表格里：它不是一条候选，只在手动点击时调用。 */
+.ld-ai-row {
   display:flex; align-items:center; gap:10px; font-size:11.5px; color:var(--ink-2);
 }
-.ld-chosen-text { flex:1; min-width:0; }
-.ld-reset {
-  flex:none; padding:2px 9px; border-radius:6px; cursor:pointer; font-family:inherit;
+.ld-ai-text { flex:1; min-width:0; }
+.ld-ai-actions { flex:none; display:flex; align-items:center; gap:6px; }
+.ld-ai-btn {
+  flex:none; padding:2px 10px; border-radius:6px; cursor:pointer; font-family:inherit;
   font-size:11.5px; color:var(--accent); background:var(--bg-card);
   border:1px solid var(--accent-line);
 }
-.ld-reset:hover { background:var(--accent-soft); }
+.ld-ai-btn:hover:not(:disabled) { background:var(--accent-soft); }
+.ld-ai-btn:disabled { opacity:.5; cursor:not-allowed; }
+.ld-ai-note {
+  font-size:11px; line-height:1.6; color:var(--ink-2);
+  padding:6px 8px; border-radius:6px; word-break:break-all;
+  background:var(--accent-soft); border:1px solid var(--accent-line);
+}
+.ld-ai-note b { color:var(--accent); font-weight:600; }
 .ld-cand-kind {
   flex:none; font-size:10.5px; color:var(--muted);
   background:var(--bg-sunken); border-radius:4px; padding:1px 5px;
@@ -14835,20 +15405,40 @@ button.call-arg { border:0; font-family:inherit; text-align:left; color:inherit;
   box-shadow:0 18px 48px rgba(0, 0, 0, .28);
 }
 :global(.ai-op-dialog .el-dialog__header) { padding:16px 20px 0; margin-right:0; }
-:global(.ai-op-dialog .el-dialog__body) { padding:14px 20px 4px; }
+:global(.ai-op-dialog .el-dialog__body) { padding:14px 20px 4px; max-height:min(72vh, 720px); overflow-y:auto; }
 :global(.ai-op-dialog .el-dialog__footer) { padding:0 20px 16px; }
 .aiop-head { display:flex; align-items:baseline; gap:10px; }
 .aiop-title { font-size:16px; font-weight:600; color:var(--ink); }
 .aiop-sub { font-size:11.5px; color:var(--faint); }
 .aiop-body { display:flex; flex-direction:column; gap:12px; }
 .aiop-form { display:flex; flex-direction:column; gap:10px; }
+.aiop-mode { display:inline-flex; align-self:flex-start; gap:2px; padding:2px; border:1px solid var(--line-soft); border-radius:8px; background:var(--bg-sunken); }
+.aiop-mode-btn { height:26px; padding:0 12px; border:0; border-radius:6px; background:transparent; color:var(--muted); font:inherit; font-size:12px; cursor:pointer; }
+.aiop-mode-btn:hover:not(:disabled) { color:var(--ink-2); }
+.aiop-mode-btn.is-on { background:var(--bg-card); color:var(--ink); font-weight:600; box-shadow:0 1px 2px rgba(0,0,0,.12); }
+.aiop-mode-btn:disabled { opacity:.55; cursor:not-allowed; }
 .aiop-field { display:flex; flex-direction:column; gap:5px; min-width:0; }
 .aiop-label { font-size:12px; color:var(--muted); font-weight:600; }
+.aiop-req { color:var(--danger); margin-left:2px; }
+.aiop-save-hint { font-size:11px; color:var(--faint); line-height:1.5; }
 .aiop-select { width:100%; }
 .aiop-option { display:flex; flex-direction:column; gap:2px; line-height:1.35; padding:2px 0; }
 .aiop-option-title { font-size:13px; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:520px; }
 .aiop-option-meta { font-size:11px; color:var(--faint); }
 .aiop-case { padding:10px 12px; border:1px solid var(--line-soft); border-radius:10px; background:var(--bg-sunken); display:flex; flex-direction:column; gap:6px; max-height:190px; overflow:auto; }
+.aiop-case.is-editing { max-height:none; overflow:visible; gap:9px; }
+.aiop-case-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.aiop-case-title { font-size:11.5px; font-weight:600; color:var(--faint); }
+.aiop-case-edit-btn {
+  flex:none; display:inline-flex; align-items:center; gap:4px; height:22px; padding:0 7px;
+  border:1px solid var(--line-ctl); border-radius:6px; background:transparent;
+  color:var(--muted); font:inherit; font-size:11.5px; font-weight:500; line-height:1; cursor:pointer;
+  transition:color .15s ease, border-color .15s ease, background .15s ease;
+}
+.aiop-case-edit-btn:hover:not(:disabled) { color:var(--accent); border-color:var(--accent-line); background:var(--accent-soft); }
+.aiop-case-edit-btn:disabled { opacity:.45; cursor:not-allowed; }
+.aiop-case-edit-btn :deep(.el-icon) { font-size:12px; }
+.aiop-case-actions { display:flex; justify-content:flex-end; gap:8px; padding-top:2px; }
 .aiop-case-row { display:grid; grid-template-columns:34px 1fr; gap:8px; font-size:12px; line-height:1.6; color:var(--ink-2); }
 .aiop-case-row > span { color:var(--faint); font-weight:600; }
 .aiop-case-row p { margin:0; white-space:pre-wrap; }

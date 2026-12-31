@@ -24,6 +24,10 @@ class CasePromptTest(unittest.TestCase):
         case = {'steps': '步骤1：打开页面\n步骤2：点击登录\n\n'}
         self.assertEqual(ai_operator.case_steps(case), ['打开页面', '点击登录'])
 
+    def test_steps_strip_manual_numbering(self):
+        case = {'steps': '1. 打开页面\n2、点击登录\n3) 检查首页'}
+        self.assertEqual(ai_operator.case_steps(case), ['打开页面', '点击登录', '检查首页'])
+
     def test_prompt_contains_case_and_url(self):
         case = {
             'title': '忘记密码',
@@ -101,6 +105,66 @@ class ResultAndEventsTest(unittest.TestCase):
         self.assertEqual(ai_operator._last_assistant_text(messages), '最终结论')
 
 
+class StepsProjectionTest(unittest.TestCase):
+    def test_steps_from_events_projects_actions_and_skips_observations(self):
+        events = [
+            {'kind': 'tool', 'id': 'c1', 'tool': 'browser_navigate',
+             'status': 'completed', 'input': {'url': 'http://x/login'}},
+            {'kind': 'tool', 'id': 'c2', 'tool': 'browser_snapshot',
+             'status': 'completed', 'input': {}},
+            {'kind': 'tool', 'id': 'c3', 'tool': 'browser_type',
+             'status': 'running',
+             'input': {'ref': 'e1', 'element': '密码输入框', 'text': 'secret'}},
+            {'kind': 'tool', 'id': 'c4', 'tool': 'browser_click',
+             'status': 'completed', 'input': {'element': '登录按钮', 'ref': 'e2'}},
+            {'kind': 'tool', 'id': 'c3', 'tool': 'browser_type',
+             'status': 'completed',
+             'input': {'ref': 'e1', 'element': '密码输入框', 'text': 'secret'}},
+        ]
+        steps = ai_operator.steps_from_events(events)
+        self.assertEqual([step['no'] for step in steps], [1, 2, 3])
+        self.assertEqual([step['label'] for step in steps], ['打开页面', '输入', '点击'])
+        self.assertEqual(steps[0]['title'], 'http://x/login')
+        self.assertEqual(steps[0]['status'], 'done')
+        self.assertEqual(steps[1]['title'], '密码输入框')
+        self.assertEqual(steps[1]['value'], '••••••')
+        self.assertEqual(steps[1]['status'], 'done')
+        self.assertEqual(steps[2]['title'], '登录按钮')
+        self.assertEqual(steps[2]['status'], 'done')
+
+    def test_panel_url_and_toggle(self):
+        from app.services.recording import ai_operator_panel
+        url = ai_operator_panel.panel_url(
+            'http://localhost:5173/recording', 'run123', theme='dark', palette='sage')
+        self.assertIn('/ai-operator-panel?', url)
+        self.assertIn('dock=1', url)
+        self.assertIn('run=run123', url)
+        self.assertIn('theme=dark', url)
+        self.assertIn('palette=sage', url)
+
+        class FakePanel:
+            def __init__(self):
+                self.calls = []
+
+            def set_hidden(self, hidden):
+                self.calls.append(hidden)
+                return True
+
+        fake = FakePanel()
+        with ai_operator._RUNS_LOCK:
+            ai_operator._RUNS['r1'] = {'id': 'r1', 'status': 'running', 'panel_hidden': True}
+            ai_operator._CONTROLS['r1'] = {'cancel': threading.Event(), 'panel': fake}
+        try:
+            snap = ai_operator.set_panel_hidden('r1', False)
+            self.assertFalse(snap['panel_hidden'])
+            self.assertEqual(fake.calls, [False])
+            self.assertIsNone(ai_operator.set_panel_hidden('missing', False))
+        finally:
+            with ai_operator._RUNS_LOCK:
+                ai_operator._RUNS.pop('r1', None)
+                ai_operator._CONTROLS.pop('r1', None)
+
+
 class RunRegistryTest(unittest.TestCase):
     def setUp(self):
         with ai_operator._RUNS_LOCK:
@@ -140,9 +204,39 @@ class RunRegistryTest(unittest.TestCase):
             self.assertEqual(ai_operator.get_run(job['id'])['status'], 'cancelled')
             self.assertEqual(ai_operator.get_run(job['id'])['error'], '已取消本次执行')
 
+    def test_custom_case_without_id_is_allowed(self):
+        def fake_run(job_id, app_config, case, page_url, model, timeout, cancel_event):
+            ai_operator._set(job_id, status='running')
+
+        case = {'id': '', 'title': '手动用例', 'steps': ['打开页面', '点击登录']}
+        with mock.patch.object(ai_operator, '_run_job', side_effect=fake_run):
+            job = ai_operator.start_case_run({}, case, 'http://127.0.0.1:8080', 'p/m')
+        self.assertEqual(job['case']['title'], '手动用例')
+        self.assertEqual(job['case']['id'], '')
+        self.assertTrue(job['panel_hidden'])
+        self.assertEqual(job['steps'], [])
+
+    def test_panel_options_are_passed_without_changing_run_signature(self):
+        seen = {}
+
+        def fake_run(job_id, app_config, case, page_url, model, timeout, cancel_event):
+            seen.update(app_config)
+            ai_operator._set(job_id, status='running')
+
+        case = {'id': '', 'title': '手动用例', 'steps': ['打开页面']}
+        with mock.patch.object(ai_operator, '_run_job', side_effect=fake_run):
+            ai_operator.start_case_run(
+                {}, case, 'http://127.0.0.1:8080', 'p/m',
+                panel_url='http://localhost:5173/recording', theme='dark', palette='sage')
+        self.assertEqual(seen.get('RECORDING_PANEL_URL'), 'http://localhost:5173/recording')
+        self.assertEqual(seen.get('AI_OPERATOR_THEME'), 'dark')
+        self.assertEqual(seen.get('AI_OPERATOR_PALETTE'), 'sage')
+
     def test_validation(self):
         with self.assertRaises(ValueError):
             ai_operator.start_case_run({}, {'id': ''}, 'http://x', 'p/m')
+        with self.assertRaises(ValueError):
+            ai_operator.start_case_run({}, {'id': '', 'title': '手动用例'}, 'http://x', 'p/m')
         with self.assertRaises(ValueError):
             ai_operator.start_case_run({}, {'id': 'c'}, '', 'p/m')
         with self.assertRaises(ValueError):

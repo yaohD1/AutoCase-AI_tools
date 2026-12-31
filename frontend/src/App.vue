@@ -153,7 +153,7 @@ const activePalette = computed(() => palettes.find(p => p.id === palette.value) 
 const activePaletteName = computed(() => paletteLabel(activePalette.value))
 
 // 同一套配色的浅色和深色可以有不同名字：
-// 例如第二套浅色叫“松石暖白”，深色叫“石墨琥珀”。
+// 例如第二套浅色叫“松石暖白”，深色叫“暮夜玫紫”。
 function paletteLabel(item) {
   return isDark.value ? (item.darkName || item.name) : (item.lightName || item.name)
 }

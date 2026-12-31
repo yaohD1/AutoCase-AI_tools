@@ -3435,7 +3435,7 @@ function errorText(error) {
 }
 .run-metric {
   flex-direction: row;
-  align-items: baseline;
+  align-items: center;
   justify-content: center;
   gap: 8px;
   padding: 0 12px;

@@ -280,104 +280,104 @@ html[data-palette="glacier"]:not([data-theme="dark"]) {
   --brand-frame: rgba(255, 255, 255, .52);
 }
 
-/* ---------- 石墨琥珀 · 深色（暖调双生的深色版） ---------- */
+/* ---------- 暮夜玫紫 · 深色（暖调双生的深色版） ---------- */
 html[data-theme="dark"][data-palette="sage"] {
-  --bg-page: #17181b;
-  --bg-card: #212226;
-  --bg-sunken: #2a2b30;
-  --bg-stage: #24252a;
-  --bg-raised: #26272c;
-  --bg-hover: rgba(255, 248, 238, .05);
-  --bg-active: rgba(255, 248, 238, .085);
-  --bg-inverse: #ecebe6;
-  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(190, 120, 70, .10), rgba(0, 0, 0, 0) 72%);
+  --bg-page: #141018;
+  --bg-card: #1d1624;
+  --bg-sunken: #251c2e;
+  --bg-stage: #201827;
+  --bg-raised: #221929;
+  --bg-hover: rgba(248, 238, 255, .055);
+  --bg-active: rgba(248, 238, 255, .09);
+  --bg-inverse: #ece4f0;
+  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(208, 122, 166, .12), rgba(0, 0, 0, 0) 72%);
 
-  --ink: #ecebe6;
-  --ink-2: #c8c5be;
-  --muted: #97938b;
-  --faint: #6b6862;
-  --ink-inverse: #101113;
+  --ink: #eee6f2;
+  --ink-2: #cfc0d7;
+  --muted: #a08fa9;
+  --faint: #74657d;
+  --ink-inverse: #120e16;
 
-  --line: rgba(255, 248, 238, .30);
-  --line-soft: rgba(255, 248, 238, .085);
-  --line-faint: rgba(255, 248, 238, .055);
-  --line-field: rgba(255, 248, 238, .11);
-  --line-field-hover: rgba(255, 248, 238, .22);
-  --line-ctl: #3a3a3f;
-  --line-ctl-hover: #55545b;
-  --line-card: rgba(255, 248, 238, .22);
-  --line-card-hover: rgba(255, 248, 238, .32);
-  --line-card-soft: rgba(255, 248, 238, .15);
-  --line-card-soft-hover: rgba(255, 248, 238, .25);
+  --line: rgba(248, 238, 255, .30);
+  --line-soft: rgba(248, 238, 255, .085);
+  --line-faint: rgba(248, 238, 255, .055);
+  --line-field: rgba(248, 238, 255, .11);
+  --line-field-hover: rgba(248, 238, 255, .22);
+  --line-ctl: #382c42;
+  --line-ctl-hover: #55415f;
+  --line-card: rgba(248, 238, 255, .22);
+  --line-card-hover: rgba(248, 238, 255, .32);
+  --line-card-soft: rgba(248, 238, 255, .15);
+  --line-card-soft-hover: rgba(248, 238, 255, .25);
 
-  --accent: #b97042;
-  --accent-hover: #c98252;
-  --accent-soft: rgba(185, 112, 66, .16);
-  --accent-soft-hover: rgba(185, 112, 66, .25);
-  --accent-ink: #e4a678;
-  --accent-line: rgba(185, 112, 66, .32);
+  --accent: #d07aa6;
+  --accent-hover: #df8fb8;
+  --accent-soft: rgba(208, 122, 166, .16);
+  --accent-soft-hover: rgba(208, 122, 166, .25);
+  --accent-ink: #f2b2d1;
+  --accent-line: rgba(208, 122, 166, .32);
 
-  --chip-bg: rgba(255, 248, 238, .07);
-  --chip-ink: #c5c0b7;
-  --shadow-primary-hover: 0 3px 10px rgba(185, 112, 66, .24);
-  --focus-ring: rgba(185, 112, 66, .44);
-  --loading-mask: rgba(23, 24, 27, .72);
-  --scroll-thumb: #414247;
-  --scroll-thumb-hover: #595a61;
-  --topbar: linear-gradient(135deg, #111214 0%, #1a1b1f 55%, #232327 100%);
-  --topbar-line: rgba(255, 248, 238, .07);
-  --brand-dot: #e0a06b;
-  --brand-frame: rgba(255, 248, 238, .50);
+  --chip-bg: rgba(248, 238, 255, .07);
+  --chip-ink: #cbbcd2;
+  --shadow-primary-hover: 0 3px 10px rgba(208, 122, 166, .24);
+  --focus-ring: rgba(208, 122, 166, .46);
+  --loading-mask: rgba(20, 16, 24, .72);
+  --scroll-thumb: #3d3146;
+  --scroll-thumb-hover: #564461;
+  --topbar: linear-gradient(135deg, #110d14 0%, #18121f 55%, #251a2c 100%);
+  --topbar-line: rgba(248, 238, 255, .07);
+  --brand-dot: #e6a3c4;
+  --brand-frame: rgba(248, 238, 255, .50);
 }
 
-/* ---------- 冰川海盐 · 深色 ---------- */
+/* ---------- 曜石紫晶 · 深色 ---------- */
 html[data-theme="dark"][data-palette="glacier"] {
-  --bg-page: #0e1a1e;
-  --bg-card: #14242a;
-  --bg-sunken: #1a2e35;
-  --bg-stage: #172a30;
-  --bg-raised: #182a30;
-  --bg-hover: rgba(255, 255, 255, .05);
-  --bg-active: rgba(255, 255, 255, .085);
-  --bg-inverse: #e3f0f2;
-  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(55, 150, 165, .15), rgba(0, 0, 0, 0) 72%);
+  --bg-page: #0f1117;
+  --bg-card: #171a23;
+  --bg-sunken: #1e222e;
+  --bg-stage: #1a1e29;
+  --bg-raised: #1c202b;
+  --bg-hover: rgba(240, 238, 255, .055);
+  --bg-active: rgba(240, 238, 255, .09);
+  --bg-inverse: #e8e7f2;
+  --page-glow: radial-gradient(1100px 440px at 50% -14%, rgba(139, 124, 246, .14), rgba(0, 0, 0, 0) 72%);
 
-  --ink: #e3f0f2;
-  --ink-2: #b9d0d4;
-  --muted: #86a4aa;
-  --faint: #5c7b82;
-  --ink-inverse: #081215;
+  --ink: #e8e7f2;
+  --ink-2: #c2c3d6;
+  --muted: #8d90ab;
+  --faint: #656882;
+  --ink-inverse: #0c0d14;
 
-  --line: rgba(255, 255, 255, .30);
-  --line-soft: rgba(255, 255, 255, .085);
-  --line-faint: rgba(255, 255, 255, .055);
-  --line-field: rgba(255, 255, 255, .11);
-  --line-field-hover: rgba(255, 255, 255, .22);
-  --line-ctl: #2c4851;
-  --line-ctl-hover: #3e6773;
-  --line-card: rgba(255, 255, 255, .23);
-  --line-card-hover: rgba(255, 255, 255, .33);
-  --line-card-soft: rgba(255, 255, 255, .16);
-  --line-card-soft-hover: rgba(255, 255, 255, .26);
+  --line: rgba(240, 238, 255, .30);
+  --line-soft: rgba(240, 238, 255, .085);
+  --line-faint: rgba(240, 238, 255, .055);
+  --line-field: rgba(240, 238, 255, .11);
+  --line-field-hover: rgba(240, 238, 255, .22);
+  --line-ctl: #2c3040;
+  --line-ctl-hover: #454a66;
+  --line-card: rgba(240, 238, 255, .22);
+  --line-card-hover: rgba(240, 238, 255, .32);
+  --line-card-soft: rgba(240, 238, 255, .15);
+  --line-card-soft-hover: rgba(240, 238, 255, .25);
 
-  --accent: #1e98aa;
-  --accent-hover: #2aafc2;
-  --accent-soft: rgba(30, 152, 170, .17);
-  --accent-soft-hover: rgba(30, 152, 170, .26);
-  --accent-ink: #7cdae4;
-  --accent-line: rgba(30, 152, 170, .32);
+  --accent: #8b7cf6;
+  --accent-hover: #a195ff;
+  --accent-soft: rgba(139, 124, 246, .17);
+  --accent-soft-hover: rgba(139, 124, 246, .26);
+  --accent-ink: #b9aeff;
+  --accent-line: rgba(139, 124, 246, .34);
 
-  --chip-bg: rgba(255, 255, 255, .07);
-  --chip-ink: #b3cbd0;
-  --shadow-primary-hover: 0 3px 10px rgba(30, 152, 170, .24);
-  --focus-ring: rgba(30, 152, 170, .46);
-  --loading-mask: rgba(14, 26, 30, .70);
-  --scroll-thumb: #2b454d;
-  --scroll-thumb-hover: #3b5e68;
-  --topbar: linear-gradient(135deg, #09161a 0%, #0d242b 55%, #13343e 100%);
-  --topbar-line: rgba(255, 255, 255, .07);
-  --brand-dot: #69d5df;
-  --brand-frame: rgba(255, 255, 255, .50);
+  --chip-bg: rgba(240, 238, 255, .07);
+  --chip-ink: #bcbdd0;
+  --shadow-primary-hover: 0 3px 10px rgba(139, 124, 246, .28);
+  --focus-ring: rgba(139, 124, 246, .50);
+  --loading-mask: rgba(15, 17, 23, .72);
+  --scroll-thumb: #303446;
+  --scroll-thumb-hover: #444a63;
+  --topbar: linear-gradient(135deg, #0a0b12 0%, #12141f 55%, #1b1d33 100%);
+  --topbar-line: rgba(240, 238, 255, .07);
+  --brand-dot: #b3a6ff;
+  --brand-frame: rgba(240, 238, 255, .50);
 }
 /* ==================== Element Plus 变量对齐 ====================
    Element 自己的 --el-* 里有几十个颜色（浮层、填充、描边、主色的九档浅色），

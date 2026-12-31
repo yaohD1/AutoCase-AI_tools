@@ -1,6 +1,15 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
+    "playwright": {
+      "type": "local",
+      "command": [
+        "npx",
+        "@playwright/mcp@latest",
+        "--ignore-https-errors"
+      ],
+      "enabled": true
+    },
     "playwright-test": {
       "type": "local",
       "command": [
@@ -264,13 +273,11 @@
         "playwright_browser_select_option": true,
         "playwright_browser_press_key": true,
         "playwright_browser_hover": true,
+        "playwright_browser_drag": true,
         "playwright_browser_snapshot": true,
         "playwright_browser_wait_for": true,
         "playwright_browser_take_screenshot": true,
         "playwright_browser_handle_dialog": true,
-        "playwright_browser_evaluate": true,
-        "playwright_browser_console_messages": true,
-        "playwright_browser_network_requests": true,
         "playwright_browser_file_upload": true,
         "playwright_browser_close": true
       }

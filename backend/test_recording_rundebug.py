@@ -2894,6 +2894,311 @@ class ToastCaptureTest(unittest.TestCase):
         self.assertEqual(packet['probe']['toasts'][0]['step_no'], 1)
 
 
+
+class NetworkCaptureTest(unittest.TestCase):
+    """失败前最近接口请求：hook 脚本、probe.json 落盘、packet 透传给 AI。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix='rd-net-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.state = {
+            'status': 'running', 'index': 0, 'total': 2, 'current': None,
+            'steps': [{'no': 1, 'name': '新增网元', 'lineno': 3, 'text': '新增网元',
+                       'status': 'pending', 'ms': None, 'error': None},
+                      {'no': 2, 'name': '点菜单', 'lineno': 4, 'text': '点菜单',
+                       'status': 'pending', 'ms': None, 'error': None}],
+            'error': None, 'file': 'case.robot', 'workspace': str(self.dir),
+        }
+        (self.dir / 'state.json').write_text(json.dumps(self.state, ensure_ascii=False), encoding='utf-8')
+        (self.dir / 'control.json').write_text(
+            json.dumps({'mode': 'run', 'rev': 5, 'stop': False, 'breaks': []}), encoding='utf-8')
+        os.environ['AUTOCASE_DEBUG_DIR'] = str(self.dir)
+        self.addCleanup(os.environ.pop, 'AUTOCASE_DEBUG_DIR', None)
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_net_test', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.listener = self.module.RfDebugListener()
+        self.listener._hook_scroll = lambda: None
+
+    def test_install_and_fetch_scripts_have_no_placeholders(self):
+        install = (self.module.NET_INSTALL_JS.replace('__NET_TOKEN__', 'tok')
+                   .replace('__NET_MAX__', '10').replace('__NET_BODY__', '300'))
+        fetch = (self.module.NET_FETCH_JS.replace('__NET_TOKEN__', 'tok')
+                 .replace('__NET_MAX__', '10').replace('__NET_BODY__', '300'))
+        self.assertNotIn('__NET_TOKEN__', install)
+        self.assertNotIn('__NET_MAX__', fetch)
+        self.assertIn('XMLHttpRequest', install)
+        self.assertIn('fetch', install)
+        self.assertIn('return res.slice(-MAX)', fetch)
+
+    def test_hook_network_injects_each_keyword_and_rotates_token_per_test(self):
+        scripts = []
+
+        class _D(object):
+            current_url = 'http://a/'
+
+            def execute_script(self, script, *args):
+                scripts.append(script)
+
+        self.listener._driver = lambda: _D()
+        token1 = self.listener._net_token
+        self.listener._hook_network()
+        self.listener._hook_network()
+        self.assertEqual(len(scripts), 2, '每个关键字都执行注入脚本（同 URL 刷新后也要重装）')
+        self.assertIn(token1, scripts[0])
+        self.listener.start_test('用例1', {})
+        self.assertEqual(self.listener._net_token, token1, '首用例保留 Suite Setup 期间的记录')
+        self.listener.start_test('用例2', {})
+        self.assertNotEqual(self.listener._net_token, token1, '后续用例换 token，隔离上一轮请求')
+
+    def test_hook_network_registers_cdp_for_new_documents(self):
+        cdp_calls = []
+        scripts = []
+
+        class _D(object):
+            current_url = 'http://a/'
+
+            def execute_script(self, script, *args):
+                scripts.append(script)
+
+            def execute_cdp_cmd(self, cmd, params):
+                cdp_calls.append((cmd, params))
+                if cmd == 'Page.addScriptToEvaluateOnNewDocument':
+                    return {'identifier': 'cdp-1'}
+                return {}
+
+        self.listener._driver = lambda: _D()
+        self.listener._hook_network()
+        self.assertEqual(cdp_calls[0][0], 'Page.addScriptToEvaluateOnNewDocument')
+        self.assertIn(self.listener._net_token, cdp_calls[0][1]['source'])
+        self.assertEqual(self.listener._net_cdp_id, 'cdp-1')
+        # 同一 token 不重复注册，只做当前文档注入
+        self.listener._hook_network()
+        self.assertEqual(len(cdp_calls), 1)
+        # 后续用例换 token：先摘旧脚本，再注册带新 token 的脚本
+        self.listener.start_test('用例1', {})
+        self.listener.start_test('用例2', {})
+        self.listener._hook_network()
+        self.assertEqual(cdp_calls[1][0], 'Page.removeScriptToEvaluateOnNewDocument')
+        self.assertEqual(cdp_calls[1][1], {'identifier': 'cdp-1'})
+        self.assertEqual(cdp_calls[2][0], 'Page.addScriptToEvaluateOnNewDocument')
+        self.assertIn(self.listener._net_token, cdp_calls[2][1]['source'])
+
+    def test_network_for_probe_normalizes_and_aligns_step(self):
+        self.listener._net_token = 'tok'
+        self.listener._net_hooked = True
+        raw = []
+        for i in range(12):
+            raw.append({
+                'method': 'get', 'url': 'example.test/api/%d' % i, 'status': 200 if i else 500,
+                'ms': 12, 'pending': False, 'error': '', 'body': 'x' * 500, 'ts': 1000 + i,
+            })
+        raw.append({'method': 'POST', 'url': 'example.test/api/pending', 'status': 0,
+                    'ms': None, 'pending': True, 'error': '', 'body': '', 'ts': 2000})
+        raw[-1]['repeat'] = 3
+        raw.append({'method': '', 'url': 'example.test/no-method', 'status': 200, 'ts': 2000})
+        self.listener._driver = lambda: type('D', (), {
+            'execute_script': lambda self, script, *args: raw})()
+        self.listener.index = 1
+        self.listener._timeline = [{'ts': 1000, 'step': 1, 'name': '新增网元'}]
+        items = self.listener._network_for_probe()
+        self.assertEqual(len(items), 10)
+        # 最近 10 条：丢掉最前面的 3 条（含第 0~2 条），保留 pending 那条
+        self.assertEqual(items[-1]['url'], 'example.test/api/pending')
+        self.assertTrue(items[-1]['pending'])
+        self.assertEqual(items[-1]['repeat'], 3)
+        self.assertIsNone(items[-1]['ms'])
+        self.assertNotIn('body', items[-1])
+        first = items[0]
+        self.assertEqual(first['method'], 'GET')
+        self.assertEqual(first['step_no'], 1)
+        self.assertEqual(first['keyword'], '新增网元')
+        self.assertEqual(len(first['body']), 300)
+        self.assertTrue(first['time'])
+
+    def test_probe_writes_network_even_if_locator_unknown(self):
+        network = [{'method': 'POST', 'url': 'example.test/api/save', 'status': 500,
+                    'ms': 20, 'pending': False, 'error': '', 'body': '{"msg":"boom"}',
+                    'time': '16:46:01', 'step_no': 1}]
+        self.listener._network_for_probe = lambda: network
+        self.listener._toasts_for_probe = lambda: []
+        self.listener._failure_shot = lambda: ''
+        self.listener._probe('stale element reference: element is not attached')
+        data = json.loads((self.dir / 'probe.json').read_text(encoding='utf-8'))
+        self.assertFalse(data['ok'])
+        self.assertEqual(data['network'], network)
+
+    def test_packet_includes_network_trimmed_and_prompt_mentions_it(self):
+        network = []
+        for i in range(12):
+            network.append({'method': 'POST', 'url': 'example.test/api/%d' % i,
+                            'status': 500 if i == 11 else 200, 'ms': 30,
+                            'pending': False, 'error': '', 'body': 'y' * 500,
+                            'time': '16:46:01', 'step_no': 2})
+        probe = {'ok': True, 'locator': 'xpath://x', 'count': 0, 'matches': [], 'page': {},
+                 'toasts': [], 'network': network}
+        state = dict(self.state)
+        state.update({'status': 'failed', 'current': 2, 'error': 'ElementNotFound'})
+        (self.dir / 'state.json').write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
+        (self.dir / 'probe.json').write_text(json.dumps(probe, ensure_ascii=False), encoding='utf-8')
+        packet = debug_analysis._packet(self.dir, state)
+        self.assertEqual(len(packet['network']), 10)
+        self.assertEqual(packet['network'][-1]['status'], 500)
+        self.assertEqual(len(packet['network'][-1]['body']), 300)
+        self.assertEqual(packet['network'][-1]['step_no'], 2)
+        self.assertIn('`network`', debug_analysis.SYSTEM_PROMPT)
+
+
+class NetworkHookBrowserTest(unittest.TestCase):
+    """真实 Chromium 验证 hook：fetch/XHR 成功、500、断网、URL/正文脱敏、跨刷新保留。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+        cls.pw = sync_playwright().start()
+        cls.browser = cls.pw.chromium.launch(headless=True)
+        spec = importlib.util.spec_from_file_location(
+            'rf_debug_listener_net_browser', Path(rundebug.__file__).with_name('RfDebugListener.py'))
+        cls.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.module)
+        cls.token = 'browsertok'
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.pw.stop()
+
+    def _page(self):
+        page = self.browser.new_page()
+
+        def handler(route):
+            url = route.request.url
+            if '/index.html' in url:
+                route.fulfill(status=200, content_type='text/html',
+                              body='<html><body>ok</body></html>')
+            elif '/api/ok' in url:
+                route.fulfill(status=200, content_type='application/json',
+                              body=json.dumps({'total': 3, 'token': 'secret-token',
+                                               'list': [1, 2, 3]}))
+            elif '/api/err' in url:
+                route.fulfill(status=500, content_type='application/json',
+                              body='{"code":500,"msg":"boom"}')
+            elif '/api/fail' in url:
+                route.abort()
+            elif '/api/long' in url:
+                route.fulfill(status=200, content_type='application/json',
+                              body=json.dumps({'data': ['x' * 400], 'msg': 'tail-marker'}))
+            else:
+                route.fulfill(status=200, content_type='text/plain', body='ok')
+
+        page.route('**/*', handler)
+        page.goto('http://example.test/index.html')
+        return page
+
+    def _scripts(self):
+        install = (self.module.NET_INSTALL_JS.replace('__NET_TOKEN__', self.token)
+                   .replace('__NET_MAX__', str(self.module.NETWORK_MAX))
+                   .replace('__NET_BODY__', str(self.module.NETWORK_BODY_CHARS)))
+        fetch = (self.module.NET_FETCH_JS.replace('__NET_TOKEN__', self.token)
+                 .replace('__NET_MAX__', str(self.module.NETWORK_MAX))
+                 .replace('__NET_BODY__', str(self.module.NETWORK_BODY_CHARS)))
+        return install, fetch
+
+    def test_captures_fetch_xhr_and_masks_sensitive_parts(self):
+        page = self._page()
+        install, fetch_js = self._scripts()
+        try:
+            page.evaluate(install)
+            page.evaluate("""async () => {
+              await fetch('/api/ok?token=abc&id=3');
+              await fetch('/api/err');
+              try { await fetch('/api/fail'); } catch (e) {}
+              await new Promise((resolve) => {
+                const x = new XMLHttpRequest();
+                x.open('GET', '/api/xhr?password=xx');
+                x.onloadend = resolve;
+                x.send();
+              });
+            }""")
+            page.wait_for_timeout(200)
+            data = page.evaluate('() => {' + fetch_js + '}')
+            self.assertEqual(len(data), 4)
+            ok, err, fail, xhr = data
+            self.assertEqual(ok['status'], 200)
+            self.assertIn('/api/ok?token=***&id=3', ok['url'])
+            self.assertIn('"token": "***"', ok['body'])
+            self.assertNotIn('secret-token', ok['body'])
+            self.assertEqual(err['status'], 500)
+            self.assertIn('boom', err['body'])
+            self.assertEqual(fail['status'], 0)
+            self.assertFalse(fail['pending'])
+            self.assertTrue(fail['error'])
+            self.assertEqual(xhr['status'], 200)
+            self.assertIn('/api/xhr?password=***', xhr['url'])
+            self.assertEqual(xhr['body'], 'ok')
+        finally:
+            page.close()
+
+    def test_merges_consecutive_identical_polling_requests(self):
+        page = self._page()
+        install, fetch_js = self._scripts()
+        try:
+            page.evaluate(install)
+            page.evaluate("""async () => {
+              for (let i = 0; i < 5; i++) { await fetch('/api/ok?poll=1'); }
+            }""")
+            page.wait_for_timeout(150)
+            data = page.evaluate('() => {' + fetch_js + '}')
+            self.assertEqual(len(data), 1)
+            self.assertEqual(data[0]['status'], 200)
+            self.assertEqual(data[0]['repeat'], 5)
+            self.assertEqual(data[0]['url'].split('?')[0], 'example.test/api/ok')
+        finally:
+            page.close()
+
+    def test_long_body_keeps_head_and_tail(self):
+        page = self._page()
+        install, fetch_js = self._scripts()
+        try:
+            page.evaluate(install)
+            page.evaluate("""async () => {
+              await fetch('/api/long');
+            }""")
+            page.wait_for_timeout(150)
+            data = page.evaluate('() => {' + fetch_js + '}')
+            body = data[0]['body']
+            self.assertLessEqual(len(body), 300)
+            self.assertIn('…', body)
+            self.assertIn('tail-marker', body)
+        finally:
+            page.close()
+
+    def test_keeps_last_ten_and_survives_reload(self):
+        page = self._page()
+        install, fetch_js = self._scripts()
+        try:
+            page.evaluate(install)
+            page.evaluate("""async () => {
+              for (let i = 0; i < 12; i++) { await fetch('/api/ok?n=' + i); }
+            }""")
+            data = page.evaluate('() => {' + fetch_js + '}')
+            self.assertEqual(len(data), 10)
+            self.assertIn('n=2', data[0]['url'])
+            self.assertIn('n=11', data[-1]['url'])
+            # 刷新后 window 上的 hook 丢了，重新注入同一 token：旧记录仍在且能继续追加
+            page.reload()
+            page.evaluate(install)
+            page.evaluate("async () => { await fetch('/api/ok?n=after'); }")
+            page.wait_for_timeout(100)
+            data = page.evaluate('() => {' + fetch_js + '}')
+            self.assertEqual(len(data), 10)
+            self.assertIn('n=after', data[-1]['url'])
+            self.assertIn('n=11', data[-2]['url'])
+        finally:
+            page.close()
+
+
 class PickProtocolTest(unittest.TestCase):
     """调试页「拾取元素」：control.json 的 pick 字段、pick.json 状态机、候选生成。"""
 

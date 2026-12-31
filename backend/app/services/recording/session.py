@@ -219,7 +219,17 @@ CLEAR_OVERLAY_JS = (
 )
 # 录制时顺手把匹配元素的内容存下来：浏览器一关就再也查不到了，
 # 而步骤栏、生成注释都要能说清「那两个元素分别是什么」。
-MATCH_SUMMARY_JS = """(els) => els.slice(0, 10).map((el) => {
+# pick 可选：给一组 0 基下标时只取这几条（AI 选取用「前 4 条 + 录制时那一条」），
+# 不传时仍取前 10 条（不唯一弹窗 / 录制时存匹配）。返回的 n 是元素在原匹配里的 1 基序号，
+# 不能按返回列表的位置重新编号——跳着取时位置和真实序号对不上。
+MATCH_SUMMARY_JS = """(els, pick) => {
+  const indexes = Array.isArray(pick)
+    ? pick
+    : els.slice(0, 10).map((_, i) => i);
+  return indexes
+    .filter((i) => Number.isInteger(i) && i >= 0 && i < els.length)
+    .map((i) => {
+  const el = els[i];
   const row = el.closest('tr, li, [role=row], [role=listitem], dd, article');
   const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
   const r = el.getBoundingClientRect();
@@ -227,6 +237,7 @@ MATCH_SUMMARY_JS = """(els) => els.slice(0, 10).map((el) => {
   // 聚焦出来是一条竖缝，看不到张三/李四。框本身仍然画在元素上。
   const rr = row ? row.getBoundingClientRect() : null;
   return {
+    n: i + 1,
     tag: el.tagName.toLowerCase(),
     text: clean(el.innerText || el.value || '').slice(0, 60),
     // 行文本是弹窗里区分「张三 / 李四」的主判据，40 字常把手机号和部门截掉；
@@ -244,7 +255,8 @@ MATCH_SUMMARY_JS = """(els) => els.slice(0, 10).map((el) => {
     row_w: rr ? Math.round(rr.width) : null,
     row_h: rr ? Math.round(rr.height) : null,
   };
-})"""
+  });
+}"""
 MAX_MATCH_ITEMS = 10
 # 录制中多久没「动作」就自动停。判的是**最后一次活动**，不是录制总时长：
 # 一直在点就一直活着，录几个小时都不停。活动 = 真正录成步骤的页面事件（点击/输入/
@@ -985,6 +997,13 @@ class RecordingSession(object):
         只读录制数据，只往页面上画一次框（不画出来等于没验证）。浏览器关掉时 ok=False。
         """
         return self._call('locate', no=no, framework=framework)
+
+    def ai_locator_context(self, no, framework='playwright-ts'):
+        """给「AI 选取」准备当前页面上的候选上下文（实时命中数 + 少量匹配元素信息）。
+
+        只在用户手动点按钮时调用；Playwright 对象不能跨线程，所以在录制线程里数。
+        """
+        return self._call('ai_locator_context', no=no, framework=framework)
 
     def clear_highlight(self):
         return self._call('clear_highlight')
@@ -3604,14 +3623,20 @@ class RecordingSession(object):
             'error': st.get('error'),
             'fresh': bool(st.get('fresh')),
             'seconds': st.get('seconds'),
+            # 慢速回放时每步之间的停顿（毫秒）；0 = 正常速度。
+            'delay_ms': int(st.get('delay_ms') or 0),
             # 全量回放前清掉过哪些站点（origin 列表）。前端据此标一句「已清登录态」，
             # 也让「为什么这次 goto 落到了登录页、上次没有」有据可查。
             'reset': list(st.get('reset') or []),
         }
 
-    def start_replay(self, from_no=None, fresh=False):
-        """开始就地回放。from_no 为空或 fresh 为真时从第 1 步开始。"""
-        return self._call('replay_start', from_no=from_no, fresh=fresh)
+    def start_replay(self, from_no=None, fresh=False, delay_ms=0):
+        """开始就地回放。from_no 为空或 fresh 为真时从第 1 步开始。
+
+        delay_ms 是慢速回放时每步之间的停顿（毫秒），只影响观看节奏，
+        不改断言等待和超时。
+        """
+        return self._call('replay_start', from_no=from_no, fresh=fresh, delay_ms=delay_ms)
 
     def stop_replay(self):
         """停回放：先把标志位落下，再走命令收尾。
@@ -3771,7 +3796,7 @@ class RecordingSession(object):
             time.sleep(0.2)
         return ok
 
-    def _start_replay_now(self, from_no=None, fresh=False):
+    def _start_replay_now(self, from_no=None, fresh=False, delay_ms=0):
         if self._context is None or not self._context.pages:
             raise RecordingError('浏览器已关闭，没有可以回放的页面')
         if self.status not in ('recording', 'stopped'):
@@ -3828,11 +3853,18 @@ class RecordingSession(object):
             except Exception:  # noqa: BLE001 - 收不起来也要继续跑，最多还是原来的宽度
                 logger.warning('回放开始时收起面板失败', exc_info=True)
                 self._replay_panel_auto = False
+        try:
+            delay_ms = int(delay_ms or 0)
+        except (TypeError, ValueError):
+            delay_ms = 0
+        # 上限兜底：接口层已经拦过，这里防止内部调用传进离谱的停顿把回放拖死。
+        delay_ms = max(0, min(5000, delay_ms))
         self._replay = {
             'running': True,
             'status': 'running',
             'steps': steps,
             'index': start,
+            'delay_ms': delay_ms,
             'from_no': self._replay_origin_no(steps[start]),
             'total': len(steps),
             'done': 0,
@@ -3960,6 +3992,7 @@ class RecordingSession(object):
             st['current'] = self._replay_origin_no(upcoming)
             self._replay_mark_ok(step, hint)
             self._replay_clear_error(st)
+            self._replay_pace(st, info.value, self._replay_origin_no(upcoming), st['index'])
             return
         _chosen, _poll, hint = replay_mod.run_step_with_timing(
             step, page, st['framework'],
@@ -3974,6 +4007,27 @@ class RecordingSession(object):
         st['index'] = i + 1
         st['done'] = i + 1
         self._replay_mark_ok(step, hint)
+        self._replay_pace(st, page, self._replay_origin_no(step), st['index'])
+
+    def _replay_pace(self, st, page, done_origin, next_index):
+        """慢速回放：两个用户可见步骤之间停一下，方便人眼看清楚。
+
+        - 动作调用展开出的子步骤共用同一个原始编号，只在整次调用结束后停一次；
+        - 最后一步结束后不停（结论条直接出现，不白等）；
+        - 用 yieldpoint.sleep 而不是 time.sleep：每 250ms 检查停止标志并处理面板命令，
+          慢速播放时点「停止回放」仍然能马上响应。
+        """
+        delay = int(st.get('delay_ms') or 0)
+        if delay <= 0:
+            return
+        steps = st.get('steps') or []
+        if next_index >= len(steps):
+            return
+        if self._replay_origin_no(steps[next_index]) == done_origin:
+            return
+        from app.services.recording import yieldpoint
+        yieldpoint.sleep(page, delay, stop=self._replay_should_stop,
+                         pump=self._serve_ui_commands)
 
     def _replay_fail(self, st, exc):
         no = st.get('current')
@@ -4161,7 +4215,8 @@ class RecordingSession(object):
                 elif name == 'replay_window_close':
                     result = self._close_replay_window_now()
                 elif name == 'replay_start':
-                    result = self._start_replay_now(kwargs.get('from_no'), kwargs.get('fresh'))
+                    result = self._start_replay_now(kwargs.get('from_no'), kwargs.get('fresh'),
+                                                    kwargs.get('delay_ms'))
                 elif name == 'replay_stop':
                     result = self._stop_replay_now()
                 elif name == 'relayout':
@@ -4202,6 +4257,9 @@ class RecordingSession(object):
                                                  kwargs.get('desc'))
                 elif name == 'locate':
                     result = self._locate_now(kwargs['no'], kwargs.get('framework') or 'playwright-ts')
+                elif name == 'ai_locator_context':
+                    result = self._ai_locator_context_now(kwargs['no'],
+                                                          kwargs.get('framework') or 'playwright-ts')
                 elif name == 'clear_highlight':
                     result = self._clear_highlight_now()
                 elif name == 'set_chosen':
@@ -6578,7 +6636,7 @@ class RecordingSession(object):
             'desc': (info or {}).get('desc'),
             'recorded_count': (info or {}).get('matches'),
             'candidates': _candidate_rows(target.get('candidates') or [], info, framework),
-            # 用户手动指定过哪一条：界面要能显示「已选定」并给出「恢复自动」的出口。
+            # 用户手动指定 / AI 选取过哪一条：界面要能显示「已选定」。
             # 只给 desc，index 属于「多个匹配里选第几个」，那条信息在候选行上已经有了。
             'chosen': (target.get('chosen') or {}).get('desc'),
             # 手动选的是这一条的第几个（0 基）。只有 count > 1 的候选才会有值：
@@ -6626,6 +6684,127 @@ class RecordingSession(object):
             visible=bool(active and active.get('visible')),
             items=items[:LOCATE_MAX_ITEMS],
         )
+
+    def _ai_locator_context_now(self, no, framework='playwright-ts'):
+        """收集「AI 选取」需要的上下文：目标快照 + 每条候选此刻的命中数和少量匹配摘要。
+
+        候选先补一遍（和打开定位详情同口径），但只返回当前框架下、此刻真的命中的候选；
+        命中 0 个或录制时就指错（relation=other）的直接不给模型，避免它选一条跑不通的。
+        这里只读页面，不写录制数据；真正采用仍走 set_chosen。
+        """
+        step = self._find_step(no)
+        target = step.get('target') or {}
+        if not target:
+            raise RecordingError('这一步没有目标元素')
+        frame = step.get('_frame') or self._app_frame()
+        if frame is None:
+            raise RecordingError('看不到页面，浏览器可能已经关闭')
+        try:
+            self._top_up_candidates(step, target, frame, framework)
+        except Exception:  # noqa: BLE001 - 补候选是增强，出错也用已有候选
+            pass
+        snap = target.get('snap') or {}
+        candidates = []
+        for index, candidate in enumerate(pool_for(framework, target.get('candidates') or []), 1):
+            if candidate.get('relation') == 'other':
+                continue
+            spec = candidate.get('spec')
+            if not spec:
+                continue
+            try:
+                locator = build_locator(frame, spec)
+                live_count = int(locator.count())
+            except Exception:  # noqa: BLE001 - 页面正在变化/元素消失：这条此刻不可用
+                continue
+            if live_count <= 0:
+                continue
+            recorded_index = candidate.get('index')
+            recorded_nth = (recorded_index + 1
+                            if isinstance(recorded_index, int)
+                            and not isinstance(recorded_index, bool)
+                            and recorded_index >= 0 else None)
+            matches = []
+            try:
+                # 命中唯一时 1 条就够；多命中时前 4 条 + 录制时那一条（超出前 4 才补）。
+                # 目标常在第 5 个以后，前 4 条里看不到它，补上 recorded_nth 对应的匹配，
+                # 模型才能用行文字/可见性核对序号，而不是只盲信 recorded_nth。
+                if live_count == 1:
+                    pick = [0]
+                elif recorded_nth is None:
+                    pick = None  # 老数据没有录制序号：退回前 10 条
+                elif recorded_nth > 4:
+                    pick = [0, 1, 2, 3, recorded_nth - 1]
+                else:
+                    pick = [0, 1, 2, 3]
+                raw_items = locator.evaluate_all(MATCH_SUMMARY_JS, pick) or []
+                limit = 10 if pick is None else len(pick)
+                for item in raw_items[:limit]:
+                    if not isinstance(item, dict):
+                        continue
+                    n = item.get('n')
+                    if not isinstance(n, int) or isinstance(n, bool):
+                        n = len(matches) + 1
+                    entry = {'n': n}
+                    if live_count > 1 and recorded_nth is not None and n == recorded_nth:
+                        entry['recorded'] = True
+                    for key in ('tag', 'text', 'row', 'visible'):
+                        value = item.get(key)
+                        if value not in (None, ''):
+                            entry[key] = value
+                    matches.append(entry)
+            except Exception:  # noqa: BLE001 - 匹配摘要拿不到不影响选候选
+                matches = []
+            row = {
+                'id': index,
+                'kind': candidate.get('kind'),
+                'desc': candidate.get('desc'),
+                'live_count': live_count,
+                'recorded_count': candidate.get('count'),
+                'relation': candidate.get('relation'),
+                # id_loose / rf_id_loose 是含数字、可能是自增序号的 id：对规则是「降级」，
+                # 对模型也要明说它不稳定，否则模型会把 input-v-162 当成「稳定 id」。
+                'volatile': (bool(candidate.get('volatile'))
+                             or candidate.get('kind') in ('id_loose', 'rf_id_loose')),
+                'vendor': bool(candidate.get('vendor')),
+                'recorded_nth': recorded_nth,
+                'matches': matches,
+            }
+            candidates.append(row)
+        if not candidates:
+            raise RecordingError('当前页面上没有命中的候选，无法让 AI 选取')
+        page_url = ''
+        page_title = ''
+        try:
+            page_url = frame.url or ''
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            page_title = frame.title() or ''
+        except Exception:  # noqa: BLE001
+            pass
+        info = emit._locator_info(target, framework) if target else None
+        return {
+            'step': {
+                'no': no,
+                'type': step.get('type'),
+                'label': step.get('label') or '',
+                'value': step.get('value') or '',
+            },
+            'target': {
+                'alias': target.get('alias') or '',
+                'page': target.get('page') or None,
+                'snapshot': snap,
+            },
+            'framework': framework,
+            'page_url': page_url,
+            'page_title': page_title,
+            'current': {
+                'desc': (info or {}).get('desc'),
+                'kind': (info or {}).get('kind'),
+                'mode': (info or {}).get('mode'),
+            },
+            'candidates': candidates,
+        }
 
     def _set_chosen_now(self, no, desc, index=None):
         step = self._find_step(no)

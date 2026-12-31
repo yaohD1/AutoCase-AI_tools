@@ -16,7 +16,7 @@ from app.services.automation_generator import AutomationScriptGenerator
 from app.services.opencode_runner import OpenCodeRunner
 from app.models import RecordingDraft, TestCase, db
 from app.models.recording_generation import RecordingGeneration
-from app.services.recording import ai_operator, assets, debug, detect, draft_io, drafts, emit, grouping, guard, naming, records, replay, runner
+from app.services.recording import ai_operator, assets, debug, detect, draft_io, drafts, emit, grouping, guard, locator_ai, naming, records, replay, runner
 from app.services.recording import emit_session, intent, memory, progress, table_probe, verify
 from app.services.recording.ask_pool import AskUnavailable
 from app.services.recording.session import RecordingBusy, RecordingError, RecordingSession
@@ -767,6 +767,45 @@ def choose_recording_target(no):
     if index is not None and (not isinstance(index, int) or index < 0):
         return _error('index 必须是非负整数，或者不传', 400)
     return _mutate(lambda session: session.set_chosen(no, desc, index))
+
+
+@recording_bp.route('/automation/recording/steps/<int:no>/ai-pick', methods=['POST'])
+def ai_pick_recording_target(no):
+    """用户手动点击「AI 选取」：让模型从当前页面上实时命中的候选里挑一条。
+
+    不自动触发，只在定位详情弹窗里手动调用。模型只能选候选，不能编造定位；
+    选中的结果仍走 set_chosen 落库，生成/回放继续和手动选定同一套口径。
+    """
+    session = RecordingSession.current()
+    if session is None:
+        return _error('没有录制', 404)
+    if not session.snapshot().get('browser_open'):
+        return _error('浏览器已关闭，无法在当前页面校验定位', 409)
+    body = request.get_json(silent=True) or {}
+    model = str(body.get('model') or '').strip()
+    if '/' not in model:
+        return _error('请先在配置里选择模型', 400)
+    framework = body.get('framework') or getattr(session, 'framework', None) or 'playwright-ts'
+    try:
+        context = session.ai_locator_context(no, framework)
+        result = locator_ai.choose(
+            context, lambda system, prompt: _ask_text(session, model, system, prompt))
+        snapshot = session.set_chosen(no, result['desc'], result['index'])
+        snapshot['ai_pick'] = {
+            'desc': result['desc'],
+            'index': result['index'],
+            'nth': result['nth'],
+            'reason': result['reason'],
+            'kind': result.get('kind'),
+            'model': model,
+        }
+        return jsonify(snapshot), 200
+    except locator_ai.LocatorAIError as exc:
+        return _error(str(exc), 422)
+    except RecordingError as exc:
+        return _error(str(exc), 409)
+    except (RuntimeError, ValueError) as exc:
+        return _error('AI 选取失败：%s' % exc, 502)
 
 
 @recording_bp.route('/automation/recording/steps/<int:no>/degrade', methods=['POST'])
@@ -2257,7 +2296,15 @@ def start_recording_replay():
     except (TypeError, ValueError):
         return _error('from_no 必须是步骤编号', 400)
     fresh = bool(body.get('fresh'))
-    return _mutate(lambda session: session.start_replay(from_no=from_no, fresh=fresh))
+    # 慢速回放：每步之间停顿的毫秒数（0 = 正常速度）。只影响观看节奏，不改断言超时。
+    try:
+        delay_ms = int(body.get('delay_ms') or 0)
+    except (TypeError, ValueError):
+        return _error('delay_ms 必须是毫秒数', 400)
+    if delay_ms < 0 or delay_ms > 5000:
+        return _error('delay_ms 需在 0 到 5000 毫秒之间', 400)
+    return _mutate(lambda session: session.start_replay(
+        from_no=from_no, fresh=fresh, delay_ms=delay_ms))
 
 
 @recording_bp.route('/automation/recording/replay/stop', methods=['POST'])
@@ -2271,11 +2318,28 @@ def stop_recording_replay():
 def start_ai_case_operator():
     body = request.get_json(silent=True) or {}
     case_id = str(body.get('case_id') or '').strip()
-    if not case_id:
-        return _error('请选择一条用例', 400)
-    testcase = TestCase.query.get(case_id)
-    if not testcase:
-        return _error('用例不存在', 404)
+    if case_id:
+        testcase = TestCase.query.get(case_id)
+        if not testcase:
+            return _error('用例不存在', 404)
+        case = testcase.to_dict()
+    else:
+        raw = body.get('case') if isinstance(body.get('case'), dict) else body
+        title = str(raw.get('title') or '').strip()
+        steps = ai_operator.case_steps(raw)
+        if not title:
+            return _error('请填写用例标题', 400)
+        if not steps:
+            return _error('请填写测试步骤', 400)
+        case = {
+            'id': '',
+            'title': title,
+            'module': str(raw.get('module') or '').strip(),
+            'priority': str(raw.get('priority') or '').strip(),
+            'preconditions': str(raw.get('preconditions') or '').strip(),
+            'steps': steps,
+            'expected': str(raw.get('expected') or '').strip(),
+        }
     base_url = str(body.get('base_url') or '').strip()
     parsed = urlparse(base_url)
     if parsed.scheme not in ('http', 'https') or not parsed.netloc:
@@ -2285,7 +2349,10 @@ def start_ai_case_operator():
         return _error('请先在配置里选择模型', 400)
     try:
         data = ai_operator.start_case_run(
-            _opencode_config(), testcase.to_dict(), base_url, model)
+            _opencode_config(), case, base_url, model,
+            panel_url=current_app.config.get('RECORDING_PANEL_URL'),
+            theme=body.get('theme'),
+            palette=body.get('palette'))
     except ai_operator.OperatorBusy as exc:
         return _error(str(exc), 409)
     except ValueError as exc:
@@ -2304,6 +2371,17 @@ def get_ai_case_operator(run_id):
 @recording_bp.route('/automation/recording/ai-operator/<run_id>/cancel', methods=['POST'])
 def cancel_ai_case_operator(run_id):
     data = ai_operator.cancel_run(run_id)
+    if not data:
+        return _error('这次执行不存在或已过期', 404)
+    return jsonify(data), 200
+
+
+@recording_bp.route('/automation/recording/ai-operator/<run_id>/panel', methods=['POST'])
+def set_ai_case_operator_panel(run_id):
+    body = request.get_json(silent=True) or {}
+    if 'hidden' not in body:
+        return _error('缺少 hidden 参数', 400)
+    data = ai_operator.set_panel_hidden(run_id, bool(body.get('hidden')))
     if not data:
         return _error('这次执行不存在或已过期', 404)
     return jsonify(data), 200

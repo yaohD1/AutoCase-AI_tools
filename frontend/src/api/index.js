@@ -84,6 +84,9 @@ export default {
   getTestcase(id) {
     return api.get(`/cases/${id}`)
   },
+  createTestcase(data) {
+    return api.post('/cases', data)
+  },
   updateTestcase(id, data) {
     return api.put(`/cases/${id}`, data)
   },
@@ -472,9 +475,10 @@ batchDeleteTestcases(ids) {
     return api.post(`/automation/recording/steps/${no}/move`, { direction })
   },
   // 即时回放：在录制用的浏览器里跑，不新开窗口。from_no 给了就是从这步接着跑。
+  // delay_ms 是慢速回放时每步之间的停顿（毫秒，0 = 正常速度）。
   // 请求本身只负责「开始」，跑的过程靠轮询 snapshot.replay 看进度。
-  startRecordingReplay({ from_no = null, fresh = false } = {}) {
-    return api.post('/automation/recording/replay/start', { from_no, fresh })
+  startRecordingReplay({ from_no = null, fresh = false, delay_ms = 0 } = {}) {
+    return api.post('/automation/recording/replay/start', { from_no, fresh, delay_ms })
   },
   stopRecordingReplay() {
     return api.post('/automation/recording/replay/stop')
@@ -488,6 +492,9 @@ batchDeleteTestcases(ids) {
   },
   cancelAiCaseOperator(runId) {
     return api.post(`/automation/recording/ai-operator/${runId}/cancel`)
+  },
+  setAiCaseOperatorPanel(runId, hidden) {
+    return api.post(`/automation/recording/ai-operator/${runId}/panel`, { hidden: !!hidden })
   },
   // 封装：把连续的几步换成一个具名动作，原位置变成一次调用。
   // params 每项 {step, key, label, field}，不传就是不参数化。
@@ -660,6 +667,9 @@ batchDeleteTestcases(ids) {
     return api.post(`/automation/recording/steps/${no}/chosen`, { desc, index }, { timeout: 30000 })
   },
   // 定位详情：采用的定位 + 此刻页面上的存在性 / 唯一性。顺带在页面上把匹配框出来。
+  aiPickRecordingTarget(no, model, framework) {
+    return api.post(`/automation/recording/steps/${no}/ai-pick`, { model, framework }, { timeout: 180000 })
+  },
   locateRecordingStep(no, framework) {
     return api.post(`/automation/recording/steps/${no}/locate`, { framework }, { timeout: 30000 })
   },

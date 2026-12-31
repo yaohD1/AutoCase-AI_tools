@@ -13,6 +13,7 @@ from app import create_app  # noqa: E402
 from app.services.recording.session import RecordingSession  # noqa: E402
 
 REPLAY = '/api/automation/recording/replay'
+REPLAY_START = '/api/automation/recording/replay/start'
 STEPS = [{'no': 1, 'type': 'goto', 'url': 'http://x/'}]
 
 
@@ -219,6 +220,48 @@ class RecordingUrlThemeTest(unittest.TestCase):
 
     def test_invalid_palette_is_dropped(self):
         self.assertNotIn('palette=', self._url('panel', 'dark', 'purple'))
+
+
+class ReplayStartRouteTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_app()
+        cls.app.config['TESTING'] = True
+        cls.client = cls.app.test_client()
+
+    def setUp(self):
+        RecordingSession._current = None
+
+    def _fake(self):
+        class FakeSession:
+            def __init__(self):
+                self.calls = []
+
+            def start_replay(self, **kwargs):
+                self.calls.append(kwargs)
+                return {'replay': {'running': True}}
+
+        session = FakeSession()
+        RecordingSession._current = session
+        return session
+
+    def test_delay_ms_passed_to_session(self):
+        session = self._fake()
+        resp = self.client.post(REPLAY_START, json={'fresh': True, 'delay_ms': 500})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(session.calls, [{'from_no': None, 'fresh': True, 'delay_ms': 500}])
+
+    def test_delay_ms_defaults_to_zero(self):
+        session = self._fake()
+        resp = self.client.post(REPLAY_START, json={'fresh': True})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(session.calls[0]['delay_ms'], 0)
+
+    def test_bad_delay_ms_rejected(self):
+        for bad in (-1, 5001, 'abc'):
+            self._fake()
+            resp = self.client.post(REPLAY_START, json={'delay_ms': bad})
+            self.assertEqual(resp.status_code, 400, bad)
 
 
 if __name__ == '__main__':

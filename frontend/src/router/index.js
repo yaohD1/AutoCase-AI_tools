@@ -11,6 +11,7 @@ const Scripts = () => import('../views/Scripts.vue')
 const AutomationGenerationDetail = () => import('../views/AutomationGenerationDetail.vue')
 const AutomationRecords = () => import('../views/AutomationRecords.vue')
 const Recording = () => import('../views/Recording.vue')
+const AiOperatorPanel = () => import('../views/AiOperatorPanel.vue')
 const ReplayDebug = () => import('../views/ReplayDebug.vue')
 const RecordingRecords = () => import('../views/RecordingRecords.vue')
 const TestRuns = () => import('../views/TestRuns.vue')
@@ -56,6 +57,12 @@ const routes = [
     path: '/recording',
     name: 'Recording',
     component: Recording
+  },
+  {
+    // AI 执行用例的步骤面板：后端用 --app 窗口打开，默认收起成右侧把手。
+    path: '/ai-operator-panel',
+    name: 'AiOperatorPanel',
+    component: AiOperatorPanel
   },
   {
     path: '/recording/replay',

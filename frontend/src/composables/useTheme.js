@@ -34,24 +34,24 @@ export const THEME_PALETTES = [
   },
   {
     id: 'sage',
-    // 浅色是暖白 + 松石绿；深色不沿用绿色底，换成石墨 + 暖铜的“石墨琥珀”。
+    // 浅色是暖白 + 松石绿；深色换成暮紫底 + 低饱和玫红，和浅色冷暖互补。
     name: '暖调双生',
     lightName: '松石暖白',
-    darkName: '石墨琥珀',
+    darkName: '暮夜玫紫',
     desc: '暖白与松石绿',
-    darkDesc: '石墨底与暖铜',
+    darkDesc: '暮紫底与灰玫红',
     light: { page: '#f4f2ec', card: '#fffdf9', topbar: '#1b2f27', accent: '#0f7b68', line: '#bed2c7' },
-    dark: { page: '#17181b', card: '#212226', topbar: '#1a1b1f', accent: '#b97042', line: '#3a3a3f' },
+    dark: { page: '#141018', card: '#1d1624', topbar: '#18121f', accent: '#d07aa6', line: '#382c42' },
   },
   {
     id: 'glacier',
     name: '冰川海盐',
     lightName: '冰川海盐',
-    darkName: '冰川海盐',
+    darkName: '曜石紫晶',
     desc: '浅海盐与深青',
-    darkDesc: '深海盐与青色',
+    darkDesc: '曜石底与柔紫',
     light: { page: '#f1f6f7', card: '#ffffff', topbar: '#12313b', accent: '#0b7f90', line: '#bcd7db' },
-    dark: { page: '#0e1a1e', card: '#14242a', topbar: '#0d242b', accent: '#1e98aa', line: '#2c4851' },
+    dark: { page: '#0f1117', card: '#171a23', topbar: '#12141f', accent: '#8b7cf6', line: '#2c3040' },
   },
 ]
 

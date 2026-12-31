@@ -204,6 +204,65 @@ class ReplayHereTest(unittest.TestCase):
         s = _session([_step(1)])
         self.assertIsNone(s.replay_snapshot())
 
+    def test_pace_delay_between_steps(self):
+        """慢速回放：两个可见步骤之间停一下，最后一步跑完不停。"""
+        s = _session([_step(1), _step(2), _step(3)])
+        slept = []
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)), \
+             mock.patch('app.services.recording.yieldpoint.sleep',
+                        side_effect=lambda page, ms, **kw: slept.append(ms)):
+            s._start_replay_now(delay_ms=500)
+            s._replay_tick()
+            s._replay_tick()
+            s._replay_tick()
+        self.assertEqual(slept, [500, 500])
+        self.assertEqual(s.replay_snapshot()['delay_ms'], 500)
+        self.assertEqual(s.replay_snapshot()['status'], 'done')
+
+    def test_pace_skips_action_substeps(self):
+        """动作展开的子步骤共用原编号，只在整次调用结束后停一次。"""
+        s = _session([_step(1), _step(2, 'call', action='a1'), _step(3)])
+        s._actions = {'a1': {'id': 'a1', 'name': '登录', 'steps': [
+            {'type': 'fill', 'target': {'alias': 'user'}},
+            {'type': 'click', 'target': {'alias': 'ok'}},
+        ]}}
+        slept = []
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)), \
+             mock.patch('app.services.recording.yieldpoint.sleep',
+                        side_effect=lambda page, ms, **kw: slept.append(ms)):
+            s._start_replay_now(delay_ms=500)
+            for _ in range(4):
+                s._replay_tick()
+        # 1 → 动作第 1 步之间停一次，动作内部两步之间不停，动作结束 → 3 停一次。
+        self.assertEqual(slept, [500, 500])
+        self.assertEqual(s.replay_snapshot()['status'], 'done')
+
+    def test_normal_speed_never_sleeps(self):
+        s = _session([_step(1), _step(2)])
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)), \
+             mock.patch('app.services.recording.yieldpoint.sleep') as sleeper:
+            s._start_replay_now()
+            s._replay_tick()
+            s._replay_tick()
+        sleeper.assert_not_called()
+        self.assertEqual(s.replay_snapshot()['delay_ms'], 0)
+
+    def test_stop_during_pace_marks_stopped(self):
+        s = _session([_step(1), _step(2)])
+
+        def stop_now(page, ms, **kw):
+            s._stop_replay_now()
+            raise replay_mod.ReplayStopped()
+
+        with mock.patch.object(replay_mod, '_run_step', return_value=(None, None)), \
+             mock.patch('app.services.recording.yieldpoint.sleep', side_effect=stop_now):
+            s._start_replay_now(delay_ms=500)
+            s._replay_tick()
+        snap = s.replay_snapshot()
+        self.assertEqual(snap['status'], 'stopped')
+        self.assertFalse(snap['running'])
+        self.assertEqual(snap['done'], 1)
+
 
 class TimingProbeTest(unittest.TestCase):
     """回放时暴露时序问题：慢/重试过给提示，定位错不误报。"""

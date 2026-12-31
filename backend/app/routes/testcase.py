@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from flask import Blueprint, request, jsonify, current_app
 from datetime import datetime
 from app.models import (
@@ -462,6 +463,71 @@ def get_testcases():
         'pending_count': pending_count,
         'image_options': image_options
     }), 200
+
+def _manual_steps(raw):
+    """把手动填写的步骤统一成字符串列表；兼容列表、JSON 数组和多行文本。"""
+    items = []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if text.startswith('['):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    items = parsed
+            except ValueError:
+                pass
+        if not items:
+            items = text.splitlines()
+    cleaned = []
+    for item in items:
+        line = str(item or '').strip()
+        line = re.sub(r'^步骤\d*[：:]\s*', '', line)
+        line = re.sub(r'^\d+\s*[.、)）]\s*', '', line).strip()
+        if line:
+            cleaned.append(line)
+    return cleaned
+
+
+@testcase_bp.route('/cases', methods=['POST'])
+def create_testcase():
+    """手动创建一条用例（例如 AI 执行用例里的「保存为用例」）。直接落为已通过。"""
+    data = request.get_json(silent=True) or {}
+    project_id = str(data.get('project_id') or '').strip()
+    sprint_id = str(data.get('sprint_id') or '').strip()
+    title = str(data.get('title') or '').strip()
+    if not project_id:
+        return jsonify({'error': '请选择项目'}), 400
+    if not Project.query.get(project_id):
+        return jsonify({'error': '项目不存在'}), 404
+    if not sprint_id:
+        return jsonify({'error': '请选择迭代'}), 400
+    sprint = Sprint.query.get(sprint_id)
+    if not sprint or sprint.project_id != project_id:
+        return jsonify({'error': '迭代不存在或不属于该项目'}), 400
+    if not title:
+        return jsonify({'error': '用例标题不能为空'}), 400
+    steps = _manual_steps(data.get('steps'))
+    if not steps:
+        return jsonify({'error': '测试步骤不能为空'}), 400
+    testcase = TestCase(
+        project_id=project_id,
+        sprint_id=sprint_id,
+        module=str(data.get('module') or '').strip(),
+        test_point=str(data.get('test_point') or '').strip(),
+        title=title,
+        priority=str(data.get('priority') or 'P2').strip() or 'P2',
+        preconditions=str(data.get('preconditions') or '').strip(),
+        steps=json.dumps(steps, ensure_ascii=False),
+        expected=str(data.get('expected') or '').strip(),
+        case_type=str(data.get('case_type') or 'functional').strip() or 'functional',
+        status='approved',
+    )
+    db.session.add(testcase)
+    db.session.commit()
+    return jsonify({'success': True, 'testcase': testcase.to_dict()}), 201
+
 
 @testcase_bp.route('/cases/<case_id>', methods=['GET'])
 def get_testcase(case_id):

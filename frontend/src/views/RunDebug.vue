@@ -375,7 +375,7 @@
             {{ analysis.error || '分析失败，稍后再试一次' }}
           </div>
           <div v-else class="rd-ai-body rd-ai-result-in">
-            <!-- 固定几段，顺序就是排查顺序：报错（原文 + 翻译）→ 出错位置 → 原因 → 推荐改法。
+            <!-- 固定几段，顺序就是排查顺序：报错（原文 + 翻译）→ 原因 → 位置 / 定位 / 提示 → 推荐改法。
                  「位置」不来自模型：文件、行号、那一行代码由服务端从现场算出，
                  模型只负责把报错翻成人话、解释为什么、给方向。 -->
             <div class="rd-ai-line">
@@ -389,6 +389,11 @@
                 <div v-if="errorMeaning" class="rd-ai-mean rd-ai-errmean" v-html="errorMeaningHtml"></div>
               </div>
             </div>
+            <p class="rd-ai-line">
+              <span class="rd-ai-k">原因</span>
+              <span class="rd-ai-reason" v-html="causeHtml || '（模型没有给出结论）'"></span>
+            </p>
+
             <div v-if="loc" class="rd-ai-line">
               <span class="rd-ai-k">位置</span>
               <span class="rd-ai-loc">
@@ -407,10 +412,6 @@
             <p v-if="toastFacts" class="rd-ai-line">
               <span class="rd-ai-k">提示</span>
               <span class="rd-ai-probe" v-html="toastFactsHtml"></span>
-            </p>
-            <p class="rd-ai-line">
-              <span class="rd-ai-k">原因</span>
-              <span class="rd-ai-reason" v-html="causeHtml || '（模型没有给出结论）'"></span>
             </p>
 
             <div v-if="analysis.fixes && analysis.fixes.length" class="rd-ai-line">
@@ -5480,7 +5481,7 @@ html[data-rd-host="dock"] .rd-ai-modal-leave-to .rd-ai-dialog { opacity: 0; tran
   from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: none; }
 }
-/* 报错 / 位置 / 原因 / 改法 共用一条 30px 标签列，正文都从 38px 开始，读起来是一列。
+/* 报错 / 原因 / 位置 / 改法 共用一条 30px 标签列，正文都从 38px 开始，读起来是一列。
    行与行之间用细线分隔，内容再多也是一行一件事。 */
 .rd-ai-line { display: flex; gap: 8px; margin: 0; padding: 8px 0; border-top: 1px solid var(--line-faint); }
 .rd-ai-body > .rd-ai-line:first-child { border-top: none; padding-top: 4px; }

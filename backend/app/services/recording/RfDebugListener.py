@@ -31,6 +31,7 @@ import json
 import os
 import re
 import time
+import uuid
 
 STATE_FILE = 'state.json'
 CONTROL_FILE = 'control.json'
@@ -57,6 +58,9 @@ PROBE_MAX_MATCHES = 5
 FAILURE_SHOT_FILE = 'failure.png'
 # 页面提示（toast/snackbar/alert）最多留这么多条，避免提示词和 probe.json 膨胀。
 TOAST_MAX = 20
+# 接口请求摘要：最多留最近 10 条 XHR/fetch，响应正文只截前 300 字。
+NETWORK_MAX = 10
+NETWORK_BODY_CHARS = 300
 # 调试期间每进入一个关键字记一笔时间线，用来把 toast 的时间戳对应到当时步骤/关键字。
 TIMELINE_MAX = 500
 # 前置/后置调用摘要：只留最近几个阶段、每个阶段最多几类失败，避免 state.json 被循环刷爆。
@@ -725,6 +729,234 @@ return (function () {
 })();
 """
 
+# 接口请求观察器：只 hook XHR/fetch（静态资源不进），把最近的接口调用记在
+# window + localStorage（跨页面跳转仍保留，同源），失败时由 probe 取回。
+# 不记录请求头/请求体，响应只留截断摘要；URL 与响应里的 token/password 等做掩码。
+# 每个调试运行/用例带 token，避免读到上一次调试或上一个用例留下的旧记录。
+NET_INSTALL_JS = r"""
+(function () {
+  var KEY = '__autocase_net';
+  var HOOK = '__autocase_net_hooked';
+  var RUN = '__NET_TOKEN__';
+  var MAX = __NET_MAX__;
+  var BODY_MAX = __NET_BODY__;
+  var win = window;
+  win[HOOK] = RUN;
+  win.__autocase_net_run = RUN;
+  function currentRun() { return win.__autocase_net_run || RUN; }
+  function readStore() {
+    var arr = [];
+    try {
+      var raw = win.localStorage && win.localStorage.getItem(KEY);
+      if (raw) { arr = JSON.parse(raw) || []; }
+    } catch (e) { arr = []; }
+    if ((!arr || !arr.length) && win[KEY]) { arr = win[KEY]; }
+    var run = currentRun();
+    arr = (arr || []).filter(function (x) { return x && x.run === run; });
+    return arr;
+  }
+  function saveStore(arr) {
+    // 多存一些再在读取时合并连续重复的轮询请求，避免 10 条里全是同一个接口的重复调用。
+    var STORE_MAX = MAX * 4;
+    if (arr.length > STORE_MAX) { arr = arr.slice(-STORE_MAX); }
+    win[KEY] = arr;
+    try { if (win.localStorage) { win.localStorage.setItem(KEY, JSON.stringify(arr)); } } catch (e) {}
+  }
+  function maskUrl(raw) {
+    var s = String(raw || '');
+    try {
+      var u = new URL(s, win.location && win.location.href ? win.location.href : undefined);
+      var q = [];
+      var params = new URLSearchParams(u.search || '');
+      params.forEach(function (v, k) {
+        if (/token|auth|password|passwd|pwd|secret|cookie|session|signature|^sig$|^key$/i.test(k)) {
+          q.push(encodeURIComponent(k) + '=***');
+        } else {
+          q.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(v).slice(0, 60)));
+        }
+      });
+      var host = u.host ? u.host : '';
+      return (host + (u.pathname || '') + (q.length ? '?' + q.join('&') : '')).slice(0, 200);
+    } catch (e) { return s.split('#')[0].slice(0, 200); }
+  }
+  function snippet(text) {
+    if (text == null) { return ''; }
+    var s = String(text);
+    if (!s) { return ''; }
+    try {
+      s = s.replace(/("(?:[^"]*(?:token|password|passwd|pwd|secret|cookie|authorization)[^"]*)"\s*:\s*)"[^"]*"/gi, '$1"***"');
+    } catch (e) {}
+    s = s.replace(/\s+/g, ' ');
+    if (s.length > BODY_MAX) {
+      // 保留头尾：列表类响应开头是数据，错误信息（msg/message）常在末尾。
+      var head = Math.max(0, BODY_MAX - 80);
+      s = s.slice(0, head) + '…' + s.slice(-70);
+    }
+    return s;
+  }
+  function record(entry) {
+    try {
+      var arr = readStore();
+      arr.push(entry);
+      saveStore(arr);
+    } catch (e) {}
+  }
+  function update(id, patch) {
+    try {
+      var arr = readStore();
+      for (var i = 0; i < arr.length; i++) {
+        if (arr[i] && arr[i].id === id) {
+          for (var k in patch) {
+            if (Object.prototype.hasOwnProperty.call(patch, k)) { arr[i][k] = patch[k]; }
+          }
+          saveStore(arr);
+          return;
+        }
+      }
+    } catch (e) {}
+  }
+  var seq = 0;
+  function start(method, url) {
+    seq += 1;
+    var id = String(Date.now()) + '-' + String(seq) + '-' + Math.random().toString(36).slice(2, 6);
+    var entry = {
+      id: id, run: currentRun(), method: String(method || 'GET').toUpperCase().slice(0, 10),
+      url: maskUrl(url), status: 0, ms: null, pending: true, error: '', body: '',
+      ts: Date.now()
+    };
+    record(entry);
+    return id;
+  }
+  if (win.fetch && !win.fetch.__autocase_net__) {
+    var origFetch = win.fetch;
+    var wrappedFetch = function (input, init) {
+      var method = (init && init.method) || (input && input.method) || 'GET';
+      var url = (typeof input === 'string') ? input : ((input && input.url) || '');
+      var id = start(method, url);
+      var started = Date.now();
+      var p;
+      try { p = origFetch.apply(this, arguments); }
+      catch (e) {
+        update(id, {pending: false, ms: Date.now() - started, status: 0,
+                    error: String((e && e.message) || e).slice(0, 120)});
+        throw e;
+      }
+      return p.then(function (resp) {
+        try {
+          var status = Number(resp && resp.status) || 0;
+          var patch = {status: status, pending: false, ms: Date.now() - started};
+          var ct = '';
+          try { ct = String((resp.headers && resp.headers.get && resp.headers.get('content-type')) || ''); } catch (e2) {}
+          update(id, patch);
+          if (resp && resp.clone && /json|text\/plain|javascript/i.test(ct)) {
+            resp.clone().text().then(function (text) {
+              update(id, {body: snippet(text)});
+            }).catch(function () {});
+          }
+        } catch (e) {
+          update(id, {pending: false, ms: Date.now() - started, status: 0});
+        }
+        return resp;
+      }, function (err) {
+        update(id, {pending: false, status: 0, ms: Date.now() - started,
+                    error: String((err && err.message) || err).slice(0, 120)});
+        throw err;
+      });
+    };
+    wrappedFetch.__autocase_net__ = true;
+    try { win.fetch = wrappedFetch; } catch (e) {}
+  }
+  if (win.XMLHttpRequest && win.XMLHttpRequest.prototype) {
+    var XP = win.XMLHttpRequest.prototype;
+    if (!XP.open.__autocase_net__) {
+      var origOpen = XP.open;
+      var origSend = XP.send;
+      XP.open = function (method, url) {
+        try { this.__ac_net = {method: method, url: url}; } catch (e) {}
+        return origOpen.apply(this, arguments);
+      };
+      XP.open.__autocase_net__ = true;
+      XP.send = function () {
+        var info = this.__ac_net || {};
+        var id = start(info.method || 'GET', info.url || '');
+        var started = Date.now();
+        var xhr = this;
+        var done = false;
+        function finish() {
+          if (done) { return; }
+          done = true;
+          try {
+            var status = Number(xhr.status) || 0;
+            var body = '';
+            var ct = '';
+            try { ct = String((xhr.getResponseHeader && xhr.getResponseHeader('content-type')) || ''); } catch (e) {}
+            if (/json|text\/plain|javascript/i.test(ct) && (xhr.responseType === '' || xhr.responseType === 'text')) {
+              try { body = snippet(xhr.responseText); } catch (e) {}
+            }
+            update(id, {status: status, pending: false, ms: Date.now() - started, body: body,
+                        error: status === 0 ? '请求失败/被中断' : ''});
+          } catch (e) {}
+        }
+        try {
+          xhr.addEventListener('loadend', finish);
+          xhr.addEventListener('error', finish);
+          xhr.addEventListener('abort', finish);
+        } catch (e) {}
+        try { return origSend.apply(this, arguments); }
+        catch (e) {
+          update(id, {pending: false, ms: Date.now() - started, status: 0,
+                      error: String((e && e.message) || e).slice(0, 120)});
+          throw e;
+        }
+      };
+    }
+  }
+  return true;
+})();
+"""
+
+NET_FETCH_JS = r"""
+return (function () {
+  var KEY = '__autocase_net';
+  var RUN = '__NET_TOKEN__';
+  var MAX = __NET_MAX__;
+  var win = window;
+  var arr = [];
+  try {
+    var raw = win.localStorage && win.localStorage.getItem(KEY);
+    if (raw) { arr = JSON.parse(raw) || []; }
+  } catch (e) { arr = []; }
+  if ((!arr || !arr.length) && win[KEY]) { arr = win[KEY]; }
+  arr = (arr || []).filter(function (x) { return x && x.run === RUN; });
+  var res = [];
+  for (var i = 0; i < arr.length; i++) {
+    var it = arr[i] || {};
+    var item = {
+      method: String(it.method || 'GET').slice(0, 10),
+      url: String(it.url || '').slice(0, 200),
+      status: Number(it.status) || 0,
+      ms: it.ms == null ? null : Number(it.ms),
+      pending: !!it.pending,
+      error: String(it.error || '').slice(0, 120),
+      body: String(it.body || '').slice(0, __NET_BODY__),
+      ts: Number(it.ts) || 0
+    };
+    var prev = res.length ? res[res.length - 1] : null;
+    if (prev && !prev.pending && !item.pending && prev.method === item.method &&
+        prev.url === item.url && prev.status === item.status && prev.error === item.error) {
+      // 连续相同的轮询请求合并成一条，带 repeat 次数，别把最近 10 条占满。
+      prev.ms = item.ms;
+      prev.ts = item.ts;
+      if (item.body) { prev.body = item.body; }
+      prev.repeat = (Number(prev.repeat) || 1) + 1;
+      continue;
+    }
+    res.push(item);
+  }
+  return res.slice(-MAX);
+})();
+"""
+
 _LOCATOR_PREFIX = re.compile(
     r'^(xpath|css|id|name|class|tag|link|partial[ _]?link|dom|sizzle|jquery)\s*[:=]\s*(.*)$',
     re.I | re.S)
@@ -954,6 +1186,13 @@ class RfDebugListener:
         self._toast_hooked = False   # 页面提示观察器只注入一次
         self._toast_url = ''         # 注入观察器时的页面地址：页面跳转后要重新注入
         self._toast_cleared = False  # 清一次历史提示，避免拿到上一轮残留；首用例不清前置的
+        # 接口请求观察器：每次调试/后续用例换一个 token，避免读到上一次或上一个用例的记录。
+        self._net_token = uuid.uuid4().hex[:12]
+        # Chromium CDP 的新文档注入脚本 id / 已注册的 token：页面整页跳转时也能从
+        # 文档最开始就挂上 hook，不会漏掉新页面加载阶段发出的接口请求。
+        self._net_cdp_id = ''
+        self._net_cdp_token = ''
+        self._net_hooked = False   # 当前页面是否成功装过接口观察器
         self._test_seq = 0           # 已进入的用例数：区分首用例与后续用例（见 start_test）
         self._test_started_ts = 0    # 当前用例开始的时间戳（ms）：区分前置阶段的提示
         # 拾取定位状态：当前进入的拾取 id、已注入的 id、已写 snap 的 id、已数完的 id。
@@ -1162,6 +1401,51 @@ class RfDebugListener:
             self._toast_hooked = True
             self._toast_url = url
         except Exception:  # noqa: BLE001 - 页面未就绪/跳转中，下次重试
+            return
+
+    def _hook_network(self):
+        """在每个关键字开始前确保接口观察器装在当前页面上。
+
+        和 toast 不同，这里每次都执行注入脚本：同 URL 刷新后 window 上的 hook 会丢，
+        只靠 URL 变化判断会漏掉刷新后的请求。脚本内部有幂等保护，重复执行只是设一下
+        当前 run token，不会重复包 fetch/XHR。拿不到 URL 的假 driver 直接跳过。
+        """
+        driver = self._driver()
+        if driver is None:
+            return
+        try:
+            url = str(driver.current_url or '')
+        except Exception:  # noqa: BLE001 - 没有页面/驱动未就绪
+            return
+        if not url:
+            return
+        token = getattr(self, '_net_token', '') or uuid.uuid4().hex[:12]
+        self._net_token = token
+        script = (NET_INSTALL_JS.replace('__NET_TOKEN__', token)
+                  .replace('__NET_MAX__', str(NETWORK_MAX))
+                  .replace('__NET_BODY__', str(NETWORK_BODY_CHARS)))
+        # 当前文档直接注入；Chromium 下再注册「新文档自动注入」，整页跳转/刷新后
+        # 新页面脚本一执行就有 hook，不会漏掉加载阶段的接口请求。
+        if getattr(self, '_net_cdp_token', '') != token:
+            cdp = getattr(driver, 'execute_cdp_cmd', None)
+            if callable(cdp):
+                old_id = getattr(self, '_net_cdp_id', '')
+                if old_id:
+                    try:
+                        cdp('Page.removeScriptToEvaluateOnNewDocument',
+                            {'identifier': old_id})
+                    except Exception:  # noqa: BLE001 - 旧脚本删不掉不影响新注册
+                        pass
+                try:
+                    res = cdp('Page.addScriptToEvaluateOnNewDocument', {'source': script})
+                    self._net_cdp_id = str((res or {}).get('identifier') or '')
+                except Exception:  # noqa: BLE001 - 非 Chromium/旧驱动，退回按关键字注入
+                    self._net_cdp_id = ''
+            self._net_cdp_token = token
+        try:
+            driver.execute_script(script)
+            self._net_hooked = True
+        except Exception:  # noqa: BLE001 - 观察器只是辅助材料
             return
 
     # ---------- 页面拾取：注入 recorder.js、取点击结果、计数候选 ----------
@@ -1460,6 +1744,67 @@ class RfDebugListener:
         # （timeline 只记关键字进入；depth 最小的那层就是顶层业务关键字）。
         return found
 
+    def _fetch_network(self):
+        """取回页面里记录的最近接口请求。没有 driver/记录返回 []。"""
+        if not getattr(self, '_net_hooked', False):
+            return []
+        driver = self._driver()
+        if driver is None:
+            return []
+        token = getattr(self, '_net_token', '') or ''
+        if not token:
+            return []
+        script = (NET_FETCH_JS.replace('__NET_TOKEN__', token)
+                  .replace('__NET_MAX__', str(NETWORK_MAX))
+                  .replace('__NET_BODY__', str(NETWORK_BODY_CHARS)))
+        try:
+            raw = driver.execute_script(script)
+        except Exception:  # noqa: BLE001 - 辅助材料，读不到就算了
+            return []
+        return raw if isinstance(raw, list) else []
+
+    def _network_for_probe(self):
+        """把接口请求摘要对齐到步骤/关键字，最多留最近 NETWORK_MAX 条。"""
+        raw = self._fetch_network()
+        out = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            method = str(item.get('method') or '').upper()[:10]
+            url = str(item.get('url') or '')[:200]
+            if not method or not url:
+                continue
+            ts = int(item.get('ts') or 0)
+            hit = self._keyword_at(ts) or {}
+            entry = {
+                'method': method,
+                'url': url,
+                'status': int(item.get('status') or 0),
+                'ms': item.get('ms') if isinstance(item.get('ms'), (int, float)) else None,
+                'pending': bool(item.get('pending')),
+            }
+            repeat = item.get('repeat')
+            if isinstance(repeat, int) and not isinstance(repeat, bool) and repeat > 1:
+                entry['repeat'] = repeat
+            error = str(item.get('error') or '').strip()
+            if error:
+                entry['error'] = error[:120]
+            body = str(item.get('body') or '')
+            if body:
+                entry['body'] = body[:NETWORK_BODY_CHARS]
+            if ts:
+                entry['time'] = _fmt_ms(ts)
+            if hit:
+                step_no = int(hit.get('step')) if hit.get('step') else None
+                if step_no is not None:
+                    entry['step_no'] = step_no
+                if hit.get('name'):
+                    entry['keyword'] = str(hit.get('name'))
+                if hit.get('stage'):
+                    entry['stage'] = str(hit.get('stage'))
+            out.append(entry)
+        return out[-NETWORK_MAX:]
+
     def _toasts_for_probe(self, driver_toasts=None):
         """把抓到的提示对齐到步骤/关键字，带上出现时间。失败时调用。"""
         raw = driver_toasts if isinstance(driver_toasts, list) else self._fetch_toasts()
@@ -1716,7 +2061,7 @@ class RfDebugListener:
             'ok': False, 'error': '', 'locator': '', 'source': '',
             'locator_strategy': '', 'count': None, 'matches': [], 'page': {},
             'file': '', 'line': None, 'at': time.strftime('%Y-%m-%d %H:%M:%S'),
-            'toasts': [],
+            'toasts': [], 'network': [],
         }
         try:
             if self._browser_gone(message):
@@ -1726,6 +2071,10 @@ class RfDebugListener:
                 data['toasts'] = self._toasts_for_probe()
             except Exception:  # noqa: BLE001 - 提示只是辅助材料
                 data['toasts'] = []
+            try:
+                data['network'] = self._network_for_probe()
+            except Exception:  # noqa: BLE001 - 接口摘要只是辅助材料
+                data['network'] = []
             try:
                 self._failure_shot()
             except Exception:  # noqa: BLE001 - 截图只是辅助材料
@@ -1909,6 +2258,8 @@ class RfDebugListener:
         if self._test_seq > 1:
             self._timeline = []
             self._toast_cleared = False
+            # 后续用例换 token：不把上一个用例的接口请求带进这次失败分析。
+            self._net_token = uuid.uuid4().hex[:12]
         self._toast_hooked = False
         self._toast_url = ''
         self.focus = 0
@@ -1927,6 +2278,7 @@ class RfDebugListener:
         if not self._scroll_hooked:
             self._hook_scroll()
         self._hook_toast()
+        self._hook_network()
         # 库关键字（Click Element/Sleep）在时间线里只记最近的用户关键字：
         # toast 是用户关键字内部的点击触发的，写「网元列表-新增网元」比写「Sleep」
         # 更有意义；没有用户关键字包围时退回库关键字名。

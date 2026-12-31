@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 MAX_CONTEXT_LINES = 60
 MAX_KEYWORD_LINES = 200
 MAX_STEPS = 14
+# 失败前浏览器最近接口请求摘要：最多给 10 条，响应正文最多 300 字。
+NETWORK_MAX = 10
+NETWORK_BODY_CHARS = 300
 # 前置/后置调用摘要进入提示词的上限：保留最近几个阶段、每阶段最多几类失败。
 STAGE_TRACE_MAX_BLOCKS = 4
 STAGE_TRACE_MAX_ISSUES = 16
@@ -99,6 +102,15 @@ SYSTEM_PROMPT = (
     '原文引用并把根因归到出现它的 step_no/keyword（即使该步状态是 ok）。\n'
     '前置/后置阶段弹出的提示 step_no 为空、stage 非空（如 suite_setup），keyword 是\n'
     '当时执行的关键字：这类提示要用作判断前置为何没成功（例如登录失败提示）的直接依据。\n'
+    '`network` 是失败前浏览器最近的接口请求（最多 10 条，XHR/fetch，按时间先后）：每条含\n'
+    'method / url（query 里 token/password 等已掩码为 ***）/ status / ms / pending / error /\n'
+    'body（截断的响应摘要，可能为空）/ repeat（连续相同轮询请求合并次数）/ time / step_no / keyword / stage。\n'
+    'status=0 且 pending=true\n'
+    '表示失败时请求还没返回；status=0 且有 error 表示请求失败/超时；4xx/5xx 是接口返回错误；\n'
+    'body 可能被截断，不要假设完整内容。用它区分脚本问题和系统/接口问题：接口报错、没返回或\n'
+    '返回空数据更像系统、环境或测试数据问题；接口正常返回但页面没变化更像脚本步骤、定位或\n'
+    '前端渲染问题；操作后没有任何相关请求可能是点击没生效或点错元素。network 为空或与报错\n'
+    '无关时不要强行归因，按其他材料判断。\n'
     '`stage_trace` 是前置/后置的调用摘要：每个块含 stage / name / status / issues；\n'
     'issues 里的 keyword / message / file / line / path / ignored / count 记录了实际失败过的\n'
     '子调用。即使外层 status=PASS，只要 issues 里有 ignored=true 的 FAIL，就说明前置内部\n'
@@ -195,6 +207,8 @@ SYSTEM_PROMPT = (
     '    先点明真正的失败原因（例如「新增网元点了确定但重名，页面提示『网元名称不可重复』，\n'
     '    弹窗没关挡住了左侧菜单」），再补一句证据即可。不要复述步骤流程（「第N步之后…流程进入…」）、\n'
     '    不要描述报错本身、不要列排查过程。材料不足时直接说「从现有材料只能确定到这里」，不要编。\n'
+    '    若 network 里有直接相关的接口异常（如 4xx/5xx、请求失败、超时未返回），在 cause 里点明；\n'
+    '    接口正常但页面没变化则按脚本/页面方向归因。\n'
     '  fixes: 第 4 段「推荐的改法」。1~2 条，按「最可能先试」排序，每项 {label, advice, command?, verify?, patch?, action?}：\n'
     '    label 是一个动作（不超过 30 字，动词开头，例如「把 ${一级菜单日常运维} 的定义换成新定位」）；\n'
     '    advice 说清改哪个文件、第几行、改成什么、为什么（不超过 90 字）；\n'
@@ -962,6 +976,37 @@ def _stage_lookup_terms(stage_trace, limit=1):
     return (missing + others)[:limit]
 
 
+def _network_summary(raw):
+    """把 probe.json 里的接口请求摘要裁成给模型的紧凑形状（再兜一次上限）。"""
+    out = []
+    for item in (raw or [])[-NETWORK_MAX:]:
+        if not isinstance(item, dict):
+            continue
+        method = str(item.get('method') or '').upper()[:10]
+        url = str(item.get('url') or '')[:200]
+        if not method or not url:
+            continue
+        entry = {'method': method, 'url': url, 'status': _int(item.get('status'))}
+        ms = item.get('ms')
+        if isinstance(ms, (int, float)) and not isinstance(ms, bool):
+            entry['ms'] = int(ms)
+        if item.get('pending'):
+            entry['pending'] = True
+        repeat = item.get('repeat')
+        if isinstance(repeat, int) and not isinstance(repeat, bool) and repeat > 1:
+            entry['repeat'] = repeat
+        if item.get('error'):
+            entry['error'] = str(item.get('error'))[:120]
+        if item.get('body'):
+            entry['body'] = str(item.get('body'))[:NETWORK_BODY_CHARS]
+        for key in ('time', 'step_no', 'keyword', 'stage'):
+            value = item.get(key)
+            if value not in (None, ''):
+                entry[key] = value
+        out.append(entry)
+    return out
+
+
 def _packet(folder, state, images=None):
     """组装这一行的现场。取不到的材料只是缺席，不阻断。
 
@@ -1153,6 +1198,11 @@ def _packet(folder, state, images=None):
              'stage': str(item.get('stage') or '')}
             for item in toasts if isinstance(item, dict) and item.get('text')
         ]
+    network = (probe or {}).get('network') if isinstance(probe, dict) else None
+    if isinstance(network, list):
+        summary = _network_summary(network)
+        if summary:
+            packet['network'] = summary
     return packet
 
 
